@@ -37,7 +37,20 @@ _TILE_BYTES = {ttnn.float32: 4096, ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088, tt
 _L1_BUDGET = 1_100_000
 
 
+_MCAST_CFGS = {}
+
+
 def _mcast_cfg(x, w, rows, out_dtype):
+    """`_search_mcast_cfg`, searched once per shape: it reads nothing else, and searching costs the host more
+    than dispatching the matmul it configures."""
+    grid = x.device().compute_with_storage_grid_size()
+    key = (int(grid.x), int(grid.y), int(rows), x.dtype, tuple(int(d) for d in w.shape), w.dtype, out_dtype)
+    if key not in _MCAST_CFGS:
+        _MCAST_CFGS[key] = _search_mcast_cfg(x, w, rows, out_dtype)
+    return _MCAST_CFGS[key]
+
+
+def _search_mcast_cfg(x, w, rows, out_dtype):
     """A full-grid 2D-multicast program config for a tall `[rows, K] x [K, N]` linear, or None.
 
     Left to itself ttnn picks a partial grid with small K-blocks for these shapes. This spreads M

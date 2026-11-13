@@ -20,6 +20,8 @@ import pathlib
 
 import ttnn
 
+from . import cpp_descs
+
 _DIR = pathlib.Path(__file__).resolve().parent / "cpp_tail_rows_kernels"
 _READER = str(_DIR / "reader.cpp")
 _COMPUTE = str(_DIR / "compute.cpp")
@@ -72,16 +74,10 @@ def _cb(cores, index, fmt, tiles):
 def apply(ts, batch, real, dtype, memory_config=None):
     """`[ _tail_rows(t) for t in ts ]`: each `[H * batch, 1, real, D]` TILE in `dtype` (L1 unless `memory_config`)."""
     device = ts[0].device()
-    _, h, rows, d = (int(x) for x in ts[0].shape)
+    shape = tuple(int(x) for x in ts[0].shape)
+    _, h, rows, d = shape
     batch, real = int(batch), int(real)
     dt, hb, np_ = d // _TILE, h * batch, len(ts)
-    rti = -(-rows // _TILE)
-    units = np_ * hb
-    grid = device.compute_with_storage_grid_size()
-    gx, gy = int(grid.x), int(grid.y)
-    ncores = min(units, gx * gy)
-    base, extra = divmod(units, ncores)
-    cores = ttnn.num_cores_to_corerangeset(ncores, grid, row_wise=True)
     ys = [
         ttnn.allocate_tensor_on_device(
             ttnn.Shape([hb, 1, real, d]), dtype, ttnn.TILE_LAYOUT, device, memory_config or ttnn.L1_MEMORY_CONFIG
@@ -92,60 +88,87 @@ def apply(ts, batch, real, dtype, memory_config=None):
     outs = list(ys) + ([ys[0]] if np_ == 1 else [])
     ia = [t.buffer_address() for t in ins]
     oa = [y.buffer_address() for y in outs]
-    rr, rc, rw = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    u0 = 0
-    for c in range(ncores):
-        cy, cx = divmod(c, gx)
-        nu = base + (1 if c < extra else 0)
-        rr[cx][cy] = [ia[0], ia[1], u0, nu]
-        rc[cx][cy] = [nu]
-        rw[cx][cy] = [oa[0], oa[1], u0, nu]
-        u0 += nu
-    kernels = [
-        ttnn.KernelDescriptor(
-            kernel_source=_READER,
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores,
-            compile_time_args=[dt, real, batch, h, rti] + _accessor_args(ins[0]) + _accessor_args(ins[1]),
-            runtime_args=rr,
-            config=ttnn.ReaderConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=_COMPUTE,
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores,
-            compile_time_args=[dt],
-            runtime_args=rc,
-            config=ttnn.ComputeConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=_WRITER,
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores,
-            compile_time_args=[dt, hb] + _accessor_args(outs[0]) + _accessor_args(outs[1]),
-            runtime_args=rw,
-            config=ttnn.WriterConfigDescriptor(),
-        ),
-    ]
-    # The stock bf8_b conversion: PRECISE bfp8 packing (what ttnn.typecast and the tilize use for a
-    # bf8_b output). The descriptor's default approximate packing rounds the shared-exponent mantissas
-    # differently, and the cache bits change (measured: PCC 0.985115 with it, bit-identical with this).
-    # fp32 DEST with the input unpacked straight to DEST, as the tilize runs.
-    cfg = kernels[1].config
-    cfg.bfp8_pack_precise = True
-    cfg.fp32_dest_acc_en = True
-    modes = [ttnn.UnpackToDestMode.Default] * 64
-    modes[0] = ttnn.UnpackToDestMode.UnpackToDestFp32
-    cfg.unpack_to_dest_mode = modes
-    cbs = [
-        _cb(cores, 0, ttnn.bfloat16, 2 * dt),  # gathered rows (pad rows stay zero)
-        _cb(cores, 1, ttnn.bfloat16, 2 * dt),  # reader scratch: the (at most two) input tile rows a sample spans
-        _cb(cores, 16, dtype, 2 * dt),  # the tile row in the cache dtype
-    ]
-    desc = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-    desc.custom_program_hash = (
-        hash(("voxtral_cpp_tail_rows", h, batch, real, dt, np_, str(dtype), tuple(ia), tuple(oa), str(memory_config)))
-        & 0xFFFFFFFFFFFFFFFF
+
+    def build():
+        rti = -(-rows // _TILE)
+        units = np_ * hb
+        grid = device.compute_with_storage_grid_size()
+        gx, gy = int(grid.x), int(grid.y)
+        ncores = min(units, gx * gy)
+        base, extra = divmod(units, ncores)
+        cores = ttnn.num_cores_to_corerangeset(ncores, grid, row_wise=True)
+        rr, rc, rw = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        u0 = 0
+        for c in range(ncores):
+            cy, cx = divmod(c, gx)
+            nu = base + (1 if c < extra else 0)
+            rr[cx][cy] = [ia[0], ia[1], u0, nu]
+            rc[cx][cy] = [nu]
+            rw[cx][cy] = [oa[0], oa[1], u0, nu]
+            u0 += nu
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=_READER,
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cores,
+                compile_time_args=[dt, real, batch, h, rti] + _accessor_args(ins[0]) + _accessor_args(ins[1]),
+                runtime_args=rr,
+                config=ttnn.ReaderConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=_COMPUTE,
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cores,
+                compile_time_args=[dt],
+                runtime_args=rc,
+                config=ttnn.ComputeConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=_WRITER,
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cores,
+                compile_time_args=[dt, hb] + _accessor_args(outs[0]) + _accessor_args(outs[1]),
+                runtime_args=rw,
+                config=ttnn.WriterConfigDescriptor(),
+            ),
+        ]
+        # The stock bf8_b conversion: PRECISE bfp8 packing (what ttnn.typecast and the tilize use for a
+        # bf8_b output). The descriptor's default approximate packing rounds the shared-exponent mantissas
+        # differently, and the cache bits change (measured: PCC 0.985115 with it, bit-identical with this).
+        # fp32 DEST with the input unpacked straight to DEST, as the tilize runs.
+        cfg = kernels[1].config
+        cfg.bfp8_pack_precise = True
+        cfg.fp32_dest_acc_en = True
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[0] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        cbs = [
+            _cb(cores, 0, ttnn.bfloat16, 2 * dt),  # gathered rows (pad rows stay zero)
+            _cb(cores, 1, ttnn.bfloat16, 2 * dt),  # reader scratch: the (at most two) input tile rows a sample spans
+            _cb(cores, 16, dtype, 2 * dt),  # the tile row in the cache dtype
+        ]
+        desc = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+        desc.custom_program_hash = (
+            hash(
+                ("voxtral_cpp_tail_rows", h, batch, real, dt, np_, str(dtype), tuple(ia), tuple(oa), str(memory_config))
+            )
+            & 0xFFFFFFFFFFFFFFFF
+        )
+        return desc
+
+    key = (
+        "tail_rows",
+        device.id(),
+        shape,
+        batch,
+        real,
+        np_,
+        str(dtype),
+        tuple(str(t.memory_config()) for t in ins),
+        str(memory_config),
+        str(ys[0].memory_config()),
+        tuple(ia),
+        tuple(oa),
     )
-    ttnn.generic_op(list(ts) + list(ys), desc)
+    ttnn.generic_op(list(ts) + list(ys), cpp_descs.cached(key, build))
     return ys

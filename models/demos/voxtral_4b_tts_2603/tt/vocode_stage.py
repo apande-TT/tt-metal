@@ -112,7 +112,20 @@ def _divisors(n):
     return [d for d in range(1, n + 1) if n % d == 0]
 
 
+_MCAST_CFGS = {}
+
+
 def _mcast_cfg(x, w, rows, out_dtype):
+    """`_search_mcast_cfg`, searched once per shape: it reads nothing else, and searching costs the host more
+    than dispatching the matmul it configures."""
+    grid = x.device().compute_with_storage_grid_size()
+    key = (int(grid.x), int(grid.y), int(rows), x.dtype, tuple(int(d) for d in w.shape), w.dtype, out_dtype)
+    if key not in _MCAST_CFGS:
+        _MCAST_CFGS[key] = _search_mcast_cfg(x, w, rows, out_dtype)
+    return _MCAST_CFGS[key]
+
+
+def _search_mcast_cfg(x, w, rows, out_dtype):
     """A full-grid 2D-multicast program config for a tall `[rows, K] x [K, N]` linear, or None.
 
     M goes over the grid rows and N over the grid columns. Per-core M/N are searched a few tiles

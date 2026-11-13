@@ -78,7 +78,11 @@ def _init(device_id: int = 0) -> None:
     dev = ttnn.open_device(
         device_id=device_id,
         l1_small_size=24576,
-        trace_region_size=200 * 1024 * 1024,
+        # Room to keep every voice's frame-loop traces at once (the pipeline keeps 3/4 of the region): five prompt
+        # prefix sizes and the mixed-voice bank, 9 decode spans each, ~6 MB a trace -- 55 traces in ~330 MB, all
+        # captured by the warm-up. In 200 MB, a voice whose traces were dropped for another's captured them again
+        # (~0.4 s each).
+        trace_region_size=512 * 1024 * 1024,
         num_command_queues=1,
     )
     tok = common.load_tokenizer(common.HF_MODEL_ID)
@@ -133,12 +137,13 @@ def _chunk_bodies(text: str):
 
 
 def _warmup_steps():
-    """`(first, rest)`: what runs so that no request compiles. `first` runs before the server answers: the
-    default voice's batch whole, with every decode attention span and every codec length. `rest` runs
-    between requests, while none is queued: the tuned one-voice path once per other prompt layout the
-    presets bring (it follows the voice's tile-rounded prefix), one batch of every voice at once, which
-    also builds the voice bank every mixed batch reads, then every voice's prefill id split. Those
-    batches stop after WARMUP_FRAMES, since past the prefill only the span differs, and they sweep it."""
+    """`(first, rest)`: what runs so that no request compiles or captures a trace. `first` runs before the
+    server answers: the default voice's batch whole, with every decode attention span and every codec
+    length. `rest` runs between requests, while none is queued: the tuned one-voice path once per prompt
+    layout the presets bring (it follows the voice's tile-rounded prefix; the default voice's again, now
+    with its frame loop traced), one batch of every voice at once, which also builds the voice bank every
+    mixed batch reads, then every voice's prefill id split. Those batches stop after WARMUP_FRAMES, since
+    past the prefill only the span differs, and they sweep it, keeping each span's decode trace."""
     warm = _chunk_bodies(WARMUP_TEXT)
     counts = common.available_voices()
     layouts = {}
@@ -146,7 +151,7 @@ def _warmup_steps():
         layouts.setdefault(-(-(counts[voice] + 3) // ttnn.TILE_SIZE), voice)
     voices = sorted(counts)
     first = functools.partial(_run_batch, warm, [common.DEFAULT_VOICE] * len(warm), warm_decode=True, warm_vocode=True)
-    batches = [(warm, [voice] * len(warm)) for voice in layouts.values() if voice != common.DEFAULT_VOICE]
+    batches = [(warm, [voice] * len(warm)) for voice in layouts.values()]
     batches.append(([warm[0]] * len(voices), voices))
     rest = [functools.partial(_run_batch, b, v, warm_decode=True, max_frames=WARMUP_FRAMES) for b, v in batches]
     return first, rest + [_warm_voice_ids]

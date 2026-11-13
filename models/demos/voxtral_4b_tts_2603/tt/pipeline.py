@@ -44,7 +44,9 @@ knob, and one number cannot describe a three-section model.
 
 from __future__ import annotations
 
+import collections
 import os
+import weakref
 
 import torch
 
@@ -95,6 +97,111 @@ def _fill_rows(t, rows: int, dim: int = 0):
     if t is None or int(t.shape[dim]) >= rows:
         return t
     return t.index_select(dim, torch.arange(rows) % int(t.shape[dim]))
+
+
+def _spec(t):
+    return (t.shape, t.dtype, t.layout, t.memory_config())
+
+
+class _FrameRows:
+    """`[F, B, A]` on device, indexed by frame: `rows[i]` is frame i's `[B, A]`, sliced off when asked for."""
+
+    def __init__(self, block):
+        self.block = block
+        self.shape = [int(d) for d in block.shape]
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, i):
+        _, batch, width = self.shape
+        return ttnn.reshape(ttnn.slice(self.block, [i, 0, 0], [i + 1, batch, width]), [batch, width])
+
+
+def _buffer_like(like, device):
+    """An unfilled device tensor of `like`'s spec (a tensor or a `_spec` tuple)."""
+    shape, dtype, layout, memory_config = like if isinstance(like, tuple) else _spec(like)
+    return ttnn.allocate_tensor_on_device(shape, dtype, layout, device, memory_config)
+
+
+def _capture(device, fn, *args, **kwargs):
+    """A trace of `fn(*args, **kwargs)`'s ops, captured instead of run; `fn` must write only into its arguments."""
+    trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+    try:
+        fn(*args, **kwargs)
+    except BaseException:
+        ttnn.end_trace_capture(device, trace_id, cq_id=0)
+        ttnn.release_trace(device, trace_id)
+        raise
+    ttnn.end_trace_capture(device, trace_id, cq_id=0)
+    return trace_id
+
+
+# DRAM the kept traces' intermediates live in (VOXTRAL_TRACE_ARENA_MB, across all banks).
+TRACE_ARENA_BYTES = int(os.environ.get("VOXTRAL_TRACE_ARENA_MB", "256")) << 20
+
+
+class _TraceArena:
+    """The DRAM every kept trace's intermediates live in.
+
+    A replay writes wherever its capture's intermediates were, so a trace kept across calls is safe only if nothing
+    allocated after its capture can sit there. `guard` holds the arena whenever no capture runs, so every other
+    allocation lands outside it. A capture runs with every free hole below the arena filled and the guard freed:
+    DRAM is first-fit from the bottom, so every intermediate lands inside. Traces share it -- a trace's
+    intermediates mean nothing outside its own replay.
+    """
+
+    def __init__(self, device, nbytes):
+        self.device = device
+        self.banks = int(ttnn.get_memory_view(device, ttnn.BufferType.DRAM).num_banks)
+        self.per_bank = max(32, int(nbytes) // self.banks)
+        self.guard = None
+
+    def _block(self, per_bank):
+        """`per_bank` bytes in every DRAM bank, nothing written: 32-byte row-major pages, `per_bank / 32` a bank."""
+        rows = self.banks * max(1, per_bank // 32)
+        return ttnn.allocate_tensor_on_device(
+            ttnn.Shape([rows, 8]), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+        )
+
+    def _fill_below(self, base):
+        fillers, size = [], self.per_bank
+        while size >= 32:
+            block = self._block(size)
+            if block.buffer_address() < base:
+                fillers.append(block)
+                continue
+            ttnn.deallocate(block)
+            size //= 2
+        return fillers
+
+    def capture(self, fn, *args, **kwargs):
+        """Run `fn` eagerly, then capture it, both inside the arena: `(trace_id, moved)`. The eager run builds the
+        C++ kernels' programs for these addresses, so the capture loads none. `moved` -- something the run kept
+        now sits in the arena, which had to move -- means no trace captured in the old one may replay again."""
+        if self.guard is None:
+            self.guard = self._block(self.per_bank)
+        base = self.guard.buffer_address()
+        fillers = self._fill_below(base)
+        ttnn.deallocate(self.guard)
+        self.guard = None
+        try:
+            fn(*args, **kwargs)
+            trace_id = _capture(self.device, fn, *args, **kwargs)
+        finally:
+            self.guard = self._block(self.per_bank)
+            for block in fillers:
+                ttnn.deallocate(block)
+        return trace_id, self.guard.buffer_address() != base
+
+
+def _release_all(device, kept):
+    for held in kept.values():
+        try:
+            ttnn.release_trace(device, held[0])
+        except Exception:  # noqa: BLE001 - a closed device has no traces left to release
+            pass
+    kept.clear()
 
 
 class VoxtralTTSPipeline:
@@ -167,6 +274,18 @@ class VoxtralTTSPipeline:
             )
             for n in range(self.rows + 1)
         ]
+        # The frame loop replays captured traces once an eager call has run its programs (`_loop_traceable`);
+        # VOXTRAL_TRACE_LOOP=0 keeps it eager. The traces are kept for later calls in up to VOXTRAL_TRACE_KEEP of
+        # the trace region (~6 MB a trace), least recently replayed decode span dropped first; 0 releases them
+        # when each call ends.
+        self.trace_loop = os.environ.get("VOXTRAL_TRACE_LOOP", "1") != "0"
+        self.trace_keep = float(os.environ.get("VOXTRAL_TRACE_KEEP", "0.75"))
+        self._warm_heads = set()
+        self._head_specs = None
+        self._kept = collections.OrderedDict()  # key -> (trace_id, the addresses it reads and writes)
+        self._arena = None
+        self._loop_bufs = {}
+        weakref.finalize(self, _release_all, device, self._kept).atexit = False
 
     # ---- structure ---------------------------------------------------------------------
 
@@ -294,8 +413,9 @@ class VoxtralTTSPipeline:
         only the first `live_rows` rows are waited for: the rest fill the batch tile and are discarded.
 
         A server warms up with `warm_decode` (one decode step at every attention span this prompt's
-        later frames could reach) and once with `warm_vocode` (the codec at every bucket length),
-        so no request compiles a program; neither changes this call's result.
+        later frames could reach, each kept as a trace when the loop is traced) and once with
+        `warm_vocode` (the codec at every bucket length), so no request compiles a program or
+        captures a trace; neither changes this call's result.
         """
         if self.text is None or self.acoustic is None or self.vocode is None:
             raise RuntimeError("pipeline was built without the text_to_speech head")
@@ -322,20 +442,16 @@ class VoxtralTTSPipeline:
         # ONE UPLOAD, THEN SLICE ON DEVICE. Indexing the `[F, B, 36]` noise per frame on the host
         # (`x0[i]`) fires `aten.select.int` once per frame INSIDE the forward, which the
         # fully-on-device check counts as host compute. The whole block goes up once and each
-        # frame's row comes off it with `ttnn.slice`.
-        x0_all = ttnn.from_torch(
-            x0.reshape(max_frames, batch, self.n_acoustic).contiguous(),
-            dtype=ttnn.float32,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.device,
-        )
-        x0_tt = [
-            ttnn.reshape(
-                ttnn.slice(x0_all, [i, 0, 0], [i + 1, batch, self.n_acoustic]),
-                [batch, self.n_acoustic],
+        # frame's row comes off it with `ttnn.slice` when that frame runs, so only the frames a
+        # call reaches are sliced, while the device is busy with the frame before.
+        x0_tt = _FrameRows(
+            ttnn.from_torch(
+                x0.reshape(max_frames, batch, self.n_acoustic).contiguous(),
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
             )
-            for i in range(max_frames)
-        ]
+        )
         if cfg_alpha is None and batch == self.rows:
             # Both forms were built at __init__; naming them here calls nothing.
             cfg_alpha, cfg_tt = self._default_cfg_host, self._default_cfg_tt
@@ -346,7 +462,6 @@ class VoxtralTTSPipeline:
                 cfg_alpha.reshape(batch, 1), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device
             )
 
-        self.text.reset_cache()
         ids_tt = self.prepare_prompt(input_ids)
 
         # --- prefill: the prompt through the composed 26-layer stack, seeding the KV cache.
@@ -369,72 +484,31 @@ class VoxtralTTSPipeline:
             prefill_hidden = self.text.prefill_voiced(ids_tt, voice, pad_mask=pad_mask)[0] if collect else None
             _, llm_hidden = self.text.prefill_voiced(ids_tt, voice, need_hidden=False, pad_mask=pad_mask)
 
-        frames, diagnostics = [], []
-        # The stop test is accumulated ON DEVICE. `finished |= semantic == stop_id` in torch would
-        # be host compute inside the forward, which `host_op_selftest` exists to catch; here the
-        # comparison and the OR are ttnn ops over a resident `[batch, 1]` flag and only a single
-        # reduced scalar crosses to the host, as a loop-control decision rather than as math.
-        finished_flag = ttnn.zeros([batch, 1], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
-        position = prompt_len
-        stop_reason = f"max_frames={max_frames}"
-        live_frames = ttnn.zeros([batch, 1], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
-
-        for step in range(max_frames):
-            # --- acoustic: one frame of 37 codes from this hidden state
-            probe = {} if collect else None
-            codes = self.acoustic.decode_frame(llm_hidden, x0_tt[step], cfg_tt, probe=probe)
-            frames.append(codes)
-            if collect:
-                diagnostics.append(
-                    {
-                        "llm_hidden": ttnn.to_torch(llm_hidden).to(torch.float32).clone(),
-                        "x_final": ttnn.to_torch(probe["x_final"]).to(torch.float32).clone(),
-                        "semantic_logits": ttnn.to_torch(probe["semantic_logits"]).to(torch.float32).clone(),
-                    }
-                )
-
-            # Has every row emitted the stop token yet? Computed on device; one scalar crosses.
-            # Inside a captured trace the loop runs at a FIXED capacity instead, so a
-            # variable-length decode never makes the traced shapes dynamic.
-            semantic = ttnn.typecast(
-                ttnn.to_layout(ttnn.slice(codes, [0, 0], [batch, 1]), ttnn.TILE_LAYOUT), ttnn.float32
-            )
-            hit = ttnn.eq(semantic, float(self.stop_token_id))
-            finished_flag = ttnn.logical_or(finished_flag, hit)
-            # WHERE EACH ROW ENDED, counted on device: a row's end frame is the number of frames it
-            # was still live for, read ONCE after the loop. Rows that end early keep generating until
-            # the whole batch is done, and `trim_to_end` cuts each row back to its own end.
-            #
-            # ONE scalar crosses to the host per frame, straight off the 0-d reduction, and it is
-            # LOOP CONTROL -- not a token feed. The codes never leave the device: the next input is
-            # `vocode.audio_token_embedding(codes)` below. Indexing the flag on the host instead
-            # (`[0]`, `.to(bool)`) fires `aten.select` / `aten._to_copy` inside the forward.
-            live_frames = ttnn.add(live_frames, ttnn.rsub(finished_flag, 1.0))
-            if live_rows is None:
-                n_finished = int(ttnn.to_torch(ttnn.sum(finished_flag)))
-                if n_finished >= batch:
-                    stop_reason = f"every row emitted end_audio (id {self.stop_token_id}) at frame {step}"
-                    break
-            else:
-                n_finished = int(ttnn.to_torch(ttnn.sum(ttnn.logical_or(finished_flag, self._idle_rows[live_rows]))))
-                if n_finished >= batch:
-                    stop_reason = (
-                        f"the {live_rows} live rows emitted end_audio (id {self.stop_token_id}) at frame {step}"
-                    )
-                    break
-            if step + 1 == max_frames:
-                break
-
-            # --- feed the frame back: the audio-token embedding is the next input, and one more
-            #     decode step against the resident KV cache produces the next hidden state.
-            embeds = self.vocode.audio_token_embedding(ttnn.reshape(codes, [batch, self.n_codebooks, 1]))
-            llm_hidden = self.text.decode_step(embeds, position)
-            position += 1
+        traced = self.trace_loop and not collect and self._loop_traceable(batch, live_rows)
+        filled = self.text.filled
+        try:
+            if traced:
+                self.text.pin_prefix()
+            loop = self._frame_loop(llm_hidden, x0_tt, cfg_tt, prompt_len, max_frames, live_rows, collect, traced)
+        except Exception as err:  # noqa: BLE001 - the eager loop below is the same computation
+            if not traced:
+                raise
+            # The cache slots the failed loop wrote are each written again before any read.
+            print(f"[pipeline] the traced frame loop failed ({err}); frame loops run eagerly from now on", flush=True)
+            self.release_traces()
+            self.trace_loop = False
+            self.text.filled = filled
+            loop = self._frame_loop(llm_hidden, x0_tt, cfg_tt, prompt_len, max_frames, live_rows, collect, False)
+        frames, diagnostics, finished_flag, live_frames, position, stop_reason = loop
 
         if warm_decode:
-            self.text.warm_decode_spans(
-                self.vocode.audio_token_embedding(ttnn.reshape(frames[-1], [batch, self.n_codebooks, 1])), position
-            )
+            embeds = self.vocode.audio_token_embedding(ttnn.reshape(frames[-1], [batch, self.n_codebooks, 1]))
+            # The last position a frame loop decodes at: it stops one frame short of the model's frame cap.
+            end = prompt_len + common.resolve_max_frames(self.reference_model)[0] - 2
+            if traced and self.trace_loop and self.trace_keep > 0:
+                self.text.warm_decode_spans(embeds, prompt_len, end, after=self._decode_keeper(batch))
+            else:
+                self.text.warm_decode_spans(embeds, position, end)
 
         # --- vocode: the whole code sequence -> the waveform, at the next bucket length
         framed = [ttnn.reshape(f, [batch, self.n_codebooks, 1]) for f in frames]
@@ -476,6 +550,263 @@ class VoxtralTTSPipeline:
             result["diagnostics"] = [{k: v[:users] for k, v in d.items()} for d in diagnostics]
             result["batch"] = users
         return result
+
+    def _frame_head(self, hidden, x0, cfg_tt, finished_flag, live_frames, into=None, probe=None):
+        """One audio frame from the hidden state: `(codes, embeds)`, the stop flags updated in place, and
+        copied into the `into` pair of buffers if given (then nothing it allocates outlives the call).
+
+        The stop test is accumulated ON DEVICE. `finished |= semantic == stop_id` in torch would be
+        host compute inside the forward, which `host_op_selftest` exists to catch; here the comparison
+        and the OR are ttnn ops over a resident `[batch, 1]` flag. WHERE EACH ROW ENDED is counted on
+        device too: a row's end frame is the number of frames it was still live for, read ONCE after
+        the loop. Rows that end early keep generating until the whole batch is done, and
+        `trim_to_end` cuts each row back to its own end. `embeds`, the codes' audio-token embedding,
+        is the next decode step's input: the codes never leave the device.
+        """
+        batch = int(hidden.shape[0])
+        codes = self.acoustic.decode_frame(hidden, x0, cfg_tt, probe=probe)
+        semantic = ttnn.typecast(ttnn.to_layout(ttnn.slice(codes, [0, 0], [batch, 1]), ttnn.TILE_LAYOUT), ttnn.float32)
+        ttnn.logical_or(finished_flag, ttnn.eq(semantic, float(self.stop_token_id)), output_tensor=finished_flag)
+        ttnn.add(live_frames, ttnn.rsub(finished_flag, 1.0), output_tensor=live_frames)
+        embeds = self.vocode.audio_token_embedding(ttnn.reshape(codes, [batch, self.n_codebooks, 1]))
+        if into is None:
+            return codes, embeds
+        ttnn.copy(codes, into[0])
+        ttnn.copy(embeds, into[1])
+        return into
+
+    def _loop_traceable(self, batch, live_rows):
+        """Whether this call's frame loop may replay traces: an eager loop ran the acoustic frame and its
+        stop test at this batch, so every constant the frame makes for itself exists before a capture."""
+        return self._head_specs is not None and (batch, live_rows is None) in self._warm_heads
+
+    def release_traces(self):
+        """Release every kept frame-loop trace; the next traced call captures again."""
+        _release_all(self.device, self._kept)
+
+    def _loop_buffers(self, batch, llm_hidden, x0_like, cfg_like, max_frames):
+        """The buffers a traced frame loop's traces read and write, one set per batch, kept across calls."""
+        specs = (_spec(llm_hidden), _spec(x0_like), _spec(cfg_like), self._head_specs)
+        bufs = self._loop_bufs.get(batch)
+        if bufs is None or bufs["specs"] != specs:
+            flag = ttnn.zeros([batch, 1], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+            bufs = self._loop_bufs[batch] = {
+                "specs": specs,
+                "hidden": _buffer_like(llm_hidden, self.device),
+                "x0": _buffer_like(x0_like, self.device),
+                "cfg": _buffer_like(cfg_like, self.device),
+                "zeros": flag,
+                "finished": _buffer_like(flag, self.device),
+                "live": _buffer_like(flag, self.device),
+                "finished_was": _buffer_like(flag, self.device),
+                "live_was": _buffer_like(flag, self.device),
+                "into": tuple(_buffer_like(spec, self.device) for spec in self._head_specs),
+                "frames": [],
+            }
+        frames = bufs["frames"]
+        while len(frames) < max_frames:
+            frames.append(_buffer_like(self._head_specs[0], self.device))
+        return bufs
+
+    def _kept_trace(self, key, signature):
+        """The kept trace for `key` if it was captured against these same buffers, else None (and it is released)."""
+        held = self._kept.get(key)
+        if held is None:
+            return None
+        if held[1] != signature:
+            ttnn.release_trace(self.device, self._kept.pop(key)[0])
+            return None
+        self._kept.move_to_end(key)
+        return held[0]
+
+    def _trace_room(self):
+        """`(free, total)` bytes of the device's trace region."""
+        view = ttnn.get_memory_view(self.device, ttnn.BufferType.TRACE)
+        return view.total_bytes_free_per_bank * view.num_banks, view.total_bytes_per_bank * view.num_banks
+
+    def _keep(self, key, signature, fn, *args, **kwargs):
+        """`fn(*args, **kwargs)` run for this frame, and captured into the arena for later frames and calls. Kept
+        traces fill at most `trace_keep` of the trace region; the least recently replayed decode spans make room."""
+        if self._arena is None:
+            self._arena = _TraceArena(self.device, TRACE_ARENA_BYTES)
+        free, total = self._trace_room()
+        need = max((held[2] for held in self._kept.values()), default=16 << 20)
+        used = sum(held[2] for held in self._kept.values())
+        for old in [k for k in self._kept if k[0] == "decode"]:
+            if used + need <= self.trace_keep * total and need <= free:
+                break
+            trace_id, _, size = self._kept.pop(old)
+            ttnn.release_trace(self.device, trace_id)
+            used, free = used - size, free + size
+        trace_id, moved = self._arena.capture(fn, *args, **kwargs)
+        if moved:
+            ttnn.release_trace(self.device, trace_id)
+            self.release_traces()
+            return
+        self._kept[key] = (trace_id, signature, free - self._trace_room()[0])
+
+    def _decode_keeper(self, batch):
+        """`after` for `text.warm_decode_spans`: keeps the decode step of the span just warmed as a traced frame loop
+        keeps it the first time it reaches the span, under the cache layout that loop keys it by, so a later call
+        with this layout captures none. (A step at the capacity's span writes the shared prefix out, which changes
+        the layout: no frame loop keeps that span.)"""
+        bufs = self._loop_bufs[batch]
+        embeds, hidden = bufs["into"][1], bufs["hidden"]
+        layout = self.text.decode_layout(batch)
+
+        def keep(position):
+            span = self.text.decode_inputs(batch, position)
+            if (layout, span) not in self.text._warm_steps:
+                return
+            key = ("decode", layout, span)
+            sig = self.text.decode_signature() + (embeds.buffer_address(), hidden.buffer_address())
+            if self._kept_trace(key, sig) is None:
+                self._keep(key, sig, self.text.decode_body, embeds, out=hidden)
+
+        return keep
+
+    def _frame_loop(self, llm_hidden, x0_tt, cfg_tt, prompt_len, max_frames, live_rows, collect, traced):
+        """The audio frames, from the prefill's hidden state until every row stopped or `max_frames`:
+        `(frames, diagnostics, finished_flag, live_frames, position, stop_reason)`.
+
+        THE LOOP REPLAYS TRACES when `traced`. Dispatched op by op, a frame costs the host ~65 ms for
+        the device's ~37 ms; replayed, it costs the device's. Every tensor one part of a frame hands
+        another sits in a buffer kept for this batch (`_loop_buffers`) -- the hidden state, the frame's
+        noise, the guidance weight, its codes and their embedding, the stop flags, every frame's codes --
+        and the decode step's position goes in through `decode_inputs`, so one trace of the acoustic
+        frame and one of the decode step per attention span serve every frame of every call. A trace
+        is replayed only against the buffers it was captured with (its signature: their addresses).
+
+        A part is captured, into the arena (`_TraceArena`), right after it ran there eagerly for the
+        frame at hand: the C++ kernels key their programs on buffer addresses and a capture cannot
+        build a program. A decode span no eager step has run yet for this cache layout runs eagerly,
+        outside the arena, so whatever it allocates for itself is never an arena intermediate.
+        """
+        batch = int(llm_hidden.shape[0])
+        layout = self.text.decode_layout(batch)
+        frames, diagnostics = [], []
+        position = prompt_len
+        stop_reason = f"max_frames={max_frames}"
+        if traced:
+            bufs = self._loop_buffers(batch, llm_hidden, x0_tt[0], cfg_tt, max_frames)
+            hidden, x0, cfg, finished_flag, live_frames = (bufs[k] for k in ("hidden", "x0", "cfg", "finished", "live"))
+            into, pool = bufs["into"], bufs["frames"]
+            ttnn.copy(cfg_tt, cfg)
+            ttnn.copy(bufs["zeros"], finished_flag)
+            ttnn.copy(bufs["zeros"], live_frames)
+            head_key = ("head", batch)
+            head_sig = tuple(t.buffer_address() for t in (hidden, x0, cfg, finished_flag, live_frames, *into))
+        else:
+            finished_flag = ttnn.zeros([batch, 1], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+            live_frames = ttnn.zeros([batch, 1], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+            hidden = _buffer_like(llm_hidden, self.device)
+            x0, cfg = _buffer_like(x0_tt[0], self.device), cfg_tt
+        ttnn.copy(llm_hidden, hidden)
+        if live_rows is None:
+            reason = f"every row emitted end_audio (id {self.stop_token_id}) at frame {{}}"
+        else:
+            reason = f"the {live_rows} live rows emitted end_audio (id {self.stop_token_id}) at frame {{}}"
+
+        def rows_finished():
+            # Has every row emitted the stop token yet? ONE scalar crosses to the host per frame, straight off
+            # the 0-d reduction, and it is LOOP CONTROL -- not a token feed. Indexing the flag on the host
+            # instead (`[0]`, `.to(bool)`) fires `aten.select` / `aten._to_copy` inside the forward. With
+            # `live_rows` only those rows are waited for.
+            done = finished_flag if live_rows is None else ttnn.logical_or(finished_flag, self._idle_rows[live_rows])
+            return ttnn.sum(done, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+        pending = None  # traced: the event ending the previous frame's stop-count read, its cache fill, its index
+        try:
+            for step in range(max_frames):
+                if traced:
+                    ttnn.copy(finished_flag, bufs["finished_was"])
+                    ttnn.copy(live_frames, bufs["live_was"])
+                ttnn.copy(x0_tt[step], x0)
+                # --- acoustic: one frame of 37 codes from this hidden state
+                probe = {} if collect else None
+                head = (hidden, x0, cfg, finished_flag, live_frames)
+                if not traced:
+                    codes, embeds = self._frame_head(*head, probe=probe)
+                    self._head_specs = (_spec(codes), _spec(embeds))
+                    kept = _buffer_like(codes, self.device)
+                else:
+                    trace_id = self._kept_trace(head_key, head_sig)
+                    if trace_id is not None:
+                        ttnn.execute_trace(self.device, trace_id, cq_id=0, blocking=False)
+                    else:
+                        self._keep(head_key, head_sig, self._frame_head, *head, into=into)
+                    codes, embeds = into
+                    kept = pool[step]
+                ttnn.copy(codes, kept)
+                frames.append(kept)
+                if collect:
+                    diagnostics.append(
+                        {
+                            "llm_hidden": ttnn.to_torch(hidden).to(torch.float32).clone(),
+                            "x_final": ttnn.to_torch(probe["x_final"]).to(torch.float32).clone(),
+                            "semantic_logits": ttnn.to_torch(probe["semantic_logits"]).to(torch.float32).clone(),
+                        }
+                    )
+                if pending is not None:
+                    # TRACED, THE STOP TEST IS READ ONE FRAME LATE, while this frame runs, so the device never
+                    # waits on the host. If every row had stopped, this frame ran past the end: it is dropped and
+                    # the flags are put back as the previous frame left them.
+                    event, filled, at = pending
+                    pending = None
+                    ttnn.event_synchronize(event)
+                    if int(ttnn.to_torch(bufs["count"])) >= batch:
+                        frames.pop()
+                        ttnn.copy(bufs["finished_was"], finished_flag)
+                        ttnn.copy(bufs["live_was"], live_frames)
+                        stop_reason, self.text.filled, position = reason.format(at), filled, position - 1
+                        break
+
+                # --- feed the frame back: one more decode step against the resident KV cache makes the
+                #     next hidden state. It is queued BEFORE the stop test reads back, so the device has
+                #     it while the host waits; after the frame every row stopped at, it is never read.
+                last = step + 1 == max_frames
+                filled = self.text.filled
+                if not last:
+                    span = self.text.decode_span(position)
+                    if traced and (layout, span) in self.text._warm_steps:
+                        self.text.decode_inputs(batch, position)
+                        key = ("decode", layout, span)
+                        sig = self.text.decode_signature() + (embeds.buffer_address(), hidden.buffer_address())
+                        trace_id = self._kept_trace(key, sig)
+                        if trace_id is not None:
+                            ttnn.execute_trace(self.device, trace_id, cq_id=0, blocking=False)
+                        else:
+                            self._keep(key, sig, self.text.decode_body, embeds, out=hidden)
+                    else:
+                        self.text.decode_step(embeds, position, out=hidden)
+
+                count = rows_finished()
+                if traced and not last:
+                    # A blocking read would drain the queue, the next frame's acoustic head with it, and leave
+                    # the device idle while the host queues the decode step after it.
+                    held = bufs.get("count")
+                    if held is None:
+                        bufs["count"] = ttnn.from_device(count)
+                    else:
+                        ttnn.copy_device_to_host_tensor(count, held, blocking=False)
+                    pending = (ttnn.record_event(self.device), filled, step)
+                elif int(ttnn.to_torch(count)) >= batch:
+                    stop_reason = reason.format(step)
+                    self.text.filled = filled
+                    break
+                if last:
+                    break
+                position += 1
+        finally:
+            if traced:
+                # A host tensor a read went into stays pinned until it is freed; one still pinned when the
+                # device closes hangs `close_device`.
+                bufs.pop("count", None)
+            if self.trace_keep <= 0 or not self._trace_room()[1]:
+                self.release_traces()
+        if not traced and not collect:
+            self._warm_heads.add((batch, live_rows is None))
+        return frames, diagnostics, finished_flag, live_frames, position, stop_reason
 
     def _vocode_length(self, n_frames):
         """The bucket length `n_frames` frames reach the codec at."""
@@ -605,7 +936,9 @@ class VoxtralTTSPipeline:
 
     def prefill_trace_step(self):
         buf = self._stage_buffers["prefill"]
-        _, last = self.text.prefill_voiced(buf["ids"], buf["voice"], real_len=buf["real_len"], need_hidden=False)
+        _, last = self.text.prefill_voiced(
+            buf["ids"], buf["voice"], real_len=buf["real_len"], need_hidden=False, keep_prefix=False
+        )
         return last
 
     def prefill_trace_items(self):

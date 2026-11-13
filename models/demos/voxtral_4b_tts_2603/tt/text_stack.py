@@ -52,7 +52,10 @@ This module NEVER opens a device.
 
 from __future__ import annotations
 
+import collections
 import copy
+import hashlib
+import os
 
 import torch
 
@@ -84,6 +87,9 @@ DEFAULT_DECODE_HEADROOM = 64
 # 208-218-token preset voices tile-round to 224), the 26 layers' stash leaves the fused SwiGLU's
 # whole-activation buffer no room, so each layer's stash moves to DRAM right after the layer.
 L1_STASH_ROWS = 192
+
+# How many single-voice prompt prefixes keep their stashed k/v across calls (VOXTRAL_PREFIX_KEEP; 0: none).
+PREFIX_KEEP = int(os.environ.get("VOXTRAL_PREFIX_KEEP", "32"))
 
 # The nine stubs this module owns, as the section's own contract.
 OWNED_STUBS = (
@@ -167,6 +173,15 @@ def _stash_in_dram(block):
             t = dram
         moved.append(t)
     kv["prefix_kv"] = tuple(moved)
+
+
+def _moved(t, memory_config):
+    """A NEW tensor holding `t`'s bytes in `memory_config`, never `t` itself (whoever reads it frees it)."""
+    if t.memory_config() != memory_config:
+        return ttnn.to_memory_config(t, memory_config)
+    out = ttnn.allocate_tensor_on_device(t.shape, t.dtype, t.layout, t.device(), memory_config)
+    ttnn.copy(t, out)
+    return out
 
 
 def _row_tile(row):
@@ -283,8 +298,17 @@ class TextStack:
         self._slot_gap = 0
         self._slot_mask = None
         self._pad_cols = None
+        # A decode step's position-dependent inputs, each in ONE buffer the blocks read (`decode_inputs`), so a
+        # captured `decode_body` replays at any position of its span. Keyed by name and spec, kept; `_step_sig` is
+        # the latest step's buffer addresses.
+        self._step_bufs = {}
+        self._step_sig = ()
+        # (layout, span) pairs an eager decode step has run: every program and constant they need exists.
+        self._warm_steps = set()
         # The voice bank mixed-voice batches attend to (`stage_voices`): its layout, and its device k/v once built.
         self._bank = None
+        # A single-voice split prefill's stashed prefix k/v, by prefix (`_keep_prefix`), least recently used first.
+        self._prefixes = collections.OrderedDict()
         # Positions for the decode gather, staged ONCE at build: row p is `[p] * max_batch`, so a
         # step selects its own row with a `ttnn.slice` and the forward makes no host call at all.
         self.max_batch = int(common.DEFAULT_BATCH)
@@ -476,8 +500,13 @@ class TextStack:
         def _compact(t):
             return t[:, :, start:real].repeat(1, 1, batch, 1).contiguous()
 
+        # What the prefix chain's stash is a function of: its first `start` ids and the rows the voice replaces.
+        # Rows `start..rows` hold row 0's own text, which the tail, decode and (causally) the prefix never see.
+        voiced = torch.cat([keep[0, 0, :start, :1], placed[0, 0, :start]], dim=-1).contiguous()
+        key = (rows, start, tuple(int(i) for i in ids[0, :start]), hashlib.sha256(voiced.numpy().tobytes()).digest())
         return {
             "prefix": {
+                "key": key,
                 "real": real,
                 "rows": rows,
                 "start": start,
@@ -770,7 +799,16 @@ class TextStack:
             for t in device.get(key, ()):
                 ttnn.deallocate(t)
 
-    def prefill_voiced(self, input_ids_tt, voice, position_ids_tt=None, real_len=None, need_hidden=True, pad_mask=None):
+    def prefill_voiced(
+        self,
+        input_ids_tt,
+        voice,
+        position_ids_tt=None,
+        real_len=None,
+        need_hidden=True,
+        pad_mask=None,
+        keep_prefix=True,
+    ):
         """Prefill with the speaker's voice substituted into the prompt's `[AUDIO]` rows, ON DEVICE.
 
         Substitution, not concatenation: the ids and therefore the positions and the causal mask
@@ -778,6 +816,8 @@ class TextStack:
         `stage_voice` returned; the forward reads only those resident buffers.
         `real_len` is the real prompt length when the caller already
         padded the ids (a trace pinned at a fixed capacity); it keeps `last` on the real prompt.
+        `keep_prefix=False` runs a split prefill's prefix chain even when an earlier call kept its
+        stash: a captured prefill must run the same ops whatever earlier calls kept.
         """
         seq = int(input_ids_tt.shape[-1])
         if seq != int(voice["seq"]):
@@ -790,7 +830,7 @@ class TextStack:
             return self._prefill_multi(input_ids_tt, multi, need_hidden, pad_mask=pad_mask)
         split = voice.get("prefix")
         if split is not None and position_ids_tt is None and split["real"] == real_len:
-            return self._prefill_split(input_ids_tt, split, need_hidden, pad_mask=pad_mask)
+            return self._prefill_split(input_ids_tt, split, need_hidden, pad_mask=pad_mask, keep_prefix=keep_prefix)
         padded = _tile_ceil(seq)
         if padded != seq:
             # The same tile-aligned tail `prefill` adds: causal attention hides it and `real_len`
@@ -1004,7 +1044,28 @@ class TextStack:
         if split is not None:
             self._split_ids(input_ids_tt, split)
 
-    def _prefill_split(self, input_ids_tt, split, need_hidden, pad_mask=None):
+    def _keep_prefix(self, key):
+        """Every block's stashed prefix k/v moved to DRAM and kept under `key`, each with the memory config the
+        tail reads it in: `[(k, v)]` of `(tensor, memory_config)`. The least recently used past PREFIX_KEEP go."""
+        held = []
+        for block in self.blocks:
+            kept = []
+            for t in block.kv.pop("prefix_kv"):
+                if t is None:
+                    kept.append(None)
+                    continue
+                kept.append((_moved(t, ttnn.DRAM_MEMORY_CONFIG), t.memory_config()))
+                ttnn.deallocate(t)
+            held.append(tuple(kept))
+        self._prefixes[key] = held
+        while len(self._prefixes) > PREFIX_KEEP:
+            for kept in self._prefixes.popitem(last=False)[1]:
+                for item in kept:
+                    if item is not None:
+                        ttnn.deallocate(item[0])
+        return held
+
+    def _prefill_split(self, input_ids_tt, split, need_hidden, pad_mask=None, keep_prefix=True):
         """The voiced prefill with the shared prefix run ONCE -- see `_stage_prefix` for the layout.
 
         Every attention layer is called twice: "stash" (row 0's P prefix rows at batch 1) keeps its
@@ -1036,7 +1097,12 @@ class TextStack:
         # A decode step's norms take the FPU reduce path for their row mean (stubs' `_sq_mean`).
         # The prefix's down projection reads its activation width-sharded in its K blocks (stubs' `_down_short`).
         head_ids, tail_ids = self._split_ids(input_ids_tt, split)
-        pre_in = self._voiced(head_ids, split["keep_head"], split["placed_head"])
+        # THE PREFIX RUNS ONCE PER VOICE, not once per call: with no hidden state asked for, its chain is
+        # read only for the k/v each block stashes, and those are kept (`_keep_prefix`) for every later
+        # call with this same prefix. Every call's tail reads a copy of the kept stash.
+        key = split.get("key") if keep_prefix and PREFIX_KEEP > 0 and not need_hidden else None
+        stashed = self._prefixes.get(key) if key is not None else None
+        pre_in = None if stashed is not None else self._voiced(head_ids, split["keep_head"], split["placed_head"])
         tail_in = self._voiced(tail_ids, split["keep_tail"], split["placed_tail"])
         for block in self.blocks:
             block.kv["prefix_phase"] = "stash"
@@ -1045,8 +1111,17 @@ class TextStack:
         pre_trim = None if need_hidden else _keep_none
         tail_trim = None if need_hidden else self._last_tail_rows(batch, tail, mask_last)
         pre_after = _stash_in_dram if rows > L1_STASH_ROWS else None
+        pre_out = None
         try:
-            pre_out = self._run_chain(pre_in, self._prefill_rope(pre_in, None), trim=pre_trim, after=pre_after)
+            if stashed is None:
+                pre_out = self._run_chain(pre_in, self._prefill_rope(pre_in, None), trim=pre_trim, after=pre_after)
+                if key is not None:
+                    stashed = self._keep_prefix(key)
+            else:
+                self._prefixes.move_to_end(key)
+            if key is not None:
+                for block, held in zip(self.blocks, stashed):
+                    block.kv["prefix_kv"] = tuple(None if item is None else _moved(*item) for item in held)
             for block in self.blocks:
                 block.kv["prefix_phase"] = "extend"
                 block.kv["prefix_mask"] = prefix_mask
@@ -1061,7 +1136,8 @@ class TextStack:
                 block.kv.pop("prefix_compact", None)
                 block.kv.pop("tail_fill", None)
                 block.kv["slot_offset"] = split["gap"]
-            ttnn.deallocate(pre_in)
+            if pre_in is not None:
+                ttnn.deallocate(pre_in)
             ttnn.deallocate(tail_in)
             if padded:
                 ttnn.deallocate(prefix_mask)
@@ -1200,7 +1276,7 @@ class TextStack:
 
     # ---- decode ------------------------------------------------------------------------
 
-    def decode_step(self, embeds, position):
+    def decode_step(self, embeds, position, out=None):
         """ONE token per user: `[B, 1, 1, 3072]` -> `[B, 3072]`, from the RESIDENT cache.
 
         Nothing recomputes the prefix. Each layer appends this token's k/v to its own cache slot
@@ -1210,24 +1286,99 @@ class TextStack:
         and one nlp_create_qkv_heads_decode splits the fused qkv (in L1) by user and head; the gate,
         up and their product sit in L1 for their one reader each, as do RoPE's terms; the head merge
         untilizes only the real query rows (a zero-cost view drops the pad).
+
+        The position reaches the blocks only through `decode_inputs`, which writes it into fixed
+        buffers, so `decode_body` is the same programs on the same buffers at every position of a
+        span and replays from a captured trace (`pipeline.run_text_to_speech`). With `out`, the
+        hidden state is copied into it.
         """
-        position = int(position)
         batch = int(embeds.shape[0])
+        span = self.decode_inputs(batch, position)
+        hidden = self.decode_body(embeds, out=out)
+        self._warm_steps.add((self.decode_layout(batch), span))
+        return hidden
+
+    def decode_layout(self, batch):
+        """What, besides the span, picks a decode step's programs: the batch, the capacity, the shared prefix's
+        shape, the mask table's and whether pad columns are added."""
+        kv = (self.blocks[0].kv or {}) if self.blocks else {}
+        prefix = (kv.get("prefix_shared") or {}).get("k")
+        table = self._decode_mask if self._slot_mask is None else self._slot_mask
+        return (
+            int(batch),
+            self.kv_capacity,
+            None if prefix is None else tuple(int(s) for s in prefix.shape),
+            tuple(int(s) for s in table.shape),
+            self._pad_cols is not None,
+        )
+
+    def decode_span(self, position):
+        """The attention span of a decode step at `position`: the tile-rounded run of slots up to its own."""
+        return min(int(self.kv_capacity), _tile_ceil(int(position) + self._slot_gap + 1))
+
+    def _fixed(self, name, tensor):
+        """`tensor` copied (a byte copy) into the buffer kept for `name` at its spec. One per spec, kept, so a
+        trace kept across calls finds each input where it was captured -- the mask row widens with the span."""
+        spec = (tuple(int(s) for s in tensor.shape), tensor.dtype, tensor.layout, repr(tensor.memory_config()))
+        held = self._step_bufs.get((name, spec))
+        if held is None or not held[1].is_allocated():
+            buf = ttnn.allocate_tensor_on_device(
+                tensor.shape, tensor.dtype, tensor.layout, self.device, tensor.memory_config()
+            )
+            held = self._step_bufs[(name, spec)] = (spec, buf)
+        ttnn.copy(tensor, held[1])
+        return held[1]
+
+    def pin_prefix(self):
+        """Every layer's shared prompt prefix copied into its kept buffer (`_fixed`), so a decode trace kept from an
+        earlier call reads this prefill's prefix where it read that one's."""
+        for i, block in enumerate(self.blocks):
+            shared = (block.kv or {}).get("prefix_shared")
+            for key, tensor in list((shared or {}).items()):
+                held = self._fixed(("prefix", i, key), tensor)
+                if held is not tensor:
+                    ttnn.deallocate(tensor)
+                    shared[key] = held
+
+    def decode_signature(self):
+        """The addresses a captured `decode_body` reads and writes besides its embeds and output: this step's
+        inputs and every layer's cache and shared prefix."""
+        sig = list(self._step_sig)
+        for block in self.blocks:
+            kv = block.kv or {}
+            shared = kv.get("prefix_shared") or {}
+            for t in (kv.get("k"), kv.get("v"), shared.get("k"), shared.get("v")):
+                sig.append(None if t is None else t.buffer_address())
+        return tuple(sig)
+
+    def _slots(self, batch, slot):
+        """The cache slot every row writes this step, as the int32 `[batch]` DRAM tensor `paged_update_cache`
+        reads at run time, written from the host into its one buffer -- only when the slot changes, since a
+        host write cannot sit inside a captured step (the perf harness captures one whole `decode_step`)."""
+        name = ("slots", int(batch))
+        held = self._step_bufs.get(name)
+        if held is None:
+            buf = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([int(batch)]), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+            )
+            held = (None, buf)
+        if held[0] != int(slot):
+            host = ttnn.from_torch(torch.full((int(batch),), int(slot), dtype=torch.int32), dtype=ttnn.int32)
+            ttnn.copy_host_to_device_tensor(host, held[1])
+            held = (int(slot), held[1])
+        self._step_bufs[name] = held
+        return held[1]
+
+    def decode_inputs(self, batch, position):
+        """This step's position into the buffers `decode_body` reads: its RoPE rows, mask row and cache slot.
+        Returns the attention span, which picks the body's shapes."""
+        position = int(position)
         if self.blocks and self.blocks[0].kv is None:
             raise RuntimeError("decode_step needs a seeded KV cache: run prefill first")
         if position + self._slot_gap >= self.kv_capacity:
             raise ValueError(
                 f"position {position} (slot {position + self._slot_gap}) exceeds the KV capacity {self.kv_capacity}"
             )
-        # FOLD ONCE, at the stack entry. `[B, 1, 1, H]` is a lie about its size in TILE layout --
-        # the middle dims pad 1 -> 32, so every residual add and norm would touch 32x the data the
-        # step carries. Everything between here and the exit is elementwise or reduces over the
-        # last dim, so neither cares which leading axis holds the batch.
-        if cpp_fold_rows.supports(embeds) and int(embeds.shape[0]) == batch:
-            # cpp: the fold as ONE gather of the B real rows (tt/cpp_fold_rows), not a re-tile of the padded tensor.
-            folded = cpp_fold_rows.apply(embeds)
-        else:
-            folded = ttnn.reshape(embeds, [1, 1, batch, self.hidden_size])
         rope = self._decode_rope(batch, position)
         # The additive mask row for `position` is the same for every layer: cut it off the staged
         # table ONCE per step and hand it to each block, instead of 26 slice + tilize pairs.
@@ -1237,7 +1388,7 @@ class TextStack:
         # to the max, the row sum or P@V -- attending over `[0, span)` instead of the whole
         # capacity (sized for the 256-frame safety cap) returns the same bits for a fraction of
         # the cache reads and score passes.
-        span = min(cap, _tile_ceil(position + self._slot_gap + 1))
+        span = min(cap, self.decode_span(position))
         table = self._decode_mask if self._slot_mask is None else self._slot_mask
         mask_row = _row_tile(ttnn.reshape(ttnn.slice(table, [position, 0], [position + 1, span]), [1, 1, 1, span]))
         if getattr(self, "_pad_cols", None) is not None:
@@ -1261,15 +1412,44 @@ class TextStack:
             ],
             dim=-1,
         )
+        rope = (self._fixed("cos", rope[0]), self._fixed("sin", rope[1]))
+        mask_row = self._fixed("mask_row", mask_row)
+        sin_signed = self._fixed("sin_signed", sin_signed)
         # The C++ RoPE (tt/cpp_rope_dec) reads cos and the signed sin as full tile rows: made ONCE a step here.
         rope_full = None
         if cpp_rope_dec.enabled():
-            rope_full = (position, cpp_rope_dec.full_rows(rope[0]), cpp_rope_dec.full_rows(sin_signed))
+            rope_full = (
+                position,
+                self._fixed("cos_full", cpp_rope_dec.full_rows(rope[0])),
+                self._fixed("sin_full", cpp_rope_dec.full_rows(sin_signed)),
+            )
+        slots = self._slots(batch, position + self._slot_gap)
         for block in self.blocks:
             block.kv["mask_row"] = (position, mask_row)
             block.kv["span"] = span
             block.kv["rope_signed"] = (position, sin_signed)
             block.kv["rope_full"] = rope_full
+            block.kv["slots"] = (position, slots)
+        self._step = (position, rope)
+        self._step_sig = tuple(
+            t.buffer_address() for t in (*rope, mask_row, sin_signed, *(rope_full or (None,))[1:], slots)
+        )
+        self.filled = max(self.filled, position + 1)
+        return span
+
+    def decode_body(self, embeds, out=None):
+        """The decode step past `decode_inputs`: `[B, 1, 1, 3072]` -> `[B, 3072]` (copied into `out` if given)."""
+        position, rope = self._step
+        batch = int(embeds.shape[0])
+        # FOLD ONCE, at the stack entry. `[B, 1, 1, H]` is a lie about its size in TILE layout --
+        # the middle dims pad 1 -> 32, so every residual add and norm would touch 32x the data the
+        # step carries. Everything between here and the exit is elementwise or reduces over the
+        # last dim, so neither cares which leading axis holds the batch.
+        if cpp_fold_rows.supports(embeds) and int(embeds.shape[0]) == batch:
+            # cpp: the fold as ONE gather of the B real rows (tt/cpp_fold_rows), not a re-tile of the padded tensor.
+            folded = cpp_fold_rows.apply(embeds)
+        else:
+            folded = ttnn.reshape(embeds, [1, 1, batch, self.hidden_size])
         hidden = folded
         try:
             for block in self.blocks:
@@ -1277,21 +1457,34 @@ class TextStack:
                 if hidden is not folded:
                     ttnn.deallocate(hidden)
                 hidden = nxt
-            out = self.final_norm(hidden)
+            out_norm = self.final_norm(hidden)
         finally:
             if hidden is not folded:
                 ttnn.deallocate(hidden)
-        self.filled = max(self.filled, position + 1)
-        return ttnn.reshape(out, [batch, self.hidden_size])
+        result = ttnn.reshape(out_norm, [batch, self.hidden_size])
+        if out is None:
+            return result
+        ttnn.copy(result, out)
+        ttnn.deallocate(out_norm)
+        return out
 
-    def warm_decode_spans(self, embeds, position):
-        """One `decode_step` at each attention span from `position` to the capacity, so the later frames
-        of a call with this prompt layout compile nothing. The slots it writes sit past every position
-        decoded so far, and each is written again before any later decode reads it."""
-        filled = self.filled
+    def span_positions(self, position, end=None):
+        """A position in each attention span from `position`'s to `end`'s (default: the last the capacity holds), in
+        order."""
         last = self.kv_capacity - self._slot_gap - 1
-        for step_position in list(range(position, last, ttnn.TILE_SIZE)) + [last]:
+        end = last if end is None else min(int(end), last)
+        return list(range(int(position), end, ttnn.TILE_SIZE)) + [end]
+
+    def warm_decode_spans(self, embeds, position, end=None, after=None):
+        """One `decode_step` at each attention span from `position` to `end` (default: the capacity), so the
+        later frames of a call with this prompt layout compile nothing; `after(position)` runs after each. The
+        slots it writes sit past every position decoded so far, and each is written again before any later
+        decode reads it."""
+        filled = self.filled
+        for step_position in self.span_positions(position, end):
             ttnn.deallocate(self.decode_step(embeds, step_position))
+            if after is not None:
+                after(step_position)
         self.filled = filled
 
     def _decode_rope(self, batch, position):
@@ -1362,7 +1555,8 @@ class TextStack:
             }
 
     def reset_cache(self):
-        """Free every block's resident cache. The next prefill re-seeds them."""
+        """Free every block's resident cache. The next prefill re-seeds them. A pinned prefix stays (`pin_prefix`)."""
+        pinned = {id(held[1]) for held in self._step_bufs.values()}
         for block in self.blocks:
             kv = block.kv
             block.kv = None
@@ -1370,7 +1564,7 @@ class TextStack:
                 continue
             shared = kv.get("prefix_shared") or {}
             for tensor in (kv.get("k"), kv.get("v"), *(kv.get("resident") or ()), *shared.values()):
-                if tensor is None:
+                if tensor is None or id(tensor) in pinned:
                     continue
                 try:
                     ttnn.deallocate(tensor)

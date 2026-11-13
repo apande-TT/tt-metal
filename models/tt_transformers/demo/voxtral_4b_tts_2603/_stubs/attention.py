@@ -72,7 +72,20 @@ def _divisors(n):
     return [d for d in range(1, n + 1) if n % d == 0]
 
 
+_MCAST_CFGS = {}
+
+
 def _mcast_cfg(x, w, rows, out_dtype):
+    """`_search_mcast_cfg`, searched once per shape: it reads nothing else, and searching costs the host more
+    than dispatching the matmul it configures."""
+    grid = x.device().compute_with_storage_grid_size()
+    key = (int(grid.x), int(grid.y), int(rows), x.dtype, tuple(int(d) for d in w.shape), w.dtype, out_dtype)
+    if key not in _MCAST_CFGS:
+        _MCAST_CFGS[key] = _search_mcast_cfg(x, w, rows, out_dtype)
+    return _MCAST_CFGS[key]
+
+
+def _search_mcast_cfg(x, w, rows, out_dtype):
     """A full-grid 2D-multicast program config for a tall `[rows, K] x [K, N]` linear, or None.
 
     M goes over the grid rows and N over the grid columns. Per-core M/N are searched a few tiles
@@ -1090,8 +1103,14 @@ def build(device, torch_module):
             )
             if q_rows != groups:
                 q = ttnn.reshape(q, full, full)
-        # A split prefill leaves dead slots before the tail: position p lives at slot p + offset.
-        idxs = [int(position) + int(kv_cache.get("slot_offset", 0))] * batch
+        # A split prefill leaves dead slots before the tail: position p lives at slot p + offset. The text
+        # stack hands the slot over as a device tensor (`slots`), read at run time, so a captured step replays
+        # at any position; a caller that stages none passes the slot itself.
+        slots = kv_cache.get("slots")
+        if slots is not None and slots[0] == int(position):
+            target = {"update_idxs_tensor": slots[1]}
+        else:
+            target = {"update_idxs": [int(position) + int(kv_cache.get("slot_offset", 0))] * batch}
         # `paged_update_cache` wants the decode layout `[1, B, n_kv, head_dim]` AND it wants that
         # tensor HEIGHT-SHARDED, one user per core -- it is part of the decode op set even though
         # the rest of that set is gone from this path ("Expect input_tensor to be sharded"). The
@@ -1103,7 +1122,7 @@ def build(device, torch_module):
                     tensor,
                     _decode_shard(tensor.device(), batch, head_dim),
                 ),
-                update_idxs=idxs,
+                **target,
             )
         ttnn.deallocate(k)
         ttnn.deallocate(v)

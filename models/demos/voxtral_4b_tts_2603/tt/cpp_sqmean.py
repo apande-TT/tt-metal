@@ -23,6 +23,8 @@ import numpy as np
 
 import ttnn
 
+from . import cpp_descs
+
 _DIR = pathlib.Path(__file__).resolve().parent / "cpp_sqmean_kernels"
 _READER = str(_DIR / "reader.cpp")
 _COMPUTE = str(_DIR / "compute.cpp")
@@ -122,68 +124,82 @@ def _sq_mean_quad(x, memory_config=None):
     reduce on the assembled face pair. Every mean is still the stock one, bit for bit."""
     device = x.device()
     shape = [int(d) for d in x.shape]
-    rows = 1
-    for d in shape[:-1]:
-        rows *= d
-    dim = shape[-1]
-    wt = dim // _TILE
-    units = 4 * (rows // _TILE)
-    grid = device.compute_with_storage_grid_size()
-    gx = int(grid.x)
-    cores = ttnn.num_cores_to_corerangeset(units, grid, row_wise=True)
     y = ttnn.allocate_tensor_on_device(
         ttnn.Shape(shape[:-1] + [1]), ttnn.float32, ttnn.TILE_LAYOUT, device, memory_config or x.memory_config()
     )
     xa, ya = x.buffer_address(), y.buffer_address()
-    rr, rc, rw = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    for c in range(units):
-        cy, cx = divmod(c, gx)
-        row, face = c // 4, c % 4
-        role, half = face % 2, face // 2
-        partner = c - 1 if role else c + 1
-        py, px = divmod(partner, gx)
-        pcore = device.worker_core_from_logical_core(ttnn.CoreCoord(px, py))
-        rr[cx][cy] = [xa, row, face]
-        rc[cx][cy] = [role]
-        rw[cx][cy] = [role, ya, row, half, int(pcore.x), int(pcore.y)]
-    kernels = [
-        ttnn.KernelDescriptor(
-            kernel_source=_READER4,
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores,
-            compile_time_args=[wt, _BATCH4] + _accessor_args(x),
-            runtime_args=rr,
-            config=ttnn.ReaderConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=_COMPUTE4,
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores,
-            compile_time_args=[wt, _BATCH4, _inv_bits(dim)],
-            runtime_args=rc,
-            config=ttnn.ComputeConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=_WRITER4,
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores,
-            compile_time_args=_accessor_args(y),
-            runtime_args=rw,
-            config=ttnn.WriterConfigDescriptor(),
-        ),
-    ]
-    _cfg(kernels[1].config, (0, 2))
-    cbs = [
-        _fp32_cb(cores, 0, 2 * _BATCH4),  # x faces, four tiles' to a CB slot
-        _fp32_cb(cores, 1, 1),  # this core's folded face (face 0 of the tile)
-        _fp32_cb(cores, 2, 1),  # the assembled [even face | odd face] tile (role 0)
-        _fp32_cb(cores, 16, 1),  # the reduced half
-    ]
-    sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=cores, initial_value=0)]
-    desc = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
-    key = ("voxtral_cpp_sqmean4", units, wt, xa, ya, str(memory_config))
-    desc.custom_program_hash = hash(key) & 0xFFFFFFFFFFFFFFFF
-    ttnn.generic_op([x, y], desc)
+
+    def build():
+        rows = 1
+        for d in shape[:-1]:
+            rows *= d
+        dim = shape[-1]
+        wt = dim // _TILE
+        units = 4 * (rows // _TILE)
+        grid = device.compute_with_storage_grid_size()
+        gx = int(grid.x)
+        cores = ttnn.num_cores_to_corerangeset(units, grid, row_wise=True)
+        rr, rc, rw = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c in range(units):
+            cy, cx = divmod(c, gx)
+            row, face = c // 4, c % 4
+            role, half = face % 2, face // 2
+            partner = c - 1 if role else c + 1
+            py, px = divmod(partner, gx)
+            pcore = device.worker_core_from_logical_core(ttnn.CoreCoord(px, py))
+            rr[cx][cy] = [xa, row, face]
+            rc[cx][cy] = [role]
+            rw[cx][cy] = [role, ya, row, half, int(pcore.x), int(pcore.y)]
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=_READER4,
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cores,
+                compile_time_args=[wt, _BATCH4] + _accessor_args(x),
+                runtime_args=rr,
+                config=ttnn.ReaderConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=_COMPUTE4,
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cores,
+                compile_time_args=[wt, _BATCH4, _inv_bits(dim)],
+                runtime_args=rc,
+                config=ttnn.ComputeConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=_WRITER4,
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cores,
+                compile_time_args=_accessor_args(y),
+                runtime_args=rw,
+                config=ttnn.WriterConfigDescriptor(),
+            ),
+        ]
+        _cfg(kernels[1].config, (0, 2))
+        cbs = [
+            _fp32_cb(cores, 0, 2 * _BATCH4),  # x faces, four tiles' to a CB slot
+            _fp32_cb(cores, 1, 1),  # this core's folded face (face 0 of the tile)
+            _fp32_cb(cores, 2, 1),  # the assembled [even face | odd face] tile (role 0)
+            _fp32_cb(cores, 16, 1),  # the reduced half
+        ]
+        sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=cores, initial_value=0)]
+        desc = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+        key = ("voxtral_cpp_sqmean4", units, wt, xa, ya, str(memory_config))
+        desc.custom_program_hash = hash(key) & 0xFFFFFFFFFFFFFFFF
+        return desc
+
+    key = (
+        "sqmean4",
+        device.id(),
+        tuple(shape),
+        str(x.memory_config()),
+        str(y.memory_config()),
+        str(memory_config),
+        xa,
+        ya,
+    )
+    ttnn.generic_op([x, y], cpp_descs.cached(key, build))
     return y
 
 

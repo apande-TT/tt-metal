@@ -73,7 +73,20 @@ def _divisors(n):
     return [d for d in range(1, n + 1) if n % d == 0]
 
 
+_MCAST_CFGS = {}
+
+
 def _mcast_cfg(x, w, rows, out_dtype):
+    """`_search_mcast_cfg`, searched once per shape: it reads nothing else, and searching costs the host more
+    than dispatching the matmul it configures."""
+    grid = x.device().compute_with_storage_grid_size()
+    key = (int(grid.x), int(grid.y), int(rows), x.dtype, tuple(int(d) for d in w.shape), w.dtype, out_dtype)
+    if key not in _MCAST_CFGS:
+        _MCAST_CFGS[key] = _search_mcast_cfg(x, w, rows, out_dtype)
+    return _MCAST_CFGS[key]
+
+
+def _search_mcast_cfg(x, w, rows, out_dtype):
     """A full-grid 2D-multicast program config for a tall `[rows, K] x [K, N]` linear, or None.
 
     M goes over the grid rows and N over the grid columns. Per-core M/N are searched a few tiles
@@ -845,9 +858,28 @@ def _prefill_sdpa(q, k, v, kv_cache, keep=None):
         kv_cache["prefix_kv"] = (k, v)
         return None, None, None
     # The attention output's only reader is the head merge right after: L1.
-    a = ttnn.transformer.scaled_dot_product_attention(
-        q, k, v, is_causal=True, scale=1.0, program_config=_sdpa_cfg(q), memory_config=ttnn.L1_MEMORY_CONFIG
-    )
+    # A ragged batch left-/right-pads each body to the common width and stages an additive
+    # [1, 1, S, S] (or [B, 1, S, S]) mask that closes every row's pad columns -- causal folded
+    # IN, so is_causal is off. With no pad (the graduated case) there is no mask and this is the
+    # unchanged is_causal path, bit-identical to what the per-component PCC test graduated on.
+    # (check_mask_equiv.py: is_causal == additive-causal-mask at PCC 1.0, and an additive pad
+    # mask == physically dropping those keys at PCC 1.0.)
+    prefill_mask = kv_cache.get("prefill_mask") if kv_cache is not None else None
+    if prefill_mask is not None:
+        a = ttnn.transformer.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            is_causal=False,
+            attn_mask=prefill_mask,
+            scale=1.0,
+            program_config=_sdpa_cfg(q),
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+    else:
+        a = ttnn.transformer.scaled_dot_product_attention(
+            q, k, v, is_causal=True, scale=1.0, program_config=_sdpa_cfg(q), memory_config=ttnn.L1_MEMORY_CONFIG
+        )
     if phase == "stash":
         kv_cache["prefix_kv"] = (k, v)
         return a, None, None
@@ -1364,8 +1396,14 @@ def build(device, torch_module):
             )
             if q_rows != groups:
                 q = ttnn.reshape(q, full, full)
-        # A split prefill leaves dead slots before the tail: position p lives at slot p + offset.
-        idxs = [int(position) + int(kv_cache.get("slot_offset", 0))] * batch
+        # A split prefill leaves dead slots before the tail: position p lives at slot p + offset. The text
+        # stack hands the slot over as a device tensor (`slots`), read at run time, so a captured step replays
+        # at any position; a caller that stages none passes the slot itself.
+        slots = kv_cache.get("slots")
+        if slots is not None and slots[0] == int(position):
+            target = {"update_idxs_tensor": slots[1]}
+        else:
+            target = {"update_idxs": [int(position) + int(kv_cache.get("slot_offset", 0))] * batch}
         # `paged_update_cache` wants the decode layout `[1, B, n_kv, head_dim]` AND it wants that
         # tensor HEIGHT-SHARDED, one user per core -- it is part of the decode op set even though
         # the rest of that set is gone from this path ("Expect input_tensor to be sharded"). The
@@ -1377,7 +1415,7 @@ def build(device, torch_module):
                     tensor,
                     _decode_shard(tensor.device(), batch, head_dim),
                 ),
-                update_idxs=idxs,
+                **target,
             )
         ttnn.deallocate(k)
         ttnn.deallocate(v)

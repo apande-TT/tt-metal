@@ -22,6 +22,8 @@ import struct
 
 import ttnn
 
+from . import cpp_descs
+
 _DIR = pathlib.Path(__file__).resolve().parent / "cpp_qkv_rope_kernels"
 _READER = str(_DIR / "reader.cpp")
 _WRITER = str(_DIR / "writer.cpp")
@@ -87,79 +89,100 @@ def apply(qkv, n_heads, n_kv, cos, sin, v_memory_config=None):
     `v_memory_config`, default L1) -- the stock head split + `rotary_embedding` pair, bit for bit."""
     device = qkv.device()
     s, d = int(cos.shape[-2]), int(cos.shape[-1])
-    wt, rt = d // _TILE, s // _TILE
-    roww = (n_heads + 2 * n_kv) * wt
     l1 = ttnn.L1_MEMORY_CONFIG
     q = ttnn.allocate_tensor_on_device(ttnn.Shape([1, n_heads, s, d]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, l1)
     k = ttnn.allocate_tensor_on_device(ttnn.Shape([1, n_kv, s, d]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, l1)
     v = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, n_kv, s, d]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, v_memory_config or l1
     )
-    units = (n_heads + n_kv) * rt  # (tile row, q / k head) units: every core takes the same count
-    ncores = _split(device, units)
-    per = units // ncores
-    vunits = n_kv * rt
-    vbase, vextra = divmod(vunits, ncores)
-    grid = device.compute_with_storage_grid_size()
-    gx = int(grid.x)
-    cores = ttnn.num_cores_to_corerangeset(ncores, grid, row_wise=True)
     xa, ca, sa = qkv.buffer_address(), cos.buffer_address(), sin.buffer_address()
     qa, ka, va = q.buffer_address(), k.buffer_address(), v.buffer_address()
-    rr, rw, rc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    w0 = 0
-    for c in range(ncores):
-        cy, cx = divmod(c, gx)
-        nv = vbase + (1 if c < vextra else 0)
-        rr[cx][cy] = [xa, ca, sa, c * per, per, w0, nv]
-        rw[cx][cy] = [qa, ka, va, c * per, per, w0, nv]
-        rc[cx][cy] = [c * per, per]
-        w0 += nv
-    kernels = [
-        ttnn.KernelDescriptor(
-            kernel_source=_READER,
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores,
-            compile_time_args=[wt, wt // 2, n_heads, n_kv, roww, _MINUS_ONE_BF16]
-            + _accessor_args(qkv)
-            + _accessor_args(cos)
-            + _accessor_args(sin),
-            runtime_args=rr,
-            config=ttnn.ReaderConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=_WRITER,
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores,
-            compile_time_args=[wt, n_heads, n_kv, rt] + _accessor_args(q) + _accessor_args(k) + _accessor_args(v),
-            runtime_args=rw,
-            config=ttnn.WriterConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=_COMPUTE,
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores,
-            compile_time_args=[wt, n_heads + n_kv],
-            runtime_args=rc,
-            config=ttnn.ComputeConfigDescriptor(),
-        ),
-    ]
-    cfg = kernels[2].config
-    # The stock multi-tile factory's ComputeConfigDescriptor{}: HiFi4, 16-bit DEST.
-    cfg.math_fidelity = ttnn.MathFidelity.HiFi4
-    cfg.fp32_dest_acc_en = False
-    cfg.math_approx_mode = False
-    cbs = [
-        _cb(cores, 0, 2 * wt),  # input
-        _cb(cores, 1, 2 * wt),  # rotated input
-        _cb(cores, 2, 2 * wt),  # cos
-        _cb(cores, 3, 2 * wt),  # sin
-        _cb(cores, 4, 1),  # the -1 scalar
-        _cb(cores, 24, wt),  # rotated interm (half a row)
-        _cb(cores, 25, wt),  # cos interm (a row)
-        _cb(cores, 26, wt),  # sin interm (a row)
-        _cb(cores, 16, 2 * wt),  # out
-        _cb(cores, 17, 2 * wt),  # v pass-through
-    ]
-    desc = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-    ttnn.generic_op([qkv, cos, sin, q, k, v], desc)
+
+    def build():
+        wt, rt = d // _TILE, s // _TILE
+        roww = (n_heads + 2 * n_kv) * wt
+        units = (n_heads + n_kv) * rt  # (tile row, q / k head) units: every core takes the same count
+        ncores = _split(device, units)
+        per = units // ncores
+        vunits = n_kv * rt
+        vbase, vextra = divmod(vunits, ncores)
+        grid = device.compute_with_storage_grid_size()
+        gx = int(grid.x)
+        cores = ttnn.num_cores_to_corerangeset(ncores, grid, row_wise=True)
+        rr, rw, rc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        w0 = 0
+        for c in range(ncores):
+            cy, cx = divmod(c, gx)
+            nv = vbase + (1 if c < vextra else 0)
+            rr[cx][cy] = [xa, ca, sa, c * per, per, w0, nv]
+            rw[cx][cy] = [qa, ka, va, c * per, per, w0, nv]
+            rc[cx][cy] = [c * per, per]
+            w0 += nv
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=_READER,
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cores,
+                compile_time_args=[wt, wt // 2, n_heads, n_kv, roww, _MINUS_ONE_BF16]
+                + _accessor_args(qkv)
+                + _accessor_args(cos)
+                + _accessor_args(sin),
+                runtime_args=rr,
+                config=ttnn.ReaderConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=_WRITER,
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cores,
+                compile_time_args=[wt, n_heads, n_kv, rt] + _accessor_args(q) + _accessor_args(k) + _accessor_args(v),
+                runtime_args=rw,
+                config=ttnn.WriterConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=_COMPUTE,
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cores,
+                compile_time_args=[wt, n_heads + n_kv],
+                runtime_args=rc,
+                config=ttnn.ComputeConfigDescriptor(),
+            ),
+        ]
+        cfg = kernels[2].config
+        # The stock multi-tile factory's ComputeConfigDescriptor{}: HiFi4, 16-bit DEST.
+        cfg.math_fidelity = ttnn.MathFidelity.HiFi4
+        cfg.fp32_dest_acc_en = False
+        cfg.math_approx_mode = False
+        cbs = [
+            _cb(cores, 0, 2 * wt),  # input
+            _cb(cores, 1, 2 * wt),  # rotated input
+            _cb(cores, 2, 2 * wt),  # cos
+            _cb(cores, 3, 2 * wt),  # sin
+            _cb(cores, 4, 1),  # the -1 scalar
+            _cb(cores, 24, wt),  # rotated interm (half a row)
+            _cb(cores, 25, wt),  # cos interm (a row)
+            _cb(cores, 26, wt),  # sin interm (a row)
+            _cb(cores, 16, 2 * wt),  # out
+            _cb(cores, 17, 2 * wt),  # v pass-through
+        ]
+        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+
+    key = (
+        "qkv_rope",
+        device.id(),
+        s,
+        d,
+        int(n_heads),
+        int(n_kv),
+        str(qkv.memory_config()),
+        str(cos.memory_config()),
+        str(sin.memory_config()),
+        str(v.memory_config()),
+        xa,
+        ca,
+        sa,
+        qa,
+        ka,
+        va,
+    )
+    ttnn.generic_op([qkv, cos, sin, q, k, v], cpp_descs.cached(key, build))
     return q, k, v

@@ -24,6 +24,8 @@ import pathlib
 
 import ttnn
 
+from . import cpp_descs
+
 _DIR = pathlib.Path(__file__).resolve().parent / "cpp_bcast_mul_kernels"
 _READER = str(_DIR / "reader.cpp")
 _COMPUTE = str(_DIR / "compute.cpp")
@@ -123,68 +125,84 @@ def mul_col(a, b, dtype=None, memory_config=None):
     shape = [int(d) for d in a.shape]
     out_dtype = dtype or a.dtype
     mc = memory_config or a.memory_config()
-    wt = shape[-1] // _TILE
-    rows = 1
-    for d in shape[:-1]:
-        rows *= d
-    total = (rows // _TILE) * wt
-    grid = device.compute_with_storage_grid_size()
-    gx, gy = int(grid.x), int(grid.y)
-    per = max(-(-total // (gx * gy)), _MIN_TILES)
-    ncores = -(-total // per)
-    nbr = min(_CH, (_CH - 1) // wt + 2)
-    cores = ttnn.num_cores_to_corerangeset(ncores, grid, row_wise=True)
     y = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), out_dtype, ttnn.TILE_LAYOUT, device, mc)
     aa, ba, ya = a.buffer_address(), b.buffer_address(), y.buffer_address()
-    rr, rc, rw = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    t0 = 0
-    for c in range(ncores):
-        cy, cx = divmod(c, gx)
-        n = min(per, total - t0)
-        rr[cx][cy] = [aa, ba, t0, n]
-        rc[cx][cy] = [t0, n]
-        rw[cx][cy] = [ya, t0, n]
-        t0 += n
-    kernels = [
-        ttnn.KernelDescriptor(
-            kernel_source=_READER,
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores,
-            compile_time_args=[wt, _CH, nbr] + _accessor_args(a) + _accessor_args(b),
-            runtime_args=rr,
-            config=ttnn.ReaderConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=_COMPUTE,
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores,
-            compile_time_args=[wt, _CH, nbr, int(out_dtype == ttnn.bfloat16)],
-            runtime_args=rc,
-            config=ttnn.ComputeConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=_WRITER,
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores,
-            compile_time_args=[_CH] + _accessor_args(y),
-            runtime_args=rw,
-            config=ttnn.WriterConfigDescriptor(),
-        ),
-    ]
-    cfg = kernels[1].config
-    # binary_ng's float32 SFPU config: fp32 DEST, both inputs unpacked straight to DEST, the other fields at
-    # their defaults (approx off, half-sync DEST, default bf8 packing).
-    cfg.fp32_dest_acc_en = True
-    modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
-    modes[0] = modes[1] = ttnn.UnpackToDestMode.UnpackToDestFp32
-    cfg.unpack_to_dest_mode = modes
-    cbs = [
-        _cb(cores, 0, ttnn.float32, 2 * _CH),
-        _cb(cores, 1, ttnn.float32, 2 * nbr),
-        _cb(cores, 16, out_dtype, 2 * _CH),
-    ]
-    # No custom_program_hash: one keyed on buffer addresses misses the program cache inside a trace capture.
-    ttnn.generic_op([a, b, y], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+
+    def build():
+        wt = shape[-1] // _TILE
+        rows = 1
+        for d in shape[:-1]:
+            rows *= d
+        total = (rows // _TILE) * wt
+        grid = device.compute_with_storage_grid_size()
+        gx, gy = int(grid.x), int(grid.y)
+        per = max(-(-total // (gx * gy)), _MIN_TILES)
+        ncores = -(-total // per)
+        nbr = min(_CH, (_CH - 1) // wt + 2)
+        cores = ttnn.num_cores_to_corerangeset(ncores, grid, row_wise=True)
+        rr, rc, rw = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        t0 = 0
+        for c in range(ncores):
+            cy, cx = divmod(c, gx)
+            n = min(per, total - t0)
+            rr[cx][cy] = [aa, ba, t0, n]
+            rc[cx][cy] = [t0, n]
+            rw[cx][cy] = [ya, t0, n]
+            t0 += n
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=_READER,
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cores,
+                compile_time_args=[wt, _CH, nbr] + _accessor_args(a) + _accessor_args(b),
+                runtime_args=rr,
+                config=ttnn.ReaderConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=_COMPUTE,
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cores,
+                compile_time_args=[wt, _CH, nbr, int(out_dtype == ttnn.bfloat16)],
+                runtime_args=rc,
+                config=ttnn.ComputeConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=_WRITER,
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cores,
+                compile_time_args=[_CH] + _accessor_args(y),
+                runtime_args=rw,
+                config=ttnn.WriterConfigDescriptor(),
+            ),
+        ]
+        cfg = kernels[1].config
+        # binary_ng's float32 SFPU config: fp32 DEST, both inputs unpacked straight to DEST, the other fields at
+        # their defaults (approx off, half-sync DEST, default bf8 packing).
+        cfg.fp32_dest_acc_en = True
+        modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
+        modes[0] = modes[1] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        cbs = [
+            _cb(cores, 0, ttnn.float32, 2 * _CH),
+            _cb(cores, 1, ttnn.float32, 2 * nbr),
+            _cb(cores, 16, out_dtype, 2 * _CH),
+        ]
+        # No custom_program_hash: one keyed on buffer addresses misses the program cache inside a trace capture.
+        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+
+    key = (
+        "bcast_mul",
+        device.id(),
+        tuple(shape),
+        str(out_dtype),
+        str(a.memory_config()),
+        str(b.memory_config()),
+        str(mc),
+        aa,
+        ba,
+        ya,
+    )
+    ttnn.generic_op([a, b, y], cpp_descs.cached(key, build))
     if _AB:
         _ab_compare(a, b, y, out_dtype, mc)
     return y
