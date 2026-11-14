@@ -411,6 +411,8 @@ QK_NO_GUARD_HIFI4 = False
 QK_LANES4 = False
 # With it: the lead term as ONE plain product (no exact lanes): [a0 | rest a] @ [b0 | rest b]^T, K = 128 + the rest
 QK_LANES1 = False
+# With it: drop this index of its trailing limb terms (2 limbs: 0 = a0 x b1, 1 = a1 x b0; None: keep all)
+QK1_DROP_REST = None
 # the 3-limb transposed product's (QK^T's) limb terms (i, j) to leave out, e.g. ((1, 1),): one of the three order-2
 # terms (~2^-16 of the logits each), one 128-wide block less of the K-stacked product's K
 QK_DROP_TERMS = ()
@@ -1320,6 +1322,8 @@ def _unguarded_qk(stacked, pa0, pb0, rest, keep):
 
 def _unguarded_qk1(pa0, pb0, rest, keep):
     """_unguarded_qk with NO exact lanes: [a's lead | rest a limbs] @ [b's lead | rest b]^T as one product."""
+    if QK1_DROP_REST is not None and len(rest) > 1:  # (one trailing limb term dropped: K one D narrower)
+        rest = [t for i, t in enumerate(rest) if i != QK1_DROP_REST]
     rest_b = [pb for _, pb in rest]
     kr2, kr2_kept = _b_side(keep, "kr_fold1", [pb0] + rest_b, lambda: ttnn.concat([pb0] + rest_b, dim=-1))
     xs2 = ttnn.concat([pa0] + [pa for pa, _ in rest], dim=-1)

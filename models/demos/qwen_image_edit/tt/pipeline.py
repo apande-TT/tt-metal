@@ -484,6 +484,8 @@ class TtQwenImageEditPipeline:
             (_te_attention, "QK_LANES4", True),
             # (and its lead term as one plain product, no exact lanes: K 768 -> 384)
             (_te_attention, "QK_LANES1", True),
+            # (and without its a1 x b0 limb term: q rounded to bf16 against the 2-limb k, K 384 -> 256)
+            (_te_attention, "QK1_DROP_REST", 1),
             # (and as a 2-limb split: without its three ~2^-16 order-2 limb terms a1 x b1, a0 x b2, a2 x b0 -- K 1152 ->
             # 768 -- and without forming q's and k's third limbs. a1 x b1 alone was -15 ms/step for 0.0002 PCC; the
             # other two -3 ms/step for 0.0023: restore them (QK_DROP_TERMS ((1, 1),) at 3 limbs) to buy PCC back)
