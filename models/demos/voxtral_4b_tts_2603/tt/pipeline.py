@@ -932,13 +932,16 @@ class VoxtralTTSPipeline:
             "real_len": real_len,
             "batch": users,
         }
-        return self._stage_buffers["prefill"]
+        buf = self._stage_buffers["prefill"]
+        # The voice's first prefill runs its prefix chain and keeps the prefix k/v; it runs HERE, so a captured
+        # step reads that kept stash as every later request in the voice does, and never captures the keep itself.
+        _, last = self.text.prefill_voiced(buf["ids"], buf["voice"], real_len=real_len, need_hidden=False)
+        ttnn.deallocate(last)
+        return buf
 
     def prefill_trace_step(self):
         buf = self._stage_buffers["prefill"]
-        _, last = self.text.prefill_voiced(
-            buf["ids"], buf["voice"], real_len=buf["real_len"], need_hidden=False, keep_prefix=False
-        )
+        _, last = self.text.prefill_voiced(buf["ids"], buf["voice"], real_len=buf["real_len"], need_hidden=False)
         return last
 
     def prefill_trace_items(self):
