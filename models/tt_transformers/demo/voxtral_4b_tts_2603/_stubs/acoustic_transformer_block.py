@@ -56,6 +56,20 @@ _TALL_COMPUTE = ttnn.WormholeComputeKernelConfig(
 _TILE_BYTES = {ttnn.float32: 4096, ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576}
 _L1_BUDGET = 1_100_000
 
+# The fastest (per_core_N, K block) measured for the acoustic transformer's short float32 x bf16 linears on the
+# P150 grid, by (row tiles, K tiles, N tiles), trace-timed per call. In a narrow K block each core's weight
+# stream overlaps its math from the first block on; the widest block that fits L1 makes every core wait out a
+# whole block first and leaves the last block's math after the stream. A narrower block regroups the same
+# float32 K sum (within 2e-6 of the widest, 250x under the tf32 rounding of the activation itself). Listed
+# shapes skip `_down_2d`, whose 2D grid streams the weight through one core per grid column.
+_SHORT_TUNED = {
+    (6, 96, 288): (3, 3),  # FFN gate / up, 192 rows: 193 -> 155 us
+    (6, 96, 192): (2, 6),  # fused QKV, 192 rows: 125 -> 107 us
+    (2, 96, 288): (3, 4),  # readout FFN gate / up, 64 rows: 161 -> 142 us
+    (2, 288, 96): (2, 4),  # readout FFN down, 64 rows: 160 -> 140 us
+    (2, 128, 96): (2, 4),  # readout o_proj, 64 rows: 81 -> 66 us
+}
+
 
 _MCAST_CFGS = {}
 
@@ -122,12 +136,15 @@ def _short_cfg(x, w, rows, out_dtype, k_block=None):
     gx, gy = int(grid.x), int(grid.y)
     mt, kt, nt = rows // 32, int(w.shape[-2]) // 32, int(w.shape[-1]) // 32
     per_n = next(p for p in range(-(-nt // (gx * gy)), nt + 1) if nt % p == 0)
+    tuned = None if k_block else _SHORT_TUNED.get((mt, kt, nt))
+    if tuned:
+        per_n = tuned[0]
     size = lambda dt: _TILE_BYTES.get(dt, 2048)
     fixed = mt * per_n * (size(out_dtype) + (0 if out_dtype == ttnn.float32 else 4096))
     kb = next(
         (
             c
-            for c in ((k_block,) if k_block else (32, 24, 16, 12, 8, 6, 4, 3, 2, 1))
+            for c in ((k_block,) if k_block else (tuned[1],) if tuned else (32, 24, 16, 12, 8, 6, 4, 3, 2, 1))
             if kt % c == 0 and fixed + 2 * c * (mt * size(x.dtype) + per_n * size(w.dtype)) <= _L1_BUDGET
         ),
         None,
@@ -185,13 +202,15 @@ def _down_2d(x, w, **kwargs):
     leaves ONE core to read and multicast the whole float32 activation (7 MB at 192 rows) block by
     block, which every weight reader waits on. Here M goes over the grid rows (one activation row
     sender each) and N over the grid columns, at `_short_cfg`'s own K block, so each output tile
-    sums the same K blocks in the same order. Falls back to `_lin`'s choice when the blocks outgrow L1.
+    sums the same K blocks in the same order. Falls back to `_lin`'s choice when the blocks outgrow L1,
+    and keeps it for the shapes `_SHORT_TUNED` lists.
     """
     shape = [int(d) for d in x.shape]
     rows = 1
     for d in shape[:-1]:
         rows *= d
-    if 32 <= rows < 256 and rows % 32 == 0 and "program_config" not in kwargs:
+    tuned = (rows // 32, int(w.shape[-2]) // 32, int(w.shape[-1]) // 32) in _SHORT_TUNED
+    if 32 <= rows < 256 and rows % 32 == 0 and "program_config" not in kwargs and not tuned:
         grid = x.device().compute_with_storage_grid_size()
         gx, gy = int(grid.x), int(grid.y)
         mt, nt = rows // 32, int(w.shape[-1]) // 32

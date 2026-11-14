@@ -177,6 +177,33 @@ def _lin(x, w, **kwargs):
     return ttnn.reshape(y, shape[:-1] + [int(y.shape[-1])])
 
 
+def _whole_k_cfg(x, w):
+    """The velocity head's `[rows, K] x [K, 36]`: one output tile a core, the whole K as one block.
+
+    ttnn's default for it (`MatmulMultiCoreProgramConfig`) reads K one tile pair at a time on four cores;
+    this is the same sequential float32 DEST sum over K, bit for bit, read as one block a core (73 -> 18 us).
+    None when the grid or L1 cannot hold it.
+    """
+    grid = x.device().compute_with_storage_grid_size()
+    rows = 1
+    for d in list(x.shape)[:-1]:
+        rows *= int(d)
+    mt, kt, nt = rows // 32, int(w.shape[-2]) // 32, int(w.padded_shape[-1]) // 32
+    size = lambda dt: _TILE_BYTES.get(dt, 2048)
+    if rows % 32 or mt > int(grid.y) or nt > int(grid.x) or kt * (size(x.dtype) + size(w.dtype)) > _L1_BUDGET:
+        return None
+    return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=(int(grid.x), int(grid.y)),
+        in0_block_w=kt,
+        out_subblock_h=1,
+        out_subblock_w=1,
+        per_core_M=1,
+        per_core_N=1,
+        transpose_mcast=False,
+        fused_activation=None,
+    )
+
+
 # --------------------------------------------------------------------------------------
 # weight staging (BUILD time -- torch is allowed here, never in the forward)
 # --------------------------------------------------------------------------------------
@@ -601,7 +628,11 @@ class AcousticStage:
             h = block(h, None, tokens=_N_REAL_TOKENS, readout=i == self.n_layers - 1)
         # The norm is per row and only token 0 is read out, so normalise just those rows.
         first = _rms_norm(ttnn.slice(h, [0, 0, 0, 0], [1, 1, rows, self.dim]), p["g_final"], p["eps"])
-        velocity = ttnn.reshape(_lin(first, p["w_acoustic"], compute_kernel_config=_COMPUTE), [rows, self.n_acoustic])
+        cfg = _whole_k_cfg(first, p["w_acoustic"])
+        velocity = _lin(
+            first, p["w_acoustic"], compute_kernel_config=_COMPUTE, **({"program_config": cfg} if cfg else {})
+        )
+        velocity = ttnn.reshape(velocity, [rows, self.n_acoustic])
         return velocity, semantic
 
     def _step_body(self, step):
