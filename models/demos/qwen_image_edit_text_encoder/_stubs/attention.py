@@ -600,6 +600,9 @@ LINEAR_NO_GUARD = False
 # With LINEAR_NO_GUARD: the input-side exact lanes of a linear as 4 (8 nonzero K terms per 32-group, the masked-lane
 # kernel's count) -- the 8 lanes' disjoint pairs summed -- so half the lane products run
 INPUT_LANES4 = False
+# The unguarded linears' lead limb as ONE plain product, no exact lanes (with INPUT_LANES_MSTACK: [lead; lo] stacked
+# along M, 2 row blocks instead of 5) -- the QK^T's QK_LANES1 for the linears
+INPUT_LANES1 = False
 # Optional slab sum for the input-side lanes stacked along M with the lo limb: INPUT_LANES_MSTACK(y [n, rows, N], n)
 # -> the left-to-right float32 sum of the n row blocks (the C++ sum_parts), or None (the per-lane products)
 INPUT_LANES_MSTACK = None
@@ -760,8 +763,10 @@ def _guarded_sums(mms, parts, b_norms, lo_mms=None, nn_mms=None, ws=None, bias=N
         if INPUT_LANE_FIDELITY is not None and ws is not None and all(len(w.shape) == 2 for w in ws):
             lane_mms = [_linear_mm(lead, w, INPUT_LANE_FIDELITY) for w in ws]
         st_fused = None
+        lanes1 = INPUT_LANES1 and LINEAR_NO_GUARD and len(parts) == 2
         if (
-            LANES4_MSTACK is not None
+            not lanes1
+            and LANES4_MSTACK is not None
             and INPUT_LANES_MSTACK is not None
             and INPUT_LANES4
             and LINEAR_NO_GUARD
@@ -770,7 +775,10 @@ def _guarded_sums(mms, parts, b_norms, lo_mms=None, nn_mms=None, ws=None, bias=N
             and all(len(w.shape) == 2 for w in ws)
         ):
             st_fused = LANES4_MSTACK(lead, parts[1])
-        lanes, neg_lead = ([], None) if st_fused is not None else _lead_lanes(lead)
+        if lanes1:
+            lanes, neg_lead = [lead], None  # (the lead limb itself: owned by parts, never freed here)
+        else:
+            lanes, neg_lead = ([], None) if st_fused is not None else _lead_lanes(lead)
         if INPUT_LANES4 and LINEAR_NO_GUARD:
             # 4 lanes (j % 4 == r) as the 8 lanes' disjoint pairs r, r + 4 summed (exact): half the lane products
             l8 = list(lanes)
@@ -804,7 +812,8 @@ def _guarded_sums(mms, parts, b_norms, lo_mms=None, nn_mms=None, ws=None, bias=N
                 n_blk = len(lanes) + 1
                 st = ttnn.concat([ttnn.reshape(t, (rows, k)) for t in lanes + [parts[1]]], dim=0)
                 for t in lanes:
-                    ttnn.deallocate(t)
+                    if t is not lead:
+                        ttnn.deallocate(t)
             exs = []
             for i, w in enumerate(ws):
                 # (the product configured for the stacked input's own shape, at the lanes' fidelity)
@@ -819,7 +828,8 @@ def _guarded_sums(mms, parts, b_norms, lo_mms=None, nn_mms=None, ws=None, bias=N
         for lane in lanes:
             for i, mm in enumerate(lane_mms):
                 accs[i].push(mm(lane))
-            ttnn.deallocate(lane)
+            if lane is not lead:
+                ttnn.deallocate(lane)
         if not folded[0] or exs is None:
             exs = [acc.value() for acc in accs]
     if LINEAR_NO_GUARD:
