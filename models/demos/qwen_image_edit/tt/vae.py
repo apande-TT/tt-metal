@@ -59,7 +59,10 @@ def unpack_latents(x, B, C, H, W):
 
 # The encoder's precise convs: "exact" (8 weight-lane runs + the lo limb's run per conv) or "split" (the decoder's
 # mode: the hi and lo limbs' two dense runs)
-ENCODER_CONV_MODE = "split"
+ENCODER_CONV_MODE = "hi"
+# The decoder's: "split" or "hi" (the hi limb's run alone: the conv input rounded to bf16, one run per conv)
+DECODER_CONV_MODE = "hi"
+
 
 class PointwiseConv32:
     """A 1x1x1 QwenImageCausalConv3d as a float32 channel matmul on [B, C, H, W]: exact-lane products
@@ -221,7 +224,7 @@ class TtQwenVAE:
         # encoder convs exact-lane (its image latents condition every denoising step); decoder convs the
         # exact-product split alone (two convs each instead of the median's four)
         self.precise_convs = self._precise_ports(self.encoder, "encoder", hf_vae.encoder, conv_mode=ENCODER_CONV_MODE)
-        self.precise_convs += self._precise_ports(self.decoder, "decoder", hf_vae.decoder, conv_mode="split")
+        self.precise_convs += self._precise_ports(self.decoder, "decoder", hf_vae.decoder, conv_mode=DECODER_CONV_MODE)
         if tracker is not None:
             tracker.track("qwen_image_encoder3d", self.encoder)
             tracker.track("qwen_image_decoder3d", self.decoder)
