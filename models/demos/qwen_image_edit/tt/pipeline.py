@@ -427,6 +427,11 @@ class TtQwenImageEditPipeline:
             _te_attention, "BMM_KERNEL", self.bmm_kernel
         ), self._fused_tail(), self._encoder_extras(), self._hook(
             _te_layer, "DOWN_LANE_FIDELITY", ttnn.MathFidelity.HiFi3
+        ), self._hook(
+            # (and the LM linears' lead limb as ONE plain product, as the denoiser's: [lead; lo], 2 row blocks, not 5)
+            _te_attention,
+            "INPUT_LANES1",
+            True,
         ):
             return self.text_encoder.encode_text(up.te, image_embeds)
 
