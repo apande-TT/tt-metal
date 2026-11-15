@@ -16,6 +16,7 @@ gathers the shifted tile locally and sums the K of them in tap order with the st
 
 On unless VOXTRAL_CPP_SHIFT_ADD=0.
 """
+
 from __future__ import annotations
 
 import os
@@ -32,7 +33,7 @@ _TILE = 32
 _FP32_TILE = 4096
 _NUM_CBS = 64
 # shard: the wide product Y lands in L1 (interleaved over the grid) while it fits this many bytes (the
-# output_proj caller runs the product at HiFi2).
+# output_proj caller runs the product at HiFi3).
 _Y_L1_BYTES = 16 * 1024 * 1024
 
 
@@ -60,7 +61,17 @@ _MODES = {None: 0, "reflect": 1, "replicate": 2}
 
 
 def shift_add(
-    y, batch, rows_per_sample, out_rows, taps, tap_cols, out_cols, pad_mode=None, pad_front=0, real_rows=0, memory_config=None
+    y,
+    batch,
+    rows_per_sample,
+    out_rows,
+    taps,
+    tap_cols,
+    out_cols,
+    pad_mode=None,
+    pad_front=0,
+    real_rows=0,
+    memory_config=None,
 ):
     """`out[b, t, c] = sum_k Y[b * rows_per_sample + src(t + k), k * tap_cols + c]`, float32 `[B, 1, out_rows, out_cols]`.
 
@@ -212,19 +223,23 @@ def _y_mem(x, w, y_dtype):
 
 
 def conv_wide_unpadded(
-    x_cl, wide, pad_mode, pad_front, out_len, compute_kernel_config, linear=None, y_dtype=ttnn.bfloat16
+    x_cl, wide, pad_mode, pad_front, out_len, compute_kernel_config, linear=None, y_dtype=ttnn.float32
 ):
     """The same conv straight from the UNPADDED channels-last TILE rows `x_cl` `[B, 1, L, C_in]` (L a tile
     multiple): Y = X @ W_wide on the L real rows, and the reflect / replicate padding resolved in the shift-add
     (a padded row's product is the product of the row it copies) -- no untilize, no edge-row concat, no tilize.
-    dtype: the wide product Y is written `y_dtype` (bf16 by default: half the bytes of its write and of the
-    shift-add's reads; the K taps still sum in fp32 DEST)."""
+    dtype: the wide product Y is written `y_dtype` (float32 by default: a bf16 Y rounds each tap's term before
+    the K taps sum in fp32 DEST)."""
     w, k, cout = wide
     batch, _, length, cin = (int(v) for v in x_cl.shape)
     tap_cols = -(-cout // _TILE) * _TILE
     x = ttnn.reshape(x_cl, [1, 1, batch * length, cin])
-    y = (linear or ttnn.linear)(x, w, compute_kernel_config=compute_kernel_config, dtype=y_dtype, **_y_mem(x, w, y_dtype))
-    out = shift_add(y, batch, length, out_len, k, tap_cols, cout, pad_mode=pad_mode, pad_front=pad_front, real_rows=length)
+    y = (linear or ttnn.linear)(
+        x, w, compute_kernel_config=compute_kernel_config, dtype=y_dtype, **_y_mem(x, w, y_dtype)
+    )
+    out = shift_add(
+        y, batch, length, out_len, k, tap_cols, cout, pad_mode=pad_mode, pad_front=pad_front, real_rows=length
+    )
     ttnn.deallocate(y)
     return out
 
@@ -246,7 +261,7 @@ def supports_unpadded(x_cl, pad_mode) -> bool:
         return False
 
 
-def conv_wide(x_rm, wide, out_len, compute_kernel_config, linear=None, y_dtype=ttnn.bfloat16):
+def conv_wide(x_rm, wide, out_len, compute_kernel_config, linear=None, y_dtype=ttnn.float32):
     """`out[b, t] = sum_k x_rm[b, 0, t + k] @ W_k` for t < out_len, float32 `[B, 1, out_len, C_out]` TILE.
 
     `x_rm` is `[B, 1, Lp, C_in]` float32 ROW_MAJOR (Lp >= out_len + K - 1); `wide` is `wide_weight(taps)`.
@@ -259,7 +274,9 @@ def conv_wide(x_rm, wide, out_len, compute_kernel_config, linear=None, y_dtype=t
     if rp > lp:
         x_rm = ttnn.concat([x_rm, _zeros_rm(device, [batch, 1, rp - lp, cin], x_rm.dtype)], dim=2)
     x = ttnn.to_layout(ttnn.reshape(x_rm, [1, 1, batch * rp, cin]), ttnn.TILE_LAYOUT)
-    y = (linear or ttnn.linear)(x, w, compute_kernel_config=compute_kernel_config, dtype=y_dtype, **_y_mem(x, w, y_dtype))
+    y = (linear or ttnn.linear)(
+        x, w, compute_kernel_config=compute_kernel_config, dtype=y_dtype, **_y_mem(x, w, y_dtype)
+    )
     ttnn.deallocate(x)
     out = shift_add(y, batch, rp, out_len, k, tap_cols, cout)
     ttnn.deallocate(y)

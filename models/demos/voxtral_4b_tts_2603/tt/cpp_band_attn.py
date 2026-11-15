@@ -214,9 +214,10 @@ def apply(q, k, v, mask, scale, memory_config=None, merged_heads=None, dtype=ttn
         ),
     ]
     cfg = kernels[1].config
-    # HiFi2 for the two products (the stock codec bmm's fidelity); the SFPU softmax steps are exact
-    # (non-approx) float32 functions with every operand unpacked straight to DEST, as in tt/cpp_softmax.
-    cfg.math_fidelity = ttnn.MathFidelity.HiFi2
+    # HiFi3 for the two products (the stock codec bmm's fidelity; at HiFi2 the scores' error, amplified by the
+    # softmax, was the codec's largest); the SFPU softmax steps are exact (non-approx) float32 functions with
+    # every operand unpacked straight to DEST, as in tt/cpp_softmax.
+    cfg.math_fidelity = ttnn.MathFidelity.HiFi3
     cfg.fp32_dest_acc_en = True
     cfg.math_approx_mode = False
     cfg.dst_full_sync_en = False

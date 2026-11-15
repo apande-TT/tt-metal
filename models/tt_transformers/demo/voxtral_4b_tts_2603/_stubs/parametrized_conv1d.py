@@ -105,10 +105,10 @@ def _wide_linear(x, w, **kwargs):
     cfg = _mcast_cfg(x, w, rows, out_dtype) if rows >= 128 and rows % 32 == 0 else None
     if cfg is not None:
         kwargs["program_config"] = cfg
-        # fidelity: the tall wide product at HiFi2 (fp32 DEST kept) -- what the tokenizer half's same output
-        # conv runs; HiFi4 doubled its math passes.
+        # fidelity: the tall wide product at HiFi3 (fp32 DEST kept) -- what the tokenizer half's same output
+        # conv runs; HiFi4 adds a math pass for no measurable accuracy.
         kwargs["compute_kernel_config"] = ttnn.WormholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, packer_l1_acc=True
+            math_fidelity=ttnn.MathFidelity.HiFi3, fp32_dest_acc_en=True, packer_l1_acc=True
         )
     return ttnn.linear(x, w, **kwargs)
 

@@ -148,8 +148,8 @@ def _lin(x, w, **kwargs):
     each re-read the whole weight from DRAM; `[1, 1, B*S, K]` is one matmul that reads it once.
     Tall results (>= 8 tile rows) also get a hand-sized full-grid program config.
     """
-    # fidelity: a caller may ask for a lower fidelity than the tall linears' HiFi2 (the FFN gate / up: LoFi).
-    fidelity = kwargs.pop("fidelity", ttnn.MathFidelity.HiFi2)
+    # fidelity: the tall linears' HiFi3 unless a caller asks for another.
+    fidelity = kwargs.pop("fidelity", ttnn.MathFidelity.HiFi3)
     shape = [int(d) for d in x.shape]
     lead = 1
     for d in shape[:-2]:
@@ -161,7 +161,8 @@ def _lin(x, w, **kwargs):
         # batch over each sample's tile-padded rows), so neither side needs the fold's row-major relayout.
         cfg = _mcast_cfg(x, w, padded, kwargs.get("dtype") or x.dtype)
         if cfg is not None:
-            # fidelity: HiFi2 unless the caller asks lower (LoFi on EVERY codec linear fails the e2e gate).
+            # fidelity: HiFi3 unless the caller asks otherwise (at HiFi2 a one-second clip's waveform PCC drops
+            # from 0.997 to 0.980; LoFi FFN products fail the e2e waveform gate).
             kwargs["compute_kernel_config"] = ttnn.WormholeComputeKernelConfig(
                 math_fidelity=fidelity, fp32_dest_acc_en=True, packer_l1_acc=True
             )
@@ -170,7 +171,7 @@ def _lin(x, w, **kwargs):
         cfg = _mcast_cfg(x, w, rows, kwargs.get("dtype") or x.dtype)
         if cfg is not None:
             kwargs["program_config"] = cfg
-            # Fidelity rung: the tall (compute-bound) codec linears at HiFi2.
+            # Fidelity rung: the tall (compute-bound) codec linears at HiFi3.
             kwargs["compute_kernel_config"] = ttnn.WormholeComputeKernelConfig(
                 math_fidelity=fidelity, fp32_dest_acc_en=True, packer_l1_acc=True
             )
@@ -210,8 +211,9 @@ def _folded_weight(linear, device, rows=None, cols=None):
         w = w * rows.float().reshape(-1, 1)
     if cols is not None:
         w = w * cols.float().reshape(1, -1)
-    # dtype rung: the part chain's codec linear weights as bf16 (the whole-section body's dtype).
-    return _from_torch(w.contiguous(), device, dtype=ttnn.bfloat8_b)  # dtype rung: bf8_b codec weights
+    # dtype: the codec linear weights as bf16 -- the checkpoint's own dtype, so exact but for the folded scales
+    # (bf8_b weights cost a one-second clip ~0.005 of waveform PCC).
+    return _from_torch(w.contiguous(), device, dtype=ttnn.bfloat16)
 
 
 def _alibi_window_mask(slopes, window, seq):
@@ -268,48 +270,46 @@ def _compile_block(device, blk, mask, window=None):
 
     def block(h):
         seq = int(h.shape[-2])
-        # shard: the float32 residual stream lives in L1 while it is <= 1024 rows (<= 4 MB, ~37 KB a core), so the
-        # residual adds and the fused norms read and write L1 instead of DRAM (was: only a short sequence). At
-        # 2048 rows its 8 MB on top of the FFN's L1 hidden clashed with the up projection's buffers. The group
-        # runners hand it back in its input's memory (common.restore_memory).
-        if common.l1_while_rows_fit(h, 1024) is not None and h.memory_config().buffer_type != ttnn.BufferType.L1:
+        # shard: the float32 residual stream lives in L1 while it is <= 512 rows (<= 2 MB), so the residual adds
+        # and the fused norms read and write L1 instead of DRAM. Every limit in this block is half its bf16-era
+        # value: the float32 activations and bf16 weights below need the room (at the old limits the FFN's up
+        # projection's buffers clash with its L1 operands). The group runners hand it back in its input's memory
+        # (common.restore_memory).
+        if common.l1_while_rows_fit(h, 512) is not None and h.memory_config().buffer_type != ttnn.BufferType.L1:
             # shard: a short sequence's float32 residual stream (~19 KB a core) moves to L1, so the
             # residual adds and every step of the spelled-out RMS norms read and write L1 instead of DRAM.
             h = ttnn.to_memory_config(h, ttnn.L1_MEMORY_CONFIG)
-        # bf16 normalised rows into the q / k / v linears (fp32 DEST; q / k come back bf16, v fp32).
+        # float32 normalised rows into the q / k / v linears (fp32 DEST; q / k / v come back float32).
         # shard: a short sequence's normed rows (q / k / v's input) in L1.
         xn_mem = ttnn.L1_MEMORY_CONFIG if int(h.shape[-2]) < 32 else None
-        # shard: the attention norm's bf16 rows (q / k / v's in0) land in L1 up to 2048 rows (<= 4 MB).
+        # dtype: the attention norm writes float32 (bf16 rows into q / k / v cost a one-second clip ~0.004 of
+        # waveform PCC); shard: they land in L1 up to 1024 rows (<= 4 MB).
         xn = _rms_norm(
-            h, attn_gamma, attn_eps, dtype=ttnn.bfloat16, memory_config=xn_mem or common.l1_while_rows_fit(h, 2048)
+            h, attn_gamma, attn_eps, dtype=ttnn.float32, memory_config=xn_mem or common.l1_while_rows_fit(h, 1024)
         )
 
         # A sub-tile sequence (T < 32: one padded tile row a sample) keeps its small q / k / v in L1.
         qkv_mem = ttnn.L1_MEMORY_CONFIG if int(xn.shape[-2]) < 32 else None
-        # dtype: q / k leave their projections as bf16 (half the write; the fp32 qk-norm reads half and writes
-        # the float32 the band attention takes); v stays float32.
-        qk_dt = ttnn.bfloat16 if qk_norm else ttnn.float32
-        # shard: tall bf16 q / k (<= 8 MB each) stay in L1 for the qk-norm, which writes its float32 to DRAM.
+        # dtype: q / k / v leave their projections float32, and the qk-norm writes float32 too: the band
+        # attention's scores go through exp, so their operands' rounding is what the softmax amplifies.
+        # shard: tall q / k (<= 16 MB each) stay in L1 for the qk-norm, which writes to DRAM.
         qk_rows = 1
         for d in list(xn.padded_shape)[:-1]:
             qk_rows *= int(d)
-        qk_l1 = qkv_mem is None and qk_norm and qk_rows * int(wq.shape[-1]) * 2 <= (8 << 20)
+        qk_l1 = qkv_mem is None and qk_norm and qk_rows * int(wq.shape[-1]) * 4 <= (16 << 20)
         qk_mem = ttnn.L1_MEMORY_CONFIG if qk_l1 else qkv_mem
         norm_mem = ttnn.DRAM_MEMORY_CONFIG if qk_l1 else None
-        q = _lin(xn, wq, compute_kernel_config=_COMPUTE, dtype=qk_dt, memory_config=qk_mem)
-        k = _lin(xn, wk, compute_kernel_config=_COMPUTE, dtype=qk_dt, memory_config=qk_mem)
+        q = _lin(xn, wq, compute_kernel_config=_COMPUTE, dtype=ttnn.float32, memory_config=qk_mem)
+        k = _lin(xn, wk, compute_kernel_config=_COMPUTE, dtype=ttnn.float32, memory_config=qk_mem)
         # shard: a tall float32 v (<= 16 MB) stays in L1 for the band attention.
         v_mem = ttnn.L1_MEMORY_CONFIG if qkv_mem is None and qk_rows * int(wv.shape[-1]) * 4 <= (16 << 20) else qkv_mem
         v = _lin(xn, wv, compute_kernel_config=_COMPUTE, dtype=ttnn.float32, memory_config=v_mem)
         if qk_norm:
-            # dtype: with the fused norm q / k leave it as bf16, where the projections put them (L1 while they
-            # fit) -- the band attention takes bf16 q / k as its score product's operands, so no float32 copy.
-            fused = common.codec_fused_norm()
-            qk_out = ttnn.bfloat16 if fused else ttnn.float32
-            out_mem = qk_mem if fused else norm_mem
-            qn = _rms_norm(q, q_gamma, q_eps, dtype=qk_out, memory_config=out_mem)
+            # shard: with the fused norm q / k stay where the projections put them (L1 while they fit).
+            out_mem = qk_mem if common.codec_fused_norm() else norm_mem
+            qn = _rms_norm(q, q_gamma, q_eps, dtype=ttnn.float32, memory_config=out_mem)
             ttnn.deallocate(q)
-            kn = _rms_norm(k, k_gamma, k_eps, dtype=qk_out, memory_config=out_mem)
+            kn = _rms_norm(k, k_gamma, k_eps, dtype=ttnn.float32, memory_config=out_mem)
             ttnn.deallocate(k)
             q, k = qn, kn
 
@@ -322,15 +322,15 @@ def _compile_block(device, blk, mask, window=None):
             # structural: the banded attention reads each head's q / k / v tiles IN PLACE from the merged
             # [B, 1, T, H * D] linear outputs and writes the context back merged -- no q / k / v concat, no
             # nlp_create_qkv_heads, no nlp_concat_heads (pure data movement, the same values).
-            # dtype: the context leaves as bf16 (o_proj reads half; the softmax and both products stay
-            # float32 in DEST) and, when it is small (<= 8 MB), in L1.
+            # dtype: the context leaves as float32 (the softmax and both products are float32 in DEST) and,
+            # when it is small (<= 16 MB), in L1.
             ctx_mem = (
                 qkv_mem
                 if qkv_mem is not None
-                else (ttnn.L1_MEMORY_CONFIG if qk_rows * int(wo.shape[-2]) * 2 <= (8 << 20) else None)
+                else (ttnn.L1_MEMORY_CONFIG if qk_rows * int(wo.shape[-2]) * 4 <= (16 << 20) else None)
             )
             a = cpp_band_attn.apply(
-                q, k, v, mask, scale, memory_config=ctx_mem, merged_heads=n_heads, dtype=ttnn.bfloat16, real_rows=seq
+                q, k, v, mask, scale, memory_config=ctx_mem, merged_heads=n_heads, dtype=ttnn.float32, real_rows=seq
             )
         else:
             qh, kh, vh = ttnn.experimental.nlp_create_qkv_heads(
@@ -364,8 +364,8 @@ def _compile_block(device, blk, mask, window=None):
         # here rather than at the block's return, so the o_proj / FFN buffers have it.
         for dead in (q, k, v, xn):
             ttnn.deallocate(dead)
-        # shard: the float32 residual branches (o_proj, w2) land in L1 while the rows fit (<= 4096).
-        res_mem = xn_mem if xn_mem is not None else common.l1_while_rows_fit(h)
+        # shard: the float32 residual branches (o_proj, w2) land in L1 while the rows fit (<= 2048).
+        res_mem = xn_mem if xn_mem is not None else common.l1_while_rows_fit(h, 2048)
         r = _lin(
             a,
             wo,
@@ -381,50 +381,38 @@ def _compile_block(device, blk, mask, window=None):
             # cpp rung: the residual add and the FFN norm as one generic_op (tt/cpp_addnorm): h and r read
             # once, the stock float32 SFPU add, the norm's row kept in L1, the normed rows written bf16.
             h, fused_hn = cpp_addnorm.apply(
-                h, r, ffn_eps, dtype=ttnn.bfloat16, memory_config=common.l1_while_rows_fit(h)
+                h, r, ffn_eps, dtype=ttnn.bfloat16, memory_config=common.l1_while_rows_fit(h, 2048)
             )
         else:
             h = ttnn.add(h, r)
         ttnn.deallocate(r)  # shard: free the attention branch's L1 before the FFN norm
 
         # shard rung: the FFN's two activations -- the normed rows w1 / w3 read and the gated product w2
-        # reads (the latter only to 2048 rows) -- live in L1 (interleaved) while they fit, so in0 reads skip DRAM.
-        ffn_mem = common.l1_while_rows_fit(h)
+        # reads (the latter only to 1024 rows) -- live in L1 (interleaved) while they fit, so in0 reads skip DRAM.
+        ffn_mem = common.l1_while_rows_fit(h, 2048)
         hn = (
             fused_hn
             if fused_hn is not None
-            else _rms_norm(h, ffn_gamma, ffn_eps, dtype=ttnn.bfloat16, memory_config=ffn_mem)
+            else _rms_norm(h, ffn_gamma, ffn_eps, dtype=ttnn.float32, memory_config=ffn_mem)
         )
-        # dtype: the FFN hidden (w1 / w3 outputs, the gate) in bf16; w2 still sums in fp32 DEST
-        # and writes the fp32 residual branch.
-        # dtype: a tall FFN hidden (>= 256 rows) is written bf8_b -- w1 / w3 write, and the gated multiply
-        # reads, half the bytes; so is the gated product the multiply writes and w2 reads.
-        hid_dt = ttnn.bfloat16 if common.l1_while_rows_fit(h, 255) else ttnn.bfloat8_b
-        # shard: the bf8_b hidden (<= 2048 rows: ~9 MB each) lands in L1 for the gated multiply that reads it.
-        hid_mem = common.l1_while_rows_fit(h, 2048)
-        gate = _lin(
-            hn, w1, compute_kernel_config=_COMPUTE, dtype=hid_dt, memory_config=hid_mem, fidelity=ttnn.MathFidelity.LoFi
-        )
-        up = _lin(
-            hn, w3, compute_kernel_config=_COMPUTE, dtype=hid_dt, memory_config=hid_mem, fidelity=ttnn.MathFidelity.LoFi
-        )
+        # dtype: the FFN hidden (w1 / w3 outputs, the gate) and the gated product w2 reads are float32 (a bf8_b
+        # hidden costs a one-second clip ~0.005 of waveform PCC); w2 sums in fp32 DEST and writes the fp32
+        # residual branch.
+        # shard: the hidden (<= 1024 rows: <= 16 MB each) lands in L1 for the gated multiply that reads it.
+        hid_mem = common.l1_while_rows_fit(h, 1024)
+        # fidelity: the three FFN products at HiFi3 -- at LoFi (with the LoFi conv transposes) a row's
+        # e2e waveform PCC drops to 0.986.
+        gate = _lin(hn, w1, compute_kernel_config=_COMPUTE, dtype=ttnn.float32, memory_config=hid_mem)
+        up = _lin(hn, w3, compute_kernel_config=_COMPUTE, dtype=ttnn.float32, memory_config=hid_mem)
         ttnn.deallocate(hn)
-        # shard: past 2048 rows the gated rows go to DRAM so w2's float32 output fits in L1 instead.
-        gated_mem = common.l1_while_rows_fit(h, 2048)
+        # shard: past 1024 rows the gated rows go to DRAM so w2's float32 output fits in L1 instead.
+        gated_mem = common.l1_while_rows_fit(h, 1024)
         gated = ttnn.multiply(
-            gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], dtype=hid_dt, memory_config=gated_mem
+            gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], dtype=ttnn.float32, memory_config=gated_mem
         )
         ttnn.deallocate(gate)
         ttnn.deallocate(up)
-        # fidelity: the FFN down at LoFi on its tall full-grid path (fp32 DEST kept).
-        r = _lin(
-            gated,
-            w2,
-            compute_kernel_config=_COMPUTE,
-            dtype=ttnn.float32,
-            memory_config=ffn_mem,
-            fidelity=ttnn.MathFidelity.LoFi,
-        )
+        r = _lin(gated, w2, compute_kernel_config=_COMPUTE, dtype=ttnn.float32, memory_config=ffn_mem)
         ttnn.deallocate(gated)
         if ffn_scale is not None:
             r = ttnn.multiply(r, ffn_scale)
@@ -495,9 +483,9 @@ def _largest_divisor(n, cap):
     return max(d for d in range(1, min(n, cap) + 1) if n % d == 0)
 
 
-# Fidelity: the codec attention's head-batched products at HiFi2 (fp32 DEST kept).
-_BMM_HIFI2 = ttnn.WormholeComputeKernelConfig(
-    math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, packer_l1_acc=True
+# Fidelity: the codec attention's head-batched products at HiFi3 (fp32 DEST kept).
+_BMM_COMPUTE = ttnn.WormholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi3, fp32_dest_acc_en=True, packer_l1_acc=True
 )
 
 
@@ -514,7 +502,7 @@ def _bmm(a, b, transpose_b=False):
     # utterance) falls back to the default.
     tile = lambda t: 4096 if t.dtype == ttnn.float32 else 2048
     if 2 * m * k * tile(a) + 2 * k * n * tile(b) + 2 * m * n * 4096 > 1_200_000:
-        return ttnn.matmul(a, b, transpose_b=transpose_b, compute_kernel_config=_BMM_HIFI2)
+        return ttnn.matmul(a, b, transpose_b=transpose_b, compute_kernel_config=_BMM_COMPUTE)
     grid = a.device().compute_with_storage_grid_size()
     cfg = ttnn.MatmulMultiCoreReuseProgramConfig(
         compute_with_storage_grid_size=(grid.x, grid.y),
@@ -524,7 +512,7 @@ def _bmm(a, b, transpose_b=False):
         per_core_M=m,
         per_core_N=n,
     )
-    return ttnn.matmul(a, b, transpose_b=transpose_b, program_config=cfg, compute_kernel_config=_BMM_HIFI2)
+    return ttnn.matmul(a, b, transpose_b=transpose_b, program_config=cfg, compute_kernel_config=_BMM_COMPUTE)
 
 
 def build(device, torch_module):

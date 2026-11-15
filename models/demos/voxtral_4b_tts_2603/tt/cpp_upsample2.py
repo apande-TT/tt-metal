@@ -164,15 +164,15 @@ def interleave_add(y, batch, length, cout, out_len, memory_config=None):
     return out
 
 
-def apply(x_cl, wide, cout, out_len, compute_kernel_config, linear=None, y_dtype=ttnn.bfloat16):
+def apply(x_cl, wide, cout, out_len, compute_kernel_config, linear=None, y_dtype=ttnn.float32):
     """The transposed conv of `x_cl` `[B, 1, L, C_in]` (float32 TILE) as `[B, 1, out_len, C_out]` float32 TILE:
     ONE product against `wide` (`wide_weight(taps)`) and ONE interleaving shift-add. `out_len` 2L + 2 is the
     bare conv, 2L its causal trim. The product runs on the 4-D rows (a 2-D multicast config folds the batch
     into M over each sample's tile-padded rows, so an unaligned L needs no relayout); `linear(x, w, **kw)`
     (default ttnn.linear) runs it."""
     batch, _, length, _ = (int(v) for v in x_cl.shape)
-    # dtype: the wide product Y written bfloat16 by default (`y_dtype`) -- half its write and the shift-add's
-    # reads; the two terms are still added in float32 (the gathered tiles widen exactly into the fp32 DEST).
+    # dtype: the wide product Y written float32 by default (`y_dtype`; a bf16 Y rounds each tap's term before
+    # the float32 add, which cost the codec's waveform PCC); the two terms are added in the fp32 DEST.
     # shard: a small wide product (<= 16 MB) lands in L1 for the shift-add that reads it.
     kw = {}
     if tile_rows(x_cl) * int(wide.shape[-1]) * (4 if y_dtype == ttnn.float32 else 2) <= (16 << 20):

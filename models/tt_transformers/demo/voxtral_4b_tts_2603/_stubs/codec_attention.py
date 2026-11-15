@@ -163,18 +163,19 @@ def _lin(x, w, **kwargs):
         # batch over each sample's tile-padded rows), so neither side needs the fold's row-major relayout.
         cfg = _mcast_cfg(x, w, padded, kwargs.get("dtype") or x.dtype)
         if cfg is not None:
-            # fidelity: HiFi2, as the tall codec linears run (LoFi fails the e2e gate).
+            # fidelity: HiFi3, as the tall codec linears run (at HiFi2 a one-second clip's waveform PCC drops
+            # from 0.997 to 0.980).
             kwargs["compute_kernel_config"] = ttnn.WormholeComputeKernelConfig(
-                math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, packer_l1_acc=True
+                math_fidelity=ttnn.MathFidelity.HiFi3, fp32_dest_acc_en=True, packer_l1_acc=True
             )
             return ttnn.linear(x, w, program_config=cfg, **kwargs)
     if rows >= 256 and rows % 32 == 0 and "program_config" not in kwargs:
         cfg = _mcast_cfg(x, w, rows, kwargs.get("dtype") or x.dtype)
         if cfg is not None:
             kwargs["program_config"] = cfg
-            # Fidelity rung: the tall (compute-bound) codec linears at HiFi2.
+            # Fidelity rung: the tall (compute-bound) codec linears at HiFi3.
             kwargs["compute_kernel_config"] = ttnn.WormholeComputeKernelConfig(
-                math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, packer_l1_acc=True
+                math_fidelity=ttnn.MathFidelity.HiFi3, fp32_dest_acc_en=True, packer_l1_acc=True
             )
     if lead == 1:
         return ttnn.linear(x, w, **kwargs)
@@ -271,9 +272,9 @@ def _largest_divisor(n, cap):
     return max(d for d in range(1, min(n, cap) + 1) if n % d == 0)
 
 
-# Fidelity: the codec attention's head-batched products at HiFi2 (fp32 DEST kept).
-_BMM_HIFI2 = ttnn.WormholeComputeKernelConfig(
-    math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, packer_l1_acc=True
+# Fidelity: the codec attention's head-batched products at HiFi3 (fp32 DEST kept).
+_BMM_COMPUTE = ttnn.WormholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi3, fp32_dest_acc_en=True, packer_l1_acc=True
 )
 
 
@@ -290,7 +291,7 @@ def _bmm(a, b, transpose_b=False):
     # utterance) falls back to the default.
     tile = lambda t: 4096 if t.dtype == ttnn.float32 else 2048
     if 2 * m * k * tile(a) + 2 * k * n * tile(b) + 2 * m * n * 4096 > 1_200_000:
-        return ttnn.matmul(a, b, transpose_b=transpose_b, compute_kernel_config=_BMM_HIFI2)
+        return ttnn.matmul(a, b, transpose_b=transpose_b, compute_kernel_config=_BMM_COMPUTE)
     grid = a.device().compute_with_storage_grid_size()
     cfg = ttnn.MatmulMultiCoreReuseProgramConfig(
         compute_with_storage_grid_size=(grid.x, grid.y),
@@ -300,7 +301,7 @@ def _bmm(a, b, transpose_b=False):
         per_core_M=m,
         per_core_N=n,
     )
-    return ttnn.matmul(a, b, transpose_b=transpose_b, program_config=cfg, compute_kernel_config=_BMM_HIFI2)
+    return ttnn.matmul(a, b, transpose_b=transpose_b, program_config=cfg, compute_kernel_config=_BMM_COMPUTE)
 
 
 def build(device, torch_module):
@@ -314,9 +315,9 @@ def build(device, torch_module):
     scale = 1.0 / math.sqrt(head_dim)
     qk_norm = bool(args.qk_norm)
 
-    # dtype rung: the part chain's codec linear weights as bf16 (the whole-section body's dtype).
+    # dtype: the codec linear weights as bf16 -- the checkpoint's own dtype, so exact.
     wq, wk, wv, wo = (
-        _from_torch(m.weight.detach().transpose(0, 1).contiguous(), device, dtype=ttnn.bfloat8_b)  # dtype rung
+        _from_torch(m.weight.detach().transpose(0, 1).contiguous(), device, dtype=ttnn.bfloat16)
         for m in (attn.wq, attn.wk, attn.wv, attn.wo)
     )
     q_gamma = _norm_gamma(attn.q_norm, device) if qk_norm else None
@@ -350,30 +351,26 @@ def build(device, torch_module):
 
         # A sub-tile sequence (T < 32: one padded tile row a sample) keeps its small q / k / v in L1.
         qkv_mem = ttnn.L1_MEMORY_CONFIG if int(h.shape[-2]) < 32 else None
-        # dtype: q / k leave their projections as bf16 (half the write; the fp32 qk-norm reads half and writes
-        # the float32 the band attention takes); v stays float32.
-        qk_dt = ttnn.bfloat16 if qk_norm else ttnn.float32
-        # shard: tall bf16 q / k (<= 8 MB each) stay in L1 for the qk-norm, which writes its float32 to DRAM.
+        # dtype: q / k / v leave their projections float32, and the qk-norm writes float32 too: the band
+        # attention's scores go through exp, so their operands' rounding is what the softmax amplifies.
+        # shard: tall q / k (<= 16 MB each) stay in L1 for the qk-norm, which writes to DRAM.
         qk_rows = 1
         for d in list(h.padded_shape)[:-1]:
             qk_rows *= int(d)
-        qk_l1 = qkv_mem is None and qk_norm and qk_rows * int(wq.shape[-1]) * 2 <= (8 << 20)
+        qk_l1 = qkv_mem is None and qk_norm and qk_rows * int(wq.shape[-1]) * 4 <= (16 << 20)
         qk_mem = ttnn.L1_MEMORY_CONFIG if qk_l1 else qkv_mem
         norm_mem = ttnn.DRAM_MEMORY_CONFIG if qk_l1 else None
-        q = _lin(h, wq, compute_kernel_config=_COMPUTE, dtype=qk_dt, memory_config=qk_mem)
-        k = _lin(h, wk, compute_kernel_config=_COMPUTE, dtype=qk_dt, memory_config=qk_mem)
+        q = _lin(h, wq, compute_kernel_config=_COMPUTE, dtype=ttnn.float32, memory_config=qk_mem)
+        k = _lin(h, wk, compute_kernel_config=_COMPUTE, dtype=ttnn.float32, memory_config=qk_mem)
         # shard: a tall float32 v (<= 16 MB) stays in L1 for the band attention.
         v_mem = ttnn.L1_MEMORY_CONFIG if qkv_mem is None and qk_rows * int(wv.shape[-1]) * 4 <= (16 << 20) else qkv_mem
         v = _lin(h, wv, compute_kernel_config=_COMPUTE, dtype=ttnn.float32, memory_config=v_mem)
         if qk_norm:
-            # dtype: with the fused norm q / k leave it as bf16, where the projections put them (L1 while they
-            # fit) -- the band attention takes bf16 q / k as its score product's operands, so no float32 copy.
-            fused = common.codec_fused_norm()
-            qk_out = ttnn.bfloat16 if fused else ttnn.float32
-            out_mem = qk_mem if fused else norm_mem
-            qn = _rms_norm(q, q_gamma, q_eps, dtype=qk_out, memory_config=out_mem)
+            # shard: with the fused norm q / k stay where the projections put them (L1 while they fit).
+            out_mem = qk_mem if common.codec_fused_norm() else norm_mem
+            qn = _rms_norm(q, q_gamma, q_eps, dtype=ttnn.float32, memory_config=out_mem)
             ttnn.deallocate(q)
-            kn = _rms_norm(k, k_gamma, k_eps, dtype=qk_out, memory_config=out_mem)
+            kn = _rms_norm(k, k_gamma, k_eps, dtype=ttnn.float32, memory_config=out_mem)
             ttnn.deallocate(k)
             q, k = qn, kn
 
@@ -386,15 +383,15 @@ def build(device, torch_module):
             # structural: the banded attention reads each head's q / k / v tiles IN PLACE from the merged
             # [B, 1, T, H * D] linear outputs and writes the context back merged -- no q / k / v concat, no
             # nlp_create_qkv_heads, no nlp_concat_heads (pure data movement, the same values).
-            # dtype: the context leaves as bf16 (o_proj reads half; the softmax and both products stay
-            # float32 in DEST) and, when it is small (<= 8 MB), in L1.
+            # dtype: the context leaves as float32 (the softmax and both products are float32 in DEST) and,
+            # when it is small (<= 16 MB), in L1.
             ctx_mem = (
                 qkv_mem
                 if qkv_mem is not None
-                else (ttnn.L1_MEMORY_CONFIG if qk_rows * int(wo.shape[-2]) * 2 <= (8 << 20) else None)
+                else (ttnn.L1_MEMORY_CONFIG if qk_rows * int(wo.shape[-2]) * 4 <= (16 << 20) else None)
             )
             a = cpp_band_attn.apply(
-                q, k, v, mask, scale, memory_config=ctx_mem, merged_heads=n_heads, dtype=ttnn.bfloat16, real_rows=seq
+                q, k, v, mask, scale, memory_config=ctx_mem, merged_heads=n_heads, dtype=ttnn.float32, real_rows=seq
             )
         else:
             qh, kh, vh = ttnn.experimental.nlp_create_qkv_heads(
