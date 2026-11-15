@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 
-from .discovery import safe_relative_to_root, BRINGUP_ROOT
+from .discovery import safe_relative_to_root, BRINGUP_ROOT, TTT_NAMES
 import ast
 import datetime as _dt
 import json
@@ -486,9 +486,12 @@ def extract_hf_context(
         ) from exc
 
     try:
-        model = transformers.AutoModel.from_pretrained(
-            model_id, trust_remote_code=True, torch_dtype="bfloat16", low_cpu_mem_usage=True
-        )
+        from models.common.hf_reference_loading import load_hf_reference
+
+        # Whole model when it fits host RAM (as before); otherwise only the blocks these paths reach.
+        model, _load_err, _ = load_hf_reference(model_id, ("AutoModel",), candidate_paths)
+        if model is None:
+            raise _load_err
         model.eval()
     except (ValueError, KeyError, OSError, ImportError) as exc:
         installed = getattr(transformers, "__version__", "unknown")
@@ -1800,7 +1803,7 @@ def _infer_category_from_demo(demo_dir: Path) -> str:
         return "Video"
     if "multimodal" in parts:
         return "VLM"
-    if "tt_transformers" in parts or "llama" in parts or "qwen" in parts or "mistral" in parts:
+    if any(n in parts for n in TTT_NAMES) or "llama" in parts or "qwen" in parts or "mistral" in parts:
         return "LLM"
     return "NLP"
 

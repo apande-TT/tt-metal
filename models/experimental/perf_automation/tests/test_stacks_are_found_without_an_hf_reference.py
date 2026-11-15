@@ -51,10 +51,16 @@ def _walk():
         "_is_block_stack", "_uniform_kind", "_child_nodes", "_node_sequence", "_largest_repeated_stack",
         "_enclosing_stack", "StackInfo", "_dominant_type", "_walk_for_stacks", "find_all_stacks",
     }  # fmt: skip
+    # ast.Try IS AN IMPORT HERE. The probe reaches its sibling packages through the dual-spelling
+    # try/except every cross-package import in this tree uses, so dropping Try dropped the imports
+    # and kept the assignments that read them -- which worked only while every one of those
+    # assignments was a literal. The moment a constant was sourced from another module instead of
+    # spelled again, this lift raised NameError on a module that imports perfectly well.
     keep = [
         n
         for n in tree.body
-        if isinstance(n, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign)) or getattr(n, "name", None) in want
+        if isinstance(n, (ast.Import, ast.ImportFrom, ast.Try, ast.Assign, ast.AnnAssign))
+        or getattr(n, "name", None) in want
     ]
     mod = types.ModuleType("_walk_only")
     mod.__dict__["__file__"] = str(_PA / "cc_optimize" / "_op_sig_probe.py")
@@ -321,9 +327,31 @@ def test_a_block_that_dispatches_nothing_is_not_a_stack():
 def test_instrumentation_hooks_the_class_because_python_ignores_an_instance_dunder():
     """obj() resolves __call__ on the TYPE. A wrapper installed on the instance is silently dead and
     every stack then reads as never having run -- which looks exactly like a model with no stacks."""
+    from agent.caller_stacks import instrument
+
     src = (_PA / "agent" / "caller_stacks.py").read_text()
-    assert "cls.__call__ = wrapped" in src, "the hook is not installed on the class"
     assert "TAG THE INSTANCE, WRAP THE CLASS" in src
+
+    class Leaf:
+        def __call__(self, x):
+            return x
+
+    class Layer:
+        def __init__(self):
+            self.leaf = Leaf()
+
+        def __call__(self, x):
+            return self.leaf(x)
+
+    orig = Layer.__dict__["__call__"]
+    p = type("Pipe", (), {})()
+    p.layers = [Layer(), Layer()]
+    seq = []
+    instrument(p, seq.append)
+    assert Layer.__dict__["__call__"] is not orig, "the hook is not installed on the class"
+    assert "__call__" not in vars(p.layers[0]), "the hook was installed on the instance, where obj() ignores it"
+    p.layers[0](0)
+    assert seq, "calling an instrumented element emitted no marker"
 
 
 def test_broad_instrumentation_is_flagged_as_probe_only():

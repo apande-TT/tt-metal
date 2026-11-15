@@ -22,7 +22,7 @@ from .bringup import (
     render_script as render_bringup_script,
     render_text as render_bringup_text,
 )
-from .discovery import BRINGUP_ROOT, safe_relative_to_root
+from .discovery import BRINGUP_ROOT, TTT_DIRS, TTT_NAMES, safe_relative_to_root, ttt_path
 from .pcc_targets import E2E_PCC
 from .bringup_loop import (
     autofill_stubs,
@@ -230,17 +230,17 @@ def _active_transformers_pin() -> str:
     return os.environ.get("TT_HW_PLANNER_TRANSFORMERS_PIN") or _TRANSFORMERS_PIN
 
 
-def _upgrade_transformers_from_upstream() -> Tuple[bool, str]:
+def _upgrade_transformers_from_upstream(spec: Optional[str] = None) -> Tuple[bool, str]:
     import subprocess
 
-    cmd = [
-        sys.executable,
-        "-m",
-        "pip",
-        "install",
-        "-U",
-        _active_transformers_pin(),
-    ]
+    args = ["install", "-U", spec or _active_transformers_pin()]
+    try:
+        # The env's OWN installer: `python -m pip` fails in a pip-less uv venv (what create_venv.sh builds).
+        from models.experimental.perf_automation.agent.pkgtools import pip_cmd
+
+        cmd = pip_cmd(args)
+    except Exception:  # noqa: BLE001 -- agent package not importable: the previous behavior
+        cmd = [sys.executable, "-m", "pip", *args]
     print(f"  Running: {' '.join(cmd)}")
     print("  (this typically takes 20-40s — PyPI wheel, no source build)")
     try:
@@ -260,6 +260,35 @@ def _upgrade_transformers_from_upstream() -> Tuple[bool, str]:
 
 
 _ENV_FIX_ATTEMPTED_FLAG = "TT_HW_PLANNER_ENV_FIX_ATTEMPTED"
+
+
+# Which transformers release a model needs: its own module (cli.py is past the repo's file-size limit).
+from .transformers_release import (  # noqa: E402
+    release_registering as _transformers_release_registering,
+    unregistered_model_type as _unregistered_model_type,
+)
+
+
+def _install_transformers_and_reexec(spec: Optional[str] = None) -> bool:
+    """Install ``spec`` (default: the active pin) and re-exec this command so the fresh transformers
+    is imported cleanly. Returns False only when the install failed; on success it never returns."""
+    print(f"  Attempting automatic fix (installing {spec or _active_transformers_pin()})...")
+    fixed, log_tail = _upgrade_transformers_from_upstream(spec) if spec else _upgrade_transformers_from_upstream()
+    if not fixed:
+        print("  Automatic fix failed. Pip output tail:")
+        for line in log_tail.splitlines():
+            print(f"      {line}")
+        return False
+    print(
+        "  Upgrade complete. Re-executing this command with the upgraded "
+        "transformers so the fresh version is picked up cleanly...\n"
+    )
+    sys.stdout.flush()
+    sys.stderr.flush()
+    new_env = dict(os.environ)
+    new_env[_ENV_FIX_ATTEMPTED_FLAG] = "1"
+    os.execvpe(sys.executable, [sys.executable, "-m", "scripts.tt_hw_planner", *sys.argv[1:]], new_env)
+    return False
 
 
 def _classify_load_error(msg: str) -> str:
@@ -378,6 +407,26 @@ def _preflight_load_with_autofix(model_id: str, *, allow_fix: bool) -> bool:
             "  torchvision`). Upgrading transformers will not help."
         )
         return False
+    if kind == "version" and allow_fix and not os.environ.get(_ENV_FIX_ATTEMPTED_FLAG):
+        model_type = _unregistered_model_type(model_id, msg)
+        target = _transformers_release_registering(model_type) if model_type else ""
+        if target:
+            from .module_tree import _installed_version
+
+            print(
+                f"  The installed transformers ({_installed_version('transformers')}) does not know this model's\n"
+                f"  architecture `{model_type}`; transformers {target} is the first release that does and\n"
+                f"  that installs on this Python. Installing it into this env (off tt-metal's pin).\n"
+                f"  To revert: pip install transformers=={_installed_version('transformers')}"
+                "  (or `uv pip install ...` in a pip-less venv)."
+            )
+            _install_transformers_and_reexec(f"transformers=={target}")
+            print("  Falling back to the reference-loader path.")
+        elif model_type:
+            print(
+                f"  No transformers release that installs on this Python registers `{model_type}`;\n"
+                "  falling back to the reference-loader path."
+            )
     _non_hf_native = False
     try:
         from . import reference_loader_resolver as _rlr
@@ -424,26 +473,10 @@ def _preflight_load_with_autofix(model_id: str, *, allow_fix: bool) -> bool:
         )
         return False
 
-    print("  Attempting automatic fix (upgrading transformers from upstream)...")
-    fixed, log_tail = _upgrade_transformers_from_upstream()
-    if not fixed:
-        print("  Automatic fix failed. Pip output tail:")
-        for line in log_tail.splitlines():
-            print(f"      {line}")
+    if not _install_transformers_and_reexec():
         print(
             "  Bring-up will continue, but CPU-fallback stubs will error at " "runtime until you fix the env by hand."
         )
-        return False
-
-    print(
-        "  Upgrade complete. Re-executing this command with the upgraded "
-        "transformers so the fresh version is picked up cleanly...\n"
-    )
-    sys.stdout.flush()
-    sys.stderr.flush()
-    new_env = dict(os.environ)
-    new_env[_ENV_FIX_ATTEMPTED_FLAG] = "1"
-    os.execvpe(sys.executable, [sys.executable, "-m", "scripts.tt_hw_planner", *sys.argv[1:]], new_env)
     return False
 
 
@@ -1493,127 +1526,7 @@ def _enforce_memory_fit_or_abort(
     return 2
 
 
-def _check_demo_environment_compat(
-    *, demo_module_path: str = "models.tt_transformers.demo.simple_text_demo"
-) -> Tuple[bool, List[str]]:
-    """2026-05-23 environment pre-check: validate that the demo path
-    the tool is about to invoke can actually run with the installed
-    `transformers` version.
-
-    Why this exists: `up --auto <supported-LLM>` ends up invoking
-    `tt_transformers/simple_text_demo.py` via pytest. That demo was
-    written against `transformers==4.x`. When `transformers==5.x` is
-    installed (e.g. 5.8.1 on this box), the demo fails with errors
-    like:
-      - `ImportError: cannot import name 'AutoModelForVision2Seq'`
-      - `TypeError: pow(NoneType, Tensor)` (rope_theta missing)
-      - `RuntimeError: Could not infer dtype of tokenizers.Encoding`
-
-    Each individual symptom is opaque. The user has to dig through
-    repo code to figure out why their model crashed. The TOOL's
-    contract is to catch this kind of thing upfront and abort with
-    a clear message.
-
-    Returns (ok, problems_list). On `not ok`, the caller is expected
-    to print the problems and abort. Returns `(True, [])` when the
-    environment looks clean and the demo should be able to run.
-
-    Strategy: fast static checks only. No subprocess imports (those
-    would take 5-10s and pull in ttnn). We grep the demo's import
-    chain for known-broken symbols and version-check transformers."""
-    problems: List[str] = []
-
-    try:
-        import transformers as _tf
-
-        tf_version = getattr(_tf, "__version__", "(unknown)")
-    except Exception as exc:
-        problems.append(f"transformers is not importable ({type(exc).__name__}: {exc})")
-        return False, problems
-
-    try:
-        major = int(str(tf_version).split(".")[0])
-    except (ValueError, IndexError):
-        major = 0
-
-    if major >= 5:
-        repo_files_on_demo_path = [
-            BRINGUP_ROOT() / "models" / "common" / "llama_models.py",
-            BRINGUP_ROOT() / "models" / "tt_transformers" / "tt" / "model_config.py",
-            BRINGUP_ROOT() / "models" / "tt_transformers" / "tt" / "common.py",
-        ]
-
-        for p in repo_files_on_demo_path:
-            if not p.is_file():
-                continue
-            try:
-                src = p.read_text()
-            except Exception:
-                continue
-
-            for i, line in enumerate(src.splitlines()):
-                if "AutoModelForVision2Seq" not in line:
-                    continue
-                if "from transformers import" not in line:
-                    continue
-                window = "\n".join(src.splitlines()[max(0, i - 3) : i + 4])
-                if "AutoModelForImageTextToText" not in window:
-                    problems.append(
-                        f"{safe_relative_to_root(p)}:{i + 1} "
-                        f"imports `AutoModelForVision2Seq` from "
-                        f"transformers (removed in 5.x; renamed "
-                        f"to `AutoModelForImageTextToText`). The "
-                        f"demo will ImportError before the model "
-                        f"even loads."
-                    )
-
-        mc_path = BRINGUP_ROOT() / "models" / "tt_transformers" / "tt" / "model_config.py"
-        if mc_path.is_file():
-            try:
-                mc_src = mc_path.read_text()
-            except Exception:
-                mc_src = ""
-            if 'text_config.get("rope_theta")' in mc_src and "rope_parameters" not in mc_src:
-                problems.append(
-                    "models/tt_transformers/tt/model_config.py reads "
-                    "`rope_theta` only; transformers 5.x migrates this "
-                    "field to `rope_parameters['rope_theta']` for some "
-                    "models (e.g. Phi-3.5). Runtime will crash with "
-                    "`TypeError: pow(NoneType, Tensor)` at rope.py."
-                )
-
-        common_path = BRINGUP_ROOT() / "models" / "tt_transformers" / "tt" / "common.py"
-        if common_path.is_file():
-            try:
-                common_src = common_path.read_text()
-            except Exception:
-                common_src = ""
-            if "apply_chat_template" in common_src and (
-                "_normalize_token_result_to_list" not in common_src
-                and "_chat_template_ids" not in common_src
-                and 'hasattr(result, "input_ids")' not in common_src
-                and 'hasattr(encoded, "input_ids")' not in common_src
-                and 'hasattr(encoded, "ids")' not in common_src
-            ):
-                problems.append(
-                    "models/tt_transformers/tt/common.py calls "
-                    "`apply_chat_template(tokenize=True)` but does "
-                    "not normalize the return type. In transformers "
-                    "5.x this returns `BatchEncoding` (or "
-                    "`tokenizers.Encoding`), not `List[int]`. "
-                    "Runtime will crash with `RuntimeError: Could "
-                    "not infer dtype of tokenizers.Encoding`."
-                )
-
-    if problems:
-        problems.insert(
-            0,
-            f"transformers=={tf_version} is installed; the "
-            f"`{demo_module_path}` codepath assumes 4.x APIs in "
-            f"several places. Detected issues:",
-        )
-
-    return (not problems), problems
+from ._cli_helpers.demo_env import _check_demo_environment_compat  # noqa: F401
 
 
 def _run_advisory_meta_plan(
@@ -1897,7 +1810,7 @@ def _git_worktree_diff_hash() -> str:
 _CACHE_AFFECTING_FILE_GLOBS: Tuple[str, ...] = (
     "**/load_checkpoints*.py",
     "**/state_dict*.py",
-    "**/tt_transformers/tt/common.py",
+    *(f"**/{n}/tt/common.py" for n in TTT_NAMES),
 )
 
 
@@ -3007,6 +2920,7 @@ def _run_pcc_gate(
     from .output_validation import (
         compare_token_sequences,
         DEFAULT_COMPARE_TOKENS,
+        DEFAULT_PROMPTS_FILE,
         extract_demo_user_output,
         generate_hf_reference,
         load_demo_first_prompt,
@@ -3053,7 +2967,7 @@ def _run_pcc_gate(
     if not prompt:
         print(
             "  PCC gate: could not load the demo's first prompt from "
-            f"{'/'.join(['models', 'tt_transformers', 'demo', 'sample_prompts', 'input_data_questions_prefill_128.json'])}. "
+            f"{ttt_path(DEFAULT_PROMPTS_FILE)}. "
             "Skipping the gate (the prompts file is unexpectedly "
             "missing or malformed)."
         )
@@ -5175,7 +5089,7 @@ def _classify_failure(summary: str, details: str) -> str:
     # the combination of NotImplementedError + tt_transformers in the
     # traceback. The escalation table maps this class to additional
     # editable paths in the canonical tree.
-    if "NotImplementedError" in text and ("models/tt_transformers/tt/" in text or "models/common/" in text):
+    if "NotImplementedError" in text and (any(f"{d}/tt/" in text for d in TTT_DIRS) or "models/common/" in text):
         return "CONFIG_PARAM"
 
     oom_explicit = ("Out of Memory" in text) or ("Not enough space to allocate" in text)
@@ -5369,160 +5283,12 @@ def _failure_signature(summary: str, details: str) -> str:
     return _root_cause((summary or details or "(unknown)").strip())[:220]
 
 
-_EDIT_SCOPE_FOR_FAILURE_CLASS: Dict[str, List[str]] = {
-    "L1_SMALL_ZERO": ["conftest.py", "tests/pcc/conftest.py"],
-    "EMBEDDING_DTYPE": ["tests/pcc/conftest.py", "_captured/**/*.py"],
-    "HANG": ["tests/pcc/conftest.py"],
-}
-
-
-# Repo-relative escalation paths (resolved against BRINGUP_ROOT, not demo_dir).
-# Used when the failure originates outside the demo dir — e.g. a
-# NotImplementedError from `models/tt_transformers/tt/rope.py` whose real
-# fix lives in `models/tt_transformers/tt/model_config.py`. Without this,
-# the LLM is given no path to fix bugs in canonical code that it didn't
-# author. The Phi-3.5 attention failure (use_qk_fused for head_dim=96)
-# is the motivating case.
-_REPO_RELATIVE_EDIT_SCOPE_FOR_FAILURE_CLASS: Dict[str, List[str]] = {
-    "CONFIG_PARAM": [
-        "models/tt_transformers/tt/model_config.py",
-        "models/tt_transformers/tt/rope.py",
-        "models/common/rmsnorm.py",
-    ],
-}
-
-
-def _resolve_extra_edit_paths(
-    demo_dir: Path,
-    failure_class: str,
-) -> List[Path]:
-    """Expand the failure-class-keyed permission table into concrete
-    file paths. Returns an empty list when the class is unknown or has
-    no escalation.
-
-    Used by the prompt-assembly path to emit an ESCALATED EDIT SCOPE
-    section instructing the LLM that, for this iteration only, it may
-    additionally edit the listed files. The default `_stubs/<comp>.py`
-    write-scope is always implicitly allowed.
-
-    Two tables are consulted:
-      * ``_EDIT_SCOPE_FOR_FAILURE_CLASS`` — paths globbed under demo_dir
-        (e.g. conftest.py inside the per-model test tree).
-      * ``_REPO_RELATIVE_EDIT_SCOPE_FOR_FAILURE_CLASS`` — paths resolved
-        against BRINGUP_ROOT (e.g. canonical tt_transformers source).
-        Used when the bug lives in shared code, not the demo-local tree.
-    """
-    out: List[Path] = []
-
-    # demo_dir-relative patterns (existing behavior).
-    patterns = _EDIT_SCOPE_FOR_FAILURE_CLASS.get(failure_class, [])
-    for pattern in patterns:
-        try:
-            for p in demo_dir.glob(pattern):
-                if p.is_file():
-                    out.append(p)
-        except Exception:
-            continue
-
-    # repo-relative patterns (canonical source fixes).
-    repo_patterns = _REPO_RELATIVE_EDIT_SCOPE_FOR_FAILURE_CLASS.get(failure_class, [])
-    if repo_patterns:
-        try:
-            from .discovery import BRINGUP_ROOT as _BR
-
-            repo_root = _BR()
-        except Exception:
-            repo_root = None
-        if repo_root is not None:
-            for rel in repo_patterns:
-                p = repo_root / rel
-                if p.is_file():
-                    out.append(p)
-
-    return sorted(set(out))
-
-
-def _format_escalated_edit_scope_block(
-    demo_dir: Path,
-    failure_class: str,
-) -> str:
-    """Render the ESCALATED EDIT SCOPE section for the LLM prompt.
-
-    Returns an empty string when the failure class does not unlock
-    any extra files — keeps the prompt small and avoids tempting the
-    LLM to touch files it has no business in."""
-    extra = _resolve_extra_edit_paths(demo_dir, failure_class)
-    if not extra:
-        return ""
-    lines = [
-        "ESCALATED EDIT SCOPE (failure-class-specific):",
-        f"  Failure class `{failure_class}` cannot be fixed inside the per-",
-        "  component stub alone. For THIS iteration ONLY, you are also",
-        "  permitted to edit the following file(s):",
-    ]
-    for p in extra:
-        try:
-            rel = safe_relative_to_root(p)
-        except Exception:
-            rel = p
-        lines.append(f"    - {rel}")
-    if failure_class == "L1_SMALL_ZERO":
-        lines.extend(
-            [
-                "",
-                "  For L1_SMALL_ZERO specifically: edit the device fixture in",
-                "  the listed conftest.py to pass `l1_small_size=16384` (or",
-                "  a larger power-of-two if the diagnostic reports a bigger",
-                "  buffer requirement) to whatever ttnn device-creation helper",
-                "  the fixture uses. Look for `ttnn.open_device(...)`,",
-                "  `ttnn.open_mesh_device(...)`, or",
-                "  `MeshDevice.create(...)` invocations and add the kwarg.",
-                "  This single change unblocks every conv2d/halo/sliding-window",
-                "  op the model uses; no stub rewrite is needed once it lands.",
-            ]
-        )
-    elif failure_class == "EMBEDDING_DTYPE":
-        lines.extend(
-            [
-                "",
-                "  For EMBEDDING_DTYPE: the test harness may be passing index",
-                "  tensors as float32/bfloat16 when ttnn.embedding requires",
-                "  uint32. Cast indices to uint32 either inside `__call__`",
-                "  (preferred — robust to harness changes) or in the conftest",
-                "  fixture's input prep step.",
-            ]
-        )
-    elif failure_class == "HANG":
-        lines.extend(
-            [
-                "",
-                "  For HANG: if multiple components hang at the SAME stage",
-                "  (e.g. `ttnn_to_torch`), this is likely a harness bug",
-                "  rather than a stub bug. Inspect `_ttnn_to_torch_mesh_safe`",
-                "  in the test conftest and consider replacing it with a",
-                "  per-output type-dispatch (handle Tensor, tuple, list, dict)",
-                "  that calls `ttnn.synchronize_device(device)` before drain.",
-            ]
-        )
-    elif failure_class == "CONFIG_PARAM":
-        lines.extend(
-            [
-                "",
-                "  For CONFIG_PARAM: a NotImplementedError was raised from",
-                "  canonical tt_transformers code because a model_config flag",
-                "  (e.g. `use_qk_fused`, `use_hf_rope`) is set inconsistently",
-                "  with the model's architecture (e.g. head_dim not divisible",
-                "  by 64). The fix is usually a one-line addition to the",
-                "  derivation in `model_config.py` to also gate on the",
-                "  relevant architecture constraint. Trace the exception back",
-                "  from the `raise NotImplementedError` site to wherever the",
-                "  offending flag is set; add the missing condition there.",
-                "  DO NOT just override the flag in the wrapper — that won't",
-                "  stick if downstream code re-reads from configuration.",
-            ]
-        )
-    lines.append("")
-    return "\n".join(lines)
+from ._cli_helpers.edit_scope import (  # noqa: F401
+    _EDIT_SCOPE_FOR_FAILURE_CLASS,
+    _REPO_RELATIVE_EDIT_SCOPE_FOR_FAILURE_CLASS,
+    _format_escalated_edit_scope_block,
+    _resolve_extra_edit_paths,
+)
 
 
 _AGENTIC_INVESTIGATION_CLASSES = frozenset(
@@ -7223,9 +6989,12 @@ def _resolve_torch_submodule_for_component(model_id: str, demo_dir: Path, compon
     try:
         import transformers
 
-        model = transformers.AutoModel.from_pretrained(
-            model_id, trust_remote_code=True, torch_dtype="bfloat16", low_cpu_mem_usage=True
-        )
+        from models.common.hf_reference_loading import load_hf_reference
+
+        # Whole model when it fits host RAM (as before); otherwise only the blocks these paths reach.
+        model, _load_err, _ = load_hf_reference(model_id, ("AutoModel",), candidate_paths)
+        if model is None:
+            raise _load_err
         model.eval()
     except Exception:
         model = None
@@ -10239,7 +10008,8 @@ from .commands.capture_inputs import cmd_capture_inputs  # noqa: F401
 
 from .commands.op_synth import cmd_op_synth  # noqa: F401
 from .commands.emit_e2e import cmd_emit_e2e  # noqa: F401
-from .commands.optimize import add_cpp_flags, cmd_optimize  # noqa: F401
+from ._cli_helpers.workload import add_area_arg  # noqa: F401
+from .commands.optimize import add_cpp_flags, add_workload_flags, cmd_optimize  # noqa: F401
 from .commands.optimize_dashboard import cmd_optimize_dashboard  # noqa: F401
 from .commands.autocommit import wrap as _autocommit_wrap, add_commit_push_args as _add_commit_push_args  # noqa: F401
 from ._cli_helpers.trace_replays import add_trace_replays_arg, apply_trace_replays
@@ -11356,6 +11126,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "Use --all-tasks to emit every supported task."
         ),
     )
+    add_area_arg(pe2e)
     pe2e.add_argument(
         "--all-tasks",
         action="store_true",
@@ -11585,6 +11356,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "AFTER always read the same value, so any setting stays internally comparable.",
     )
     add_cpp_flags(popt)
+    add_workload_flags(popt)
     popt.add_argument(
         "--fresh",
         action="store_true",
@@ -11710,8 +11482,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     pph.add_argument("--hardware", help="override serve.hardware (e.g. p300x2)")
     pph.add_argument("--mesh", help="override serve.mesh_device (e.g. P300x2)")
     pph.add_argument("--kind", help="tt-model kind: vllm-plugin (default) | vllm-fork | tt-dit-server")
-    pph.add_argument("--plugin-ref", dest="plugin_ref", help="vllm-tt-plugin git ref (default: main)")
-    pph.add_argument("--vllm-version", dest="vllm_version", help="vLLM version (default: 0.24.0)")
+    pph.add_argument(
+        "--plugin-ref", dest="plugin_ref", help="vllm-tt-plugin git ref, pinned to the commit it names (default: main)"
+    )
+    pph.add_argument(
+        "--vllm-version",
+        dest="vllm_version",
+        help="vLLM version (default: the release the plugin's docs/install-vllm-tt.sh installs)",
+    )
     pph.add_argument(
         "--vllm-path", dest="vllm_path", help="local vLLM source tree to build in the image (matched-pair serving)"
     )
@@ -11750,7 +11528,37 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     pph.add_argument("--bench-isl", dest="bench_isl", help="input-length grid for the sweep (default 128,1024)")
     pph.add_argument("--bench-osl", dest="bench_osl", help="output length for the sweep (default 128)")
-    pph.add_argument("--bench-layers", dest="bench_layers", help="TT_PERF_LAYERS override (default: device-max)")
+    pph.add_argument(
+        "--bench-layers",
+        dest="bench_layers",
+        help="TT_PERF_LAYERS for the sweep (default: the model's full depth from its config.json)",
+    )
+    pph.add_argument(
+        "--no-serve-gate",
+        dest="no_serve_gate",
+        action="store_true",
+        help="upload --container builds without first serving them and timing real requests "
+        "(by default a package that serves under --serve-gate-min of its optimized speed is not uploaded)",
+    )
+    pph.add_argument(
+        "--no-upload",
+        dest="no_upload",
+        action="store_true",
+        help="--container: build the package and serve-gate it (its card restated with the served speed), then stop "
+        "before anything goes to Hugging Face; the package stays in --out for review",
+    )
+    pph.add_argument(
+        "--serve-gate-min",
+        dest="serve_gate_min",
+        type=float,
+        help="lowest served 1-user tok/s as a fraction of the optimized tok/s/user (default 0.7)",
+    )
+    pph.add_argument(
+        "--serve-gate-timeout",
+        dest="serve_gate_timeout",
+        type=int,
+        help="seconds to wait for the built package to start serving before the gate fails (default 5400)",
+    )
     pph.add_argument("--out", help="tt-model build staging dir (default ~/tt-model-builds)")
     pph.add_argument("--tt-model-bin", dest="tt_model_bin", help="path to the tt-model executable")
     pph.add_argument("--public", action="store_true", help="push the bundle public (shared by link)")

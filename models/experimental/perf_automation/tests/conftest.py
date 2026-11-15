@@ -27,6 +27,11 @@ def _no_live_agent_calls(monkeypatch):
     # Nor may a test install system packages (pkgtools.ensure_system_tool): the Galaxy reset path
     # installs its host tool when it is missing, and a test must never run apt-get on the machine.
     monkeypatch.setenv("TT_HW_PLANNER_NO_SYSTEM_INSTALL", "1")
+    # Nor may a result depend on whether the checkout happens to have uncommitted edits.
+    # record_kernel_attempt refuses an attempt with no source diff (NO SOURCE CHANGE), and it reads
+    # that diff from the live git tree -- so tests that record synthetic attempts passed in a dirty
+    # checkout and failed in a clean one. A test that exercises the diff gate itself unsets this.
+    monkeypatch.setenv("PERF_MCP_ALLOW_NO_DIFF", "1")
     yield
 
 
@@ -55,6 +60,9 @@ def _private_temp_state(tmp_path_factory, monkeypatch):
     box = tmp_path_factory.mktemp("tmpstate")
     monkeypatch.setenv("PERF_MCP_STATE_DIR", str(box))
     monkeypatch.setenv("PERF_MCP_LEDGER_DIR", str(box))
+    # Nor may a test see -- and the recovery reaper SIGKILL -- a real process using the board: recover()
+    # runs for real in several tests, and one killed a live device run. An empty directory has no holders.
+    monkeypatch.setenv("TT_RECOVERY_DEVICE_DIR", str(box / "no_device_nodes"))
     # The BOARD dir too. It holds facts about the machine rather than the run -- the learned clamp
     # threshold -- so in production it sits one level above the per-model state dir, shared by every
     # model on the host. Unpinned here, that `.parent` walks straight out of this box and into the

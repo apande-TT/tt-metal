@@ -19,9 +19,13 @@ from __future__ import annotations
 # sys.path (perf_test_mcp.py:21) and `cc_optimize` IS the root. Both spellings are tried, which
 # is what every other cross-package import in this tree does.
 try:
+    from ..agent import marker_vocab as _vocab
     from ..agent import stage_seams as _seams
+    from ..agent.caller_stacks import bracket_entry_points
 except ImportError:  # perf_automation itself is the sys.path root
+    from agent import marker_vocab as _vocab
     from agent import stage_seams as _seams
+    from agent.caller_stacks import bracket_entry_points
 
 import json
 import sys
@@ -77,17 +81,11 @@ def _install():
 
 _BLOCK_TAG = "_perf_block_idx"
 _STACK_TAG = "_perf_stack_idx"
-_SIGNPOST_PREFIX = "PERF_BLOCK_SIGNPOST:"
-# A BLOCK HAS TWO EDGES AND ONLY ONE WAS MARKED. With a start marker alone, every op emitted
-# after the last block of a stack is attributed to that block -- and "after the last block" is
-# the whole rest of the model. Measured on Voxtral 2026-08-13: a normal encoder block dispatches
-# 20 ops and the LAST one was credited with 12573, i.e. 67% of the entire run, including
-# embedding, rms_norm, silu, scaled_dot_product_attention_decode and argmax -- language-model
-# decode ops that are not in the encoder at all. Coverage then concluded the encoder needs all 32
-# layers (it needs 1-2: all 32 blocks are one class emitting identical ops), max() took 32 as the
-# window, capping to 32 changed no work, and the run profiled the whole model.
-_SIGNPOST_END_PREFIX = "PERF_BLOCK_SIGNPOST_END:"
-_STAGE_PREFIX = "PERF_STAGE_SIGNPOST:"
+# This file EMITS these; marker_vocab spells them, because three other modules parse them back and
+# the copies had already drifted. The reason a block needs a closing edge is recorded there too.
+_SIGNPOST_PREFIX = _vocab.BLOCK
+_SIGNPOST_END_PREFIX = _vocab.BLOCK_END
+_STAGE_PREFIX = _vocab.STAGE
 
 
 _ATOMIC = (str, bytes, bytearray, int, float, bool, complex, type(None))
@@ -802,27 +800,12 @@ def _install_block_signposts():
         for st in stacks:
             for blk in getattr(st, "stack", None) or []:
                 cls = type(blk)
-                if cls in seen or getattr(cls, "_perf_emit_wrapped", False):
+                if cls in seen:
                     continue
                 seen.add(cls)
-                orig = getattr(cls, "__call__", None)
-                if orig is None:
-                    continue
-
-                def _wrapped(self, *a, __orig=orig, **k):
-                    _emit(self)
-                    try:
-                        return __orig(self, *a, **k)
-                    finally:
-                        # CLOSE THE BLOCK even if it raises: an unclosed window would swallow the
-                        # rest of the run exactly as the missing marker did.
-                        _emit(self, end=True)
-
-                try:
-                    cls.__call__ = _wrapped
-                    cls._perf_emit_wrapped = True
-                except Exception:  # noqa: BLE001 -- a C type or slotted class cannot be patched
-                    pass
+                # EVERY ENTRY POINT, not just __call__: a stack driven as `blk.forward(x)` (or any other
+                # method) never passes through __call__ and was tagged-but-silent. See entry_points.
+                bracket_entry_points(cls, _emit, lambda self: _emit(self, end=True), "_perf_emit_wrapped")
 
     globals()["tag_built_model"] = tag_built_model
     # ALSO ON builtins, because the probe runs as `python -m ..._op_sig_probe` and is therefore
@@ -890,6 +873,59 @@ def _install_block_signposts():
     return []
 
 
+# HOW MANY ORDINARY OPS THE PRINTED SEQUENCE CARRIES. The capture itself is unbounded -- a
+# five-stage pipeline reached 1,133,392 entries -- so the line has to be cut somewhere or the
+# reader is handed ~59 MB of JSON through a pipe. This is the cut that was always here.
+_SEQ_PRINT_OPS = 50000
+
+
+def _printable_seq(seq, cap: int = _SEQ_PRINT_OPS) -> list:
+    """The head of `seq`, PLUS every control token and each op's first appearance per segment past it.
+
+    THE CUT MUST NOT EAT THE STRUCTURE. A head slice keeps the first ops and drops every marker
+    emitted later -- and the markers are the only record of which block ran inside which stage.
+    They are a rounding error in size: of those 1,133,392 entries, 691 were markers, 0.06%.
+
+    Qwen-Image-Edit 2026-10-25: four stages ran ahead of the transformer and exhausted the slice
+    before it reached them, so all 60 of its block signposts fell past the cut. The walk had found
+    the stack and the blocks had announced themselves; the sequence simply did not carry it.
+    full_blocks read 0, which run.py reports as "the built model exposes NO discoverable block
+    stacks" -- the depth knob was declared unusable, the profile ran all 60 blocks, and the run
+    died after 10.6 h having overflowed the device profiler's buffer. One head slice, two nights.
+
+    Deletion only, never reordering, so the surviving tokens keep the order they ran in: everything
+    before the cut holds its place and the later markers follow, which is where they were.
+
+    PAST THE CUT, EACH OP'S FIRST APPEARANCE IN EACH SEGMENT IS KEPT TOO, and the repeats are
+    replaced by one ELIDED count. Markers alone were not enough: coverage sizes a stack by the block
+    an op FIRST appears in, and an op whose first appearance fell past the cut was simply absent.
+    GLM-5.3-Flash 2026-11-09: three linear-attention text layers filled the 50000 ops at ~16k each,
+    so layer 3 -- the first sparse-attention and MoE layer -- signposted with no ops in it, and the
+    text window came out 2. The work signal saturated at the cut the same way (49478 at full depth,
+    49912 capped), so a working depth knob read as INERT. A segment is the run of ops between two
+    control tokens, so one new op per block per segment is enough for every first-appearance reader,
+    and ELIDED carries the dropped count so the work signal is the true total. Within the head
+    nothing changes.
+    """
+    head = list((seq or [])[:cap])
+    tail, seen, dropped = [], set(), 0
+    for t in (seq or [])[cap:]:
+        if _vocab.is_control(t):
+            if dropped:
+                tail.append("%s%d" % (_vocab.ELIDED, dropped))
+                dropped = 0
+            tail.append(t)
+            seen = set()
+        elif t in seen:
+            dropped += 1
+        else:
+            seen.add(t)
+            tail.append(t)
+    if dropped:
+        tail.append("%s%d" % (_vocab.ELIDED, dropped))
+    return head + tail
+
+
 def main(node: str, case: str | None = None) -> None:
     _install()
     _install_block_signposts()
@@ -911,7 +947,7 @@ def main(node: str, case: str | None = None) -> None:
         pass
     print("PERF_OP_SIGS=" + json.dumps(sorted(_SIGS)), flush=True)
     print("PERF_OP_SIG_COUNTS=" + json.dumps(Counter(_SEQ)), flush=True)
-    print("PERF_OP_SIG_SEQUENCE=" + json.dumps(_SEQ[:50000]), flush=True)
+    print("PERF_OP_SIG_SEQUENCE=" + json.dumps(_printable_seq(_SEQ)), flush=True)
 
 
 if __name__ == "__main__":

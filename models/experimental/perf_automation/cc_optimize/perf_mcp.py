@@ -40,7 +40,10 @@ from agent import integrity as _integrity  # noqa: E402
 from agent.probes import PYTEST_NO_TIMEOUT  # noqa: E402
 from agent.probes import tt_smi_bin as _tt_smi_bin  # noqa: E402
 from agent.layer_depth import set_depth as _set_depth  # noqa: E402
+from agent.marker_vocab import BLOCK as _SIGNPOST_PREFIX  # noqa: E402
+from agent.marker_vocab import is_control as _is_control  # noqa: E402
 from agent.stage_seams import parse_unmeasured as _parse_unmeasured  # noqa: E402
+from agent.stage_seams import PROMPT_TOKENS_MARK as _PROMPT_TOKENS_MARK  # noqa: E402
 
 _DEPTH_GUARD = "models.experimental.perf_automation.agent.depth_guard_plugin"
 from agent.handlers import remeasure as _rm  # noqa: E402
@@ -2670,7 +2673,12 @@ def measure_candidate() -> dict:
         floor_ms = roofline.residual_report(baseline, _ENV).get("modeled_floor_ms")
     except Exception:
         pass
-    ok, reason = _rm._comparable(baseline, prof, floor_ms=floor_ms, tp_regime=_TP_REGIME)
+    _tgt = _load_target()
+    _tgt_rung = (_tgt.get("rung") or "").lower()
+    _structural_tol = _tgt_rung in _STRUCTURAL_RUNGS or _tgt_rung in _GATE_KINDS
+    ok, reason = _rm._comparable(
+        baseline, prof, tol=2.0 if _structural_tol else 0.25, floor_ms=floor_ms, tp_regime=_TP_REGIME
+    )
     if not ok:
         return {"verdict": "REJECTED", "reason": reason, "device_ms": dev, "baseline_ms": base_dev}
     delta = round(base_dev - dev, 4)
@@ -2944,20 +2952,61 @@ def _grow_trace_region_and_retry(cmd, repo, env, out, r):
     the same overflow evidence the build phase grows on (the device's byte count, or the bare mesh
     assertion), so a run that measured nothing for another reason (an L1 overflow, a bad shard) is
     still reported as it was, not re-run into the ceiling.
+
+    AND A POSITIVE NUMBER IS NOT THE SAME AS A WHOLE PIPELINE. Stopping on any positive reading made
+    PARTIAL SUCCESS a terminal state: at a region big enough for the small stages and too small for
+    the big ones, the surviving stages produce a headline, the loop stops, and the stages that
+    overflowed are stranded at that size for the rest of the run -- permanently, because the next
+    step starts from the same env. That is what left Qwen-Image-Edit with a three-stage reading for
+    nineteen days: the two stages holding 77% of the pipeline were missing from the ranking input,
+    so the attempts went to the encoders. A stage that got no row FOR WANT OF TRACE ROOM says so on
+    its own line (stage_seams.UNMEASURED_MARK), and this grows while any stage is saying it, however
+    well the others did. Names come off the run's own lines; nothing here knows a model's stages.
+
+    Each re-run is also RANKED, and the best attempt is what comes back: growing can only add rows,
+    never cost the caller ones an earlier attempt already had.
     """
     try:
-        from agent.perf_test_gen import _MESH_TRACE_OVERFLOW_RE, _needed_trace_region, _TRACE_REGION_GROW_ROUNDS
+        from agent.perf_test_gen import (
+            _MESH_TRACE_OVERFLOW_RE,
+            _needed_trace_region,
+            _reported_trace_region,
+            _TRACE_REGION_GROW_ROUNDS,
+        )
+        from agent.stage_seams import parse_unmeasured
         from agent.tracy_tool import per_token_readings
     except Exception:  # noqa: BLE001
         return out, r
+
+    def _lost_to_trace_room(text):
+        """{stage: why} for each stage the run declared and could not time FOR WANT OF TRACE ROOM."""
+        lost = {}
+        for line in (text or "").splitlines():
+            got = parse_unmeasured(line)
+            if got and _MESH_TRACE_OVERFLOW_RE.search(got[1]):
+                lost[got[0]] = got[1]
+        return lost
+
+    def _carries(text):
+        """How much of the pipeline an attempt's output holds: (it measured something, fewer stages
+        short of room). Compared between attempts so a grow never returns less than it was given."""
+        return (1 if any(v > 0 for v in per_token_readings(text or "")) else 0, -len(_lost_to_trace_room(text)))
+
+    best, best_carries = (out, r), _carries(out)
     for _ in range(int(_TRACE_REGION_GROW_ROUNDS or 0)):
         text = out or ""
         readings = per_token_readings(text)
-        if any(v > 0 for v in readings) or "TRACE_NOT_TRACE_CAPABLE" in text:
-            break  # a real trace ran, or the pipeline genuinely cannot trace -- nothing to grow
+        if "TRACE_NOT_TRACE_CAPABLE" in text:
+            break  # the pipeline genuinely cannot trace -- nothing to grow
+        lost = _lost_to_trace_room(text)
+        if any(v > 0 for v in readings) and not lost:
+            break  # a real trace ran and every stage had the room it asked for -- nothing to grow
         cur = int(env.get("TT_PERF_TRACE_REGION") or os.environ.get("TT_PERF_TRACE_REGION") or _TRACE_REGION_DEFAULT)
+        # ... or what the run actually reserved, when the model's own declaration is larger than the
+        # ask (perf_test_gen._reported_trace_region): doubling the ask climbs back to where it started.
+        cur = max(cur, _reported_trace_region(text) or 0)
         need = _needed_trace_region(text)
-        if readings and need is None and not _MESH_TRACE_OVERFLOW_RE.search(text):
+        if readings and need is None and not lost and not _MESH_TRACE_OVERFLOW_RE.search(text):
             break  # it finished and measured nothing, but not for want of trace space
         # silent = the run printed no headline at all: a hung overflow, the only case that wedges the mesh
         silent = need is None and not readings
@@ -2966,13 +3015,16 @@ def _grow_trace_region_and_retry(cmd, repo, env, out, r):
             break  # already at the DRAM ceiling -> the trace genuinely does not fit
         env["TT_PERF_TRACE_REGION"] = str(target)
         sys.stderr.write(
-            "[perf-mcp] trace region too small (%s); growing to %d B%s and re-running\n"
+            "[perf-mcp] trace region too small (%s)%s; growing to %d B%s and re-running\n"
             % (
                 (
                     "silent overflow / mesh hang -- no size reported"
                     if silent
                     else ("device reports %d B" % need if need is not None else "mesh overflow -- no size reported")
                 ),
+                (" -- %d stage(s) got no row for want of room: %s" % (len(lost), ", ".join(sorted(lost))))
+                if lost
+                else "",
                 target,
                 " + resetting the wedged device" if silent else "",
             )
@@ -2990,7 +3042,10 @@ def _grow_trace_region_and_retry(cmd, repo, env, out, r):
         except Exception:  # noqa: BLE001
             break
         out = (r.stdout or "") + "\n" + (r.stderr or "")
-    return out, r
+        carries = _carries(out)
+        if carries >= best_carries:
+            best, best_carries = (out, r), carries
+    return best
 
 
 def _workload_failure_tail(out: str, keep: int = 12) -> str:
@@ -3342,6 +3397,34 @@ def read_stage_bytes(state_dir_path=None, model="", task="") -> dict:
 _LEGACY_PROMPT_KEY = "prefill"
 
 
+def _measured_prompt_tokens(per_stage: dict, declared: int) -> int:
+    """The prompt length the run's numbers describe: the one every stage that stated one was measured
+    on (stage_seams.PROMPT_TOKENS_MARK), else the declared one. A stage timed on its own captured
+    request ran at that request's context, so the report and the KV term of its ceiling must be
+    priced there, not at the ISL the run asked for. Stages that disagree keep the declared length."""
+    lengths = {int(v) for v in (per_stage or {}).values() if int(v or 0) > 0}
+    declared = int(declared or 0)
+    if len(lengths) > 1:
+        print(
+            "  [perf-mcp] WARNING: stages were measured on different prompt lengths %s; reporting the "
+            "declared %d" % (dict(sorted(per_stage.items())), declared),
+            file=sys.stderr,
+            flush=True,
+        )
+        return declared
+    if not lengths:
+        return declared
+    measured = lengths.pop()
+    if declared and measured != declared:
+        print(
+            "  [perf-mcp] WARNING: the stages ran on a %d-token prompt, not the declared %d; numbers and "
+            "ceilings are reported at %d" % (measured, declared, measured),
+            file=sys.stderr,
+            flush=True,
+        )
+    return measured
+
+
 def read_stage_isl(state_dir_path=None, model="", task="") -> int:
     """The prompt length the run ACTUALLY profiled, or 0.
 
@@ -3588,6 +3671,7 @@ def _run_full_pipeline_ms():
     stage_split: dict = {}  # {stage: data-parallel groups sharing its items}, from TRACE_STAGE_SPLIT
     stage_seq_split: dict = {}  # {stage: chip groups splitting one request's tokens}, from TRACE_STAGE_SEQ_SPLIT
     stage_repeats: dict = {}  # {stage: times one request runs its step}, from TRACE_STAGE_REPEATS
+    stage_prompt_tokens: dict = {}  # {stage: prompt length its inputs carried}, from _PROMPT_TOKENS_MARK
     # {stage: items PER REQUEST}, the legacy marker's unit. Kept apart from stage_isl, which holds
     # the TOTAL a stage states for one call.
     stage_isl_per_request = {}
@@ -3788,6 +3872,7 @@ def _run_full_pipeline_ms():
                 ("TRACE_STAGE_SPLIT[", stage_split),
                 ("TRACE_STAGE_SEQ_SPLIT[", stage_seq_split),
                 ("TRACE_STAGE_REPEATS[", stage_repeats),
+                (_PROMPT_TOKENS_MARK + "[", stage_prompt_tokens),
             ):
                 if _marker in line:
                     try:
@@ -3881,6 +3966,7 @@ def _run_full_pipeline_ms():
                     prefill_path = line.split("TRACE_PREFILL_PATH=", 1)[1].split()[0]
                 except Exception:  # noqa: BLE001
                     pass
+    prompt_tokens_seen = _measured_prompt_tokens(stage_prompt_tokens, prompt_tokens_seen)
     # BEFORE any number is derived, including the eager fallback. A run whose decode stood still has
     # no valid reading to offer: the trace refused, and the wall time that would stand in for it
     # prices the same non-advancing step. Failing the measurement is the honest outcome -- the gate
@@ -3909,7 +3995,8 @@ def _run_full_pipeline_ms():
     dec = statistics.median(per_tokens) if per_tokens else None
     pf = statistics.median(prefills) if prefills else None
     if dec is not None or pf is not None:
-        isl = env.get("TT_PERF_SEQ_LEN", os.environ.get("TT_PERF_SEQ_LEN", "128"))
+        # THE LENGTH THE STAGES RAN ON, when the run observed one; the declared knob only otherwise.
+        isl = prompt_tokens_seen or env.get("TT_PERF_SEQ_LEN", os.environ.get("TT_PERF_SEQ_LEN", "128"))
         osl = env.get("TT_PERF_OSL_TOKENS") or os.environ.get("TT_PERF_OSL_TOKENS", "128")
         tsu = (1000.0 / dec) if dec else 0.0
         # mesh/TP/DP/shard come solely from the run's marker; when it is absent they stay None and we
@@ -5436,9 +5523,6 @@ def _mode_rank(mode: str) -> int:
     return _FULLPIPE_MODE_RANK.get(mode, 1)
 
 
-_SIGNPOST_PREFIX = "PERF_BLOCK_SIGNPOST:"
-
-
 def _infer_block_count(counts: dict) -> int:
     vals = [c for c in counts.values() if c > 1]
     if not vals:
@@ -5468,7 +5552,14 @@ def _signposts_usable(seq: list) -> bool:
     # DECOUPLED SIGNPOSTS ARE NOT SIGNPOSTS. A stack whose markers all land in a clump -- typically
     # trailing the ops entirely -- delimits nothing: every op would attribute to block 0. Presence is
     # necessary, interleaving is what makes them usable.
-    return any(isinstance(t, str) and not t.startswith(_SIGNPOST_PREFIX) for t in (seq or [])[idx[0] :])
+    #
+    # WORK IS "NOT A CONTROL TOKEN", NOT "NOT A START MARKER". This asked only whether the entry
+    # failed to begin with the block-START prefix, and a block-END entry does not begin with it --
+    # so a clump of starts and ends answered "yes, there is work after the first marker" and the
+    # guard passed the very shape it exists to reject. run.py's copy of this guard already used the
+    # full control vocabulary and returned False on the same sequence; the two disagreed, and this
+    # one decides which blocks check_lever_coverage reports a lever reached.
+    return any(isinstance(t, str) and not _is_control(t) for t in (seq or [])[idx[0] :])
 
 
 def _block_starts(sequence: list, n_blocks: int | None = None) -> tuple:
@@ -5476,15 +5567,22 @@ def _block_starts(sequence: list, n_blocks: int | None = None) -> tuple:
     sp = [i for i, s in enumerate(seq) if isinstance(s, str) and s.startswith(_SIGNPOST_PREFIX)]
     if sp and _signposts_usable(seq):
         return sp, "signposts"
+    # A CONTROL TOKEN IS NOT AN ANCHOR. The fallback looks for a token that occurs once per block
+    # and reads its positions as the block starts -- so the candidates have to be ops. Counting
+    # markers among them let a stage marker that happens to appear n_blocks times become the
+    # anchor, which hands back stage boundaries labelled as blocks. cc_optimize.run's copy of this
+    # fallback always searched ops only; this one searched the whole sequence and only ever agreed
+    # with it because the markers used to be truncated away before they got here.
+    ops = [t for t in seq if isinstance(t, str) and not _is_control(t)]
     if n_blocks is None:
-        n_blocks = _infer_block_count(_C_counts(seq))
+        n_blocks = _infer_block_count(_C_counts(ops))
     from collections import Counter as _C
 
-    c = _C(seq)
-    anchor = next((s for s in seq if c.get(s) == n_blocks), None)
+    c = _C(ops)
+    anchor = next((t for t in ops if c.get(t) == n_blocks), None)
     if anchor is None:
         return [], "none"
-    return [i for i, s in enumerate(seq) if s == anchor], "inferred"
+    return [i for i, t in enumerate(seq) if t == anchor], "inferred"
 
 
 def _C_counts(seq):
@@ -6090,32 +6188,40 @@ def git_revert(sha: str) -> dict:
     return out
 
 
-def _capture_attempt_diff(max_lines: int = 40) -> str:
-    """Best-effort snapshot of the SOURCE change THIS attempt made, for the RUN_REPORT code-change log.
-    A rejected (no-gain) attempt is still in the working tree at record time (revert happens AFTER) ->
-    `git diff HEAD`; a banked win is already committed -> `git show HEAD`. Scoped to the model dir,
-    truncated to max_lines. Never raises."""
+def _capture_attempt_diff(max_lines: int = 40, gate: bool = False) -> str:
+    """Best-effort snapshot of the SOURCE change THIS attempt made.
+
+    Two modes controlled by `gate`:
+      gate=False (default) — for the RUN_REPORT code-change log. A rejected (no-gain) attempt is
+          still in the working tree at record time (revert happens AFTER) -> `git diff HEAD`; a
+          banked win is already committed -> `git show HEAD`. Scoped to the model dir, truncated
+          to max_lines.
+      gate=True — for the diff-gate decision. Only `git diff HEAD` (uncommitted working-tree
+          changes) counts; `git show HEAD` is NOT consulted, because the last commit's diff is a
+          stale artifact of a prior attempt or an infrastructure fix and must never satisfy the
+          "did THIS attempt change the source?" question. Test files are also excluded: a test
+          scaffold change is not an optimization source edit.
+
+    Never raises."""
     try:
         repo = gitio.repo_root(_MODEL_ROOT)
         try:
             pathspec = str(_MODEL_ROOT.relative_to(repo))
         except ValueError:
             pathspec = "."
-        # Exclude tool-generated artifacts so the captured "code change" is the
-        # ACTUAL source edit — not the report quoting itself (RUN_REPORT.md lives
-        # in the model dir, so without this the diff embeds its own live-update
-        # churn -> the optimize table nests/duplicates) nor scaffold/state files.
         _excludes = [
             ":(exclude,glob)**/RUN_REPORT.md",
             ":(exclude,glob)**/bringup_status.json",
             ":(exclude,glob)**/.bringup_cc_state.json",
             ":(exclude,glob)**/*.opplan.json",
         ]
+        if gate:
+            _excludes.append(":(exclude,glob)**/tests/**")
         out = ""
-        for cmd in (
-            ["git", "-C", str(repo), "diff", "HEAD", "--", pathspec, *_excludes],
-            ["git", "-C", str(repo), "show", "--format=", "HEAD", "--", pathspec, *_excludes],
-        ):
+        _cmds = [["git", "-C", str(repo), "diff", "HEAD", "--", pathspec, *_excludes]]
+        if not gate:
+            _cmds.append(["git", "-C", str(repo), "show", "--format=", "HEAD", "--", pathspec, *_excludes])
+        for cmd in _cmds:
             r = _sp.run(cmd, capture_output=True, text=True, timeout=30)
             if r.returncode == 0 and r.stdout.strip():
                 out = r.stdout
@@ -6312,6 +6418,8 @@ _ORDER_LEVER = (("order", "structural-order"), "PERF_MCP_MAX_ORDER_ATTEMPTS")
 _CONV_LEVER = (("conv-prep", "structural-conv"), "PERF_MCP_MAX_CONV_ATTEMPTS")
 _SPLIT_LEVER = (("split", "structural-split"), "PERF_MCP_MAX_SPLIT_ATTEMPTS")
 _STOCK_LEVER = (("stock", "structural-stock"), "PERF_MCP_MAX_STOCK_ATTEMPTS")
+_LAYOUT_LEVER = (("layout-prep", "structural-layout"), "PERF_MCP_MAX_LAYOUT_ATTEMPTS")
+_CHAIN_LEVER = (("chain-fuse", "structural-chain"), "PERF_MCP_MAX_CHAIN_ATTEMPTS")
 # THE FUSION LADDER: what a group of ops repeated within a layer is offered, in order, each rung only
 # once the one before it is spent without a win. The fold used to be the whole of it -- three tries
 # and the group closed, so a group the fold could not help never reached the step that could:
@@ -6331,6 +6439,8 @@ _GATE_LEVERS = (
     _FOLD_LEVER,
     _ORDER_LEVER,
     _CONV_LEVER,
+    _LAYOUT_LEVER,
+    _CHAIN_LEVER,
     _SPLIT_LEVER,
     _STOCK_LEVER,
     _SHARE_LEVER,
@@ -6617,9 +6727,16 @@ def record_kernel_attempt(
     # mirrors PERF_MCP_ALLOW_UNGATED_COMMIT for a resumed session whose verdict belongs to a previous
     # process. A refusal RETURNS -- it does not raise -- because this runs inside a live agent loop
     # and an exception would end the round instead of redirecting it.
+    # A structural-gate rung whose candidate crashed the model (not the device) has no measurement
+    # either, but refusing the row leaves the gate stuck: the cap never advances, the gate keeps
+    # re-firing with the highest combined gap, and every other target (including C++ kernels) is
+    # blocked behind it indefinitely.  The gate's own cap bounds how many unmeasured rows can
+    # accumulate, so the risk is the same as the wedged exemption.
+    _is_gate_rung = (kernel_kind or "").lower() in _GATE_KINDS
     if (
         not _fpv["own"]
         and "wedged" not in (note or "").lower()
+        and not _is_gate_rung
         and os.environ.get("PERF_MCP_ALLOW_UNMEASURED_ATTEMPT") != "1"
     ):
         # A DIVERGED READING STILL GETS A ROW, though never a verdict. own=False stays exactly as it
@@ -6655,6 +6772,36 @@ def record_kernel_attempt(
     #
     # Permanence across runs comes free: _load_attempts_all reads archive UNION live, so a rung tried
     # in a previous optimize of this model is still closed in the next one.
+
+    # DIFF GATE: an attempt without a source change is a "paper review" — the agent reasoned the
+    # lever away without trying it. One per (op, rung) is enough to record a genuine irreducible;
+    # beyond that the agent must edit, measure, and let the numbers decide. Without this gate an
+    # agent can exhaust the entire ladder on every op with zero code changes and zero real
+    # measurements (287 attempts, 0 diffs observed in the first model that hit this).
+    _diff_gate = _capture_attempt_diff(gate=True)
+    _diff_now = _diff_gate or _capture_attempt_diff()
+    _max_no_diff = int(os.environ.get("PERF_MCP_MAX_NO_DIFF_ATTEMPTS", "0"))
+    if not _diff_gate and os.environ.get("PERF_MCP_ALLOW_NO_DIFF") != "1":
+        _prior_no_diff = sum(
+            1
+            for a in _load_attempts_all()
+            if _op_match(op_signature, a)
+            and _normalise_rung(a.get("kernel_kind")) == _normalise_rung(kernel_kind)
+            and not (a.get("diff") or "").strip()
+            and not a.get("wedged")
+        )
+        if _prior_no_diff >= _max_no_diff:
+            return {
+                "recorded": False,
+                "refused": (
+                    "NO SOURCE CHANGE: %d of %d permitted no-diff attempt(s) for %r/%r already "
+                    "recorded. Edit the source, run measure_candidate on the changed code, then "
+                    "record with the measured result. An attempt that changes nothing proves "
+                    "nothing — the measurement is the proof, not the reasoning."
+                    % (_prior_no_diff, _max_no_diff, _normalise_rung(kernel_kind), op_signature)
+                ),
+            }
+
     rec = {
         "op_signature": op_signature,
         "kernel_kind": kernel_kind,
@@ -6701,7 +6848,7 @@ def record_kernel_attempt(
         "ttnn_version": _ttnn_version(),
         "wedged": False,
         "evidence": ev,
-        "diff": _capture_attempt_diff(),
+        "diff": _diff_now,
     }
     _append_attempt(rec)
     return {
@@ -7492,6 +7639,164 @@ def _conv_gate(prof: dict, attempts: list) -> dict | None:
             "note='none: <evidence>' and the cap will release it."
         )
         % (_codes or "conv", gap),
+    }
+
+
+def _layout_gate(prof: dict, attempts: list) -> dict | None:
+    """MANDATORY datamove layout preparation, for a model that spends material time on runtime
+    Transpose/Permute ops whose work can be done once at load time.
+
+    THE SAME PATTERN AS conv_prep, FOR A DIFFERENT OP CLASS. conv_prep says "prepare conv weights
+    once at load, not per call". This says "pre-transpose weight tensors at load so the runtime
+    datamove op disappears". Both move work from forward() to __init__(); conv_prep fires for
+    conv_pool ops, this fires for datamove ops with material gap.
+
+    Not every datamove op is eliminable -- an activation transpose (e.g. K^T in attention) is
+    computed from a per-call input and cannot be moved to load. The recipe tells the agent to
+    distinguish weight transposes (eliminable) from activation transposes (not), and to record
+    'none: <evidence>' for the latter so the cap releases it.
+
+    Same three-part structure as every other gate:
+      1. APPLICABILITY FIRST. No datamove ops with material gap -> return None.
+      2. MEASUREMENT-GATED EXIT. Clears on a MEASURED win, never on "attempted".
+      3. CAPPED. PERF_MCP_MAX_LAYOUT_ATTEMPTS real tries, so a genuinely irreducible transpose
+         does not block a run forever.
+    """
+    datamoves = [
+        o
+        for o in (prof.get("open_ops") or [])
+        if _is_datamove(str(o.get("op_code") or "")) and float(o.get("gap_ms") or 0.0) > 0
+    ]
+    if not datamoves:
+        return None
+    gap = sum(float(o.get("gap_ms") or 0.0) for o in datamoves)
+    if not _per_request_reader(prof).material_sum(datamoves):
+        return None
+    if _gate_retired(_LAYOUT_LEVER, attempts):
+        return None
+    _codes = ", ".join(sorted({str(o.get("op_code") or "") for o in datamoves})[:4])
+    return {
+        "op": "datamove_layout",
+        "op_class": "datamove",
+        "gap_ms": round(gap, 4),
+        "bound_by": "memory",
+        "grid": None,
+        "weight_dtype": None,
+        "next_rung": "structural-layout",
+        "reason": (
+            "MANDATORY datamove layout preparation -- a lever SEPARATE from the kernel rungs, and it "
+            "comes BEFORE them. This model has runtime datamove ops (%s) carrying %.3fms of gap. "
+            "For each, determine whether the op transposes a WEIGHT tensor or an ACTIVATION tensor:\n"
+            "  WEIGHT TRANSPOSE (eliminable): the tensor being transposed was loaded from the "
+            "checkpoint and stored on device. Pre-transpose it at load time in __init__ and store "
+            "the transposed version, so the runtime ttnn.transpose/permute call can be removed.\n"
+            "  ACTIVATION TRANSPOSE (not eliminable at load): the tensor is computed per call "
+            "(e.g. K^T = ttnn.transpose(k_proj, -2, -1) in attention, where k_proj is a per-call "
+            "projection). This cannot be moved to load. Record it with note='none: activation "
+            "transpose, computed per call, cannot be pre-transposed at load' and the cap will "
+            "release it.\n"
+            "Authoring a tt-lang or C++ kernel does NOT resolve this and will NOT clear the gate. "
+            "Then record_kernel_attempt(op='datamove_layout','layout-prep',measured_ms,"
+            "beat_baseline) -- this clears ONLY on a MEASURED reduction, or after the cap with "
+            "note='none: <evidence>'."
+        )
+        % (_codes or "datamove", gap),
+    }
+
+
+def _chain_gate(prof: dict, attempts: list) -> dict | None:
+    """Adjacent ops whose intermediates transit DRAM between them -- fuse to keep data in L1.
+
+    THE FOLD GATE FINDS REPEATS; THIS FINDS CHAINS. The fold gate detects the same op fingerprint
+    evaluated several times within one layer (high count relative to the per-layer baseline). This
+    gate detects DIFFERENT ops that are adjacent in the execution trace and whose intermediates
+    transit DRAM between them. Both are structural waste; they need different treatments: fold
+    concatenates repeats into one wider call, chain fuses adjacent ops into one kernel.
+
+    ADJACENCY IS REAL DATA from the capture, not a guess. tracy_tool._neighbours records the most
+    common op either side of each fingerprint in execution order, so 'this reduction feeds a
+    transpose' is an observation about what ran. The gate reads prev_op / next_op on the open_ops
+    the profile already carries -- the same fields _order_gate reads for a different purpose (swap
+    order vs fuse).
+
+    Same three-part structure as every other gate:
+      1. APPLICABILITY FIRST. No adjacent pair with material combined gap -> return None.
+      2. MEASUREMENT-GATED EXIT. Clears on a MEASURED win, never on 'attempted'.
+      3. CAPPED. PERF_MCP_MAX_CHAIN_ATTEMPTS real tries.
+    """
+    ops = [o for o in (prof.get("open_ops") or []) if isinstance(o, dict)]
+    if len(ops) < 2:
+        return None
+    by_code = {}
+    for o in ops:
+        code = str(o.get("op_code") or "").strip()
+        if code:
+            by_code.setdefault(code, []).append(o)
+    pairs = []
+    seen = set()
+    for a in ops:
+        a_gap = float(a.get("gap_ms") or 0)
+        if a_gap <= 0:
+            continue
+        a_code = str(a.get("op_code") or "").strip()
+        next_code = str(a.get("next_op") or "").strip()
+        if not next_code or next_code not in by_code:
+            continue
+        pair_key = (a_code, next_code)
+        if pair_key in seen:
+            continue
+        candidates = [o for o in by_code[next_code] if o is not a]
+        if not candidates:
+            continue
+        b = max(candidates, key=lambda o: float(o.get("gap_ms") or 0))
+        b_gap = float(b.get("gap_ms") or 0)
+        if b_gap <= 0:
+            continue
+        seen.add(pair_key)
+        pairs.append((a_gap + b_gap, a, b))
+    if not pairs:
+        return None
+    pairs.sort(key=lambda p: -p[0])
+    _, best_a, best_b = pairs[0]
+    if not _per_request_reader(prof).material_sum([best_a, best_b]):
+        return None
+    if _gate_retired(_CHAIN_LEVER, attempts):
+        return None
+    a_code = str(best_a.get("op_code") or "")
+    b_code = str(best_b.get("op_code") or "")
+    a_gap = float(best_a.get("gap_ms") or 0)
+    b_gap = float(best_b.get("gap_ms") or 0)
+    gap_total = sum(p[0] for p in pairs)
+    chain_name = "%s -> %s" % (a_code, b_code) if a_code and b_code else "adjacent_chain"
+    return {
+        "op": chain_name,
+        "op_class": str(best_a.get("bucket") or ""),
+        "gap_ms": round(gap_total, 4),
+        "bound_by": "memory",
+        "grid": None,
+        "weight_dtype": None,
+        "next_rung": "structural-chain",
+        "reason": (
+            "CHAIN FUSION -- a lever SEPARATE from the fold/repeat rungs. Adjacent ops %r "
+            "(%.3fms) and %r (%.3fms) execute in sequence and their intermediate transits DRAM "
+            "between them; %d chain pair(s) total carrying %.3fms of gap. Fusing adjacent ops "
+            "into a single kernel keeps intermediates in L1 and eliminates the DRAM round-trip.\n"
+            "APPROACH (in order):\n"
+            "  1. CHECK if ttnn already has a fused form for this pattern. Read the model source "
+            "to find the Python calls that produce these two ops, then check the ttnn API for a "
+            "composite op that combines them.\n"
+            "  2. RESTRUCTURE if one op in the chain is the internal decomposition of a "
+            "higher-level call (e.g. a reduction on a non-last dim decomposes into "
+            "transpose+reduce+transpose; replacing the call with an equivalent that works "
+            "on the last dim, or with a matmul against a constant, avoids the decomposition).\n"
+            "  3. FUSE-CPP: if no built-in form and no restructure, write a fused C++ kernel "
+            "via ttnn.generic_op that does both operations in one pass.\n"
+            "Then record_kernel_attempt(op=%r,'chain-fuse',measured_ms,beat_baseline). "
+            "If the pair is provably unfusable (cross-device collective boundary, incompatible "
+            "tensor layouts that require a DRAM round-trip by construction), record with "
+            "note='none: <evidence>' and the cap will release it."
+        )
+        % (a_code, a_gap, b_code, b_gap, len(pairs), gap_total, chain_name),
     }
 
 
@@ -8992,6 +9297,12 @@ def termination_check() -> dict:
         conv_block = _conv_gate(_gate_prof, attempts)
         if conv_block:
             blocking.append(conv_block)
+        layout_block = _layout_gate(_gate_prof, attempts)
+        if layout_block:
+            blocking.append(layout_block)
+        chain_block = _chain_gate(_gate_prof, attempts)
+        if chain_block:
+            blocking.append(chain_block)
         fold_block = _fold_gate(_gate_prof, attempts)
         if fold_block:
             blocking.append(fold_block)

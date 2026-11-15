@@ -16,6 +16,8 @@ whatever stage names the model itself declares. Nothing here names a stage, a co
 
 from __future__ import annotations
 
+import re
+
 SETUP = "_trace_setup"
 STEP = "_trace_step"
 INPUTS = "_trace_inputs"
@@ -47,6 +49,23 @@ REQUIRED = (SETUP, STEP)
 OPTIONAL = (INPUTS, ITEMS, SPLIT, SEQ_SPLIT, REPEATS)
 
 ALL = REQUIRED + OPTIONAL
+
+# THE WORKLOAD'S PROMPT, OFFERED TO A STAGE'S INPUTS HOOK under this keyword when the hook accepts it:
+# [batch, ISL] token ids, one row per user, the request the run declares. A hook without the parameter
+# keeps assembling its own inputs from the captured golden, and the length that stage really ran on
+# is reported (PROMPT_TOKENS_MARK) instead of assumed. MiniCPM's zero-arg hooks timed decode on its
+# captured 20-token request (99 tok/s/u) while the run quoted, and priced KV at, ISL 128 (93 served).
+INPUTS_PROMPT_ARG = "prompt_ids"
+
+# THE PROMPT LENGTH A STAGE WAS MEASURED ON, printed beside its time: TRACE_STAGE_PROMPT_TOKENS[<stage>]=<n>.
+# The declared ISL is what the run asked for; this is what the stage's inputs carried, so a report can
+# label and price the context the number was taken at.
+PROMPT_TOKENS_MARK = "TRACE_STAGE_PROMPT_TOKENS"
+
+
+def prompt_tokens_line(stage: str, tokens: int) -> str:
+    """The marker line saying `stage` was measured on a `tokens`-long prompt."""
+    return "%s[%s]=%d" % (PROMPT_TOKENS_MARK, stage, int(tokens))
 
 
 # The tensor-parallel degree a pipeline runs at, when it states one -- read off the pipeline, never
@@ -93,6 +112,32 @@ def parse_unmeasured(line: str):
     stage, why = rest.split("]=", 1)
     stage = stage.strip()
     return (stage, why.strip()) if stage else None
+
+
+# WHAT A `why` MUST STILL SAY AFTER IT IS SHORTENED. The two writers of that field (the adapter for a
+# stage that cannot prepare its inputs, trace_replay for one that cannot be timed) kept the first 120
+# characters of the exception, which is the right length for a log line and the wrong one for this
+# failure: a trace region too small for a stage raises a TT_FATAL whose head is the region assertion
+# and whose SIZING sentence -- the only place the device says how many bytes the capture wanted --
+# comes several lines later. Clipped to the head alone, the marker said a stage overflowed but never
+# by how much, so the loops that grow the region off these lines (perf_test_gen._settle_perf_node,
+# perf_mcp._grow_trace_region_and_retry) had nothing to size with and fell back to blind doubling:
+# on Qwen-Image-Edit that is three re-runs of a 25-minute measurement to reach a size the first
+# failure had already named. The pattern lives here, beside the field it has to survive in, and the
+# region code reads it from here rather than keeping a second copy.
+UNMEASURED_WHY_HEAD = 120
+TRACE_REGION_NEED_RE = re.compile(r"Creating trace buffers of size (\d+)B.*?only (\d+)B is allocated")
+
+
+def unmeasured_why(exc, head: int = UNMEASURED_WHY_HEAD) -> str:
+    """`exc` folded to one line for `unmeasured_line`: its first `head` characters, plus whatever
+    sizing the device reported past them. Nothing model-specific: the sentence is the device's."""
+    text = " ".join(str(exc).split())
+    short = text[:head]
+    m = TRACE_REGION_NEED_RE.search(text)
+    if m and m.end() > len(short):
+        short = "%s ... %s" % (short.rstrip(), m.group(0))
+    return short
 
 
 def hook(stage: str, seam: str) -> str:

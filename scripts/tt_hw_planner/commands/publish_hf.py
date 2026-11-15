@@ -18,9 +18,11 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
+from ..discovery import TTT_DIRS, ttt_dir
 from ..optimize_dashboard import (
     collect_state,
     find_run_dir,
@@ -45,6 +47,47 @@ def _hf_token(args) -> str | None:
         except Exception:
             pass
     return None
+
+
+def _current_repo_id(repo_id: str, token: str | None) -> str:
+    """The id HF serves ``repo_id`` under now. A renamed account or repo still answers to its old id, so a card that
+    names the old one still resolves, but under a name that is no longer the owner's. ``repo_id`` itself when the repo
+    does not exist yet or HF cannot be reached."""
+    try:
+        from huggingface_hub import HfApi
+
+        return HfApi(token=token).model_info(repo_id).id or repo_id
+    except Exception:  # noqa: BLE001
+        return repo_id
+
+
+def _upstream_card_terms(weights: str | None, token: str | None) -> dict:
+    """The base model's licence and pipeline tag as its HF card states them. The package inherits both, so they are
+    read from upstream, not assumed. Empty when there is no base model or HF cannot be reached."""
+    if not weights:
+        return {}
+    try:
+        from huggingface_hub import HfApi
+
+        info = HfApi(token=token).model_info(weights)
+    except Exception:  # noqa: BLE001
+        return {}
+    card = info.card_data or {}
+    terms = {k: card.get(k) for k in ("license", "license_name", "license_link")}
+    terms["pipeline_tag"] = info.pipeline_tag or card.get("pipeline_tag")
+    return {k: v for k, v in terms.items() if isinstance(v, str) and v}
+
+
+def _card_terms_lines(terms: dict, default_tag: str | None) -> list:
+    """tt-model.yaml's card licence and pipeline-tag lines: upstream's terms, apache-2.0 when upstream states no
+    licence, and ``default_tag`` when it names no pipeline."""
+    lines = ["  license:", f"    id: {terms.get('license') or 'apache-2.0'}"]
+    if terms.get("license") == "other":
+        lines += [
+            f"    {k}: {json.dumps(terms[f'license_{k}'])}" for k in ("name", "link") if terms.get(f"license_{k}")
+        ]
+    tag = terms.get("pipeline_tag") or default_tag
+    return lines + ([f"  pipeline_tag: {tag}"] if tag else [])
 
 
 # box (planner) -> (arch, hardware, mesh_device) for the tt-model.yaml serve block. hardware and
@@ -150,6 +193,188 @@ def _yaml_quote(s: str) -> str:
     return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+# The vLLM TT plugin's own names for on-chip sampling: the capability a generator class declares, and
+# the launch setting that turns it on. The plugin's vocabulary, not any model's.
+_CAPS_ATTR = "model_capabilities"
+_CAP_SAMPLE_ON_DEVICE = "supports_sample_on_device"
+_PLUGIN_CONFIG_KEY = "tt"
+_SAMPLE_MODE_KEY = "sample_on_device_mode"
+# Decode tokens sampled on the chip; a request's single prefill sample stays on the host. Unset, the
+# plugin samples every decode step on the host: a stock-generator MiniCPM package served 32 users at
+# 54 tok/s/user that way, ~89 with decode sampled on the chip.
+_SAMPLE_MODE_DEFAULT = "decode_only"
+# How far to follow a class's bases looking for its capabilities. Generators sit one or two levels
+# above the adapter class, so this only bounds a cycle.
+_CAPS_MAX_DEPTH = 6
+# Where the plugin is published, the ref a package follows unless told otherwise, and the script in it that
+# installs the vLLM release it is built against. tt-model rebuilds that script's environment from
+# runtime.vllm.version, so the version has to be the one the script at the pinned commit installs.
+_PLUGIN_REPO = "https://github.com/tenstorrent/vllm-tt-plugin"
+_PLUGIN_DEFAULT_REF = "main"
+_PLUGIN_INSTALL_RECIPE = "docs/install-vllm-tt.sh"
+
+
+# Finds a module's file the way the import system would, importing only its parent packages.
+_FIND_MODULE_FILE = (
+    "import importlib, importlib.machinery, sys\n"
+    "m = sys.argv[1]\n"
+    "parent = importlib.import_module(m.rpartition('.')[0])\n"
+    "s = importlib.machinery.PathFinder.find_spec(m, list(parent.__path__))\n"
+    "print(s.origin if s and s.origin else '')\n"
+)
+
+
+def _module_file(checkout: Path, module: str) -> Path | None:
+    """The source file of dotted `module` inside `checkout`, or None. A dotted path can be an import-only
+    alias with no file of its own (a package moved, its old name kept by a meta-path finder), so when
+    nothing sits at the plain path the parent packages are imported in a child interpreter rooted at
+    the checkout -- nothing of the checkout is loaded into this process -- and the file they resolve
+    to is read instead. The child skips site-packages (-S) so an installed package of the same name
+    cannot stand in for the checkout's."""
+    base = Path(checkout) / Path(*module.split("."))
+    for cand in (base.with_suffix(".py"), base / "__init__.py"):
+        if cand.is_file():
+            return cand
+    if "." not in module:
+        return None
+    try:
+        r = subprocess.run(
+            [sys.executable, "-S", "-W", "ignore", "-c", _FIND_MODULE_FILE, module],
+            cwd=str(checkout),
+            env={**os.environ, "PYTHONPATH": str(checkout)},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    origin = (r.stdout or "").strip().splitlines()[-1:] if r.returncode == 0 else []
+    return Path(origin[0]) if origin and Path(origin[0]).is_file() else None
+
+
+def _class_capabilities(checkout: Path, module_file: Path, cls: str, _depth: int = 0) -> dict | None:
+    """The literal `model_capabilities` dict class `cls` in `module_file` declares or inherits, following
+    its bases through that file's `from X import Y [as Z]` imports into `checkout`. Read from source, so
+    nothing is imported. None when no class in the chain states it as a literal: unknown, not False."""
+    import ast
+
+    if module_file is None or _depth > _CAPS_MAX_DEPTH:
+        return None
+    try:
+        tree = ast.parse(Path(module_file).read_text())
+    except Exception:  # noqa: BLE001
+        return None
+    imported = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for alias in node.names:
+                imported[alias.asname or alias.name] = (node.module, alias.name)
+    for node in tree.body:
+        if not (isinstance(node, ast.ClassDef) and node.name == cls):
+            continue
+        for st in node.body:
+            if isinstance(st, ast.Assign):
+                targets, value = st.targets, st.value
+            elif isinstance(st, ast.AnnAssign):
+                targets, value = [st.target], st.value
+            else:
+                continue
+            if value is None or not any(isinstance(t, ast.Name) and t.id == _CAPS_ATTR for t in targets):
+                continue
+            try:
+                caps = ast.literal_eval(value)
+            except Exception:  # noqa: BLE001
+                return None
+            return dict(caps) if isinstance(caps, dict) else None
+        for base in node.bases:
+            if not isinstance(base, ast.Name):
+                continue
+            if base.id in imported:
+                mod, name = imported[base.id]
+                caps = _class_capabilities(checkout, _module_file(checkout, mod), name, _depth + 1)
+            else:
+                caps = _class_capabilities(checkout, module_file, base.id, _depth + 1)
+            if caps is not None:
+                return caps
+        return None
+    return None
+
+
+def _with_declared_device_sampling(additional: dict, checkout: Path, bundle_dir: Path, main_class) -> dict:
+    """`additional` (the bundle's additional_config) with on-chip decode sampling turned on when the
+    class the package serves declares it supports it and the author stated no sampling mode. The
+    author's settings are never changed, including an explicit mode of None."""
+    tt = (additional or {}).get(_PLUGIN_CONFIG_KEY)
+    if (tt is not None and not isinstance(tt, dict)) or (isinstance(tt, dict) and _SAMPLE_MODE_KEY in tt):
+        return additional
+    mod, _, cls = str(main_class or "").partition(":")
+    if not (mod and cls):
+        return additional
+    caps = _class_capabilities(checkout, _module_file(bundle_dir, mod), cls)
+    if not (caps or {}).get(_CAP_SAMPLE_ON_DEVICE):
+        return additional
+    print(
+        f"  [publish-hf] serve: {cls} declares {_CAP_SAMPLE_ON_DEVICE} and the bundle sets no "
+        f"{_SAMPLE_MODE_KEY}; serving with {_SAMPLE_MODE_KEY}={_SAMPLE_MODE_DEFAULT} (decode sampled on the chip)"
+    )
+    return {**(additional or {}), _PLUGIN_CONFIG_KEY: {**(tt or {}), _SAMPLE_MODE_KEY: _SAMPLE_MODE_DEFAULT}}
+
+
+def _serve_hardware(state: dict, box, arch, hardware, mesh_device) -> dict:
+    """The serve target and how the card names it: {arch, hardware, mesh_device, hw_phrase, perf_hw}, each given
+    value kept, the rest derived from the run's box. Raises ValueError when there is no target."""
+    import re as _re
+
+    a, hw, mesh = _serve_target(box, state.get("env"))
+    arch = arch or a
+    hardware_given = hardware
+    hardware = hardware or hw
+    mesh_device = mesh_device or mesh
+    if not (arch and hardware and mesh_device):
+        raise ValueError(
+            "no serve target: the run's detected hardware (%s) is no single known box and no --box / "
+            "--arch / --hardware / --mesh was given" % (state.get("env") or {}).get("arch")
+        )
+    _validate_mesh_device(mesh_device)
+    # A run that opened fewer chips than its box (1 chip of a QB2) serves on that smaller mesh, and
+    # tt-model refuses a hardware label naming more chips than the mesh opens. So the label names the
+    # chips opened, and the card says which box they are on.
+    hw_phrase, perf_hw = _hardware_phrase(state, hardware), hardware
+    _mt = _re.fullmatch(r"\(\s*(\d+)\s*,\s*(\d+)\s*\)", str(mesh_device))
+    if _mt and not hardware_given:
+        opened = int(_mt.group(1)) * int(_mt.group(2))
+        fitted = _hardware_for_chips(hardware, arch, opened)
+        if fitted != hardware:
+            unit = "chip" if opened == 1 else "chips"
+            hw_phrase = f"{opened} Tenstorrent {_arch_name({'env': {'arch': arch}})} {unit} of a {hardware}"
+            perf_hw = f"{opened} {unit} of a {hardware}"
+            hardware = fitted
+    return {"arch": arch, "hardware": hardware, "mesh_device": mesh_device, "hw_phrase": hw_phrase, "perf_hw": perf_hw}
+
+
+def _adapter_demo_modules(checkout, adapter_file, demo_pkg) -> list:
+    """Modules of the demo package `demo_pkg` that the bundle adapter imports, anywhere in it (an adapter imports its
+    pipeline inside try/except, so a missing dependency only shows when a request is served), sorted. `from M import
+    name` counts M.name when that is a module of the checkout, else M."""
+    import ast
+
+    try:
+        tree = ast.parse(Path(adapter_file).read_text(errors="replace"))
+    except (OSError, SyntaxError, ValueError):
+        return []
+    mods = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            mods.update(a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            base = Path(checkout, *node.module.split("."))
+            for a in node.names:
+                sub = base / a.name
+                is_module = sub.with_suffix(".py").is_file() or (sub / "__init__.py").is_file()
+                mods.add(f"{node.module}.{a.name}" if is_module else node.module)
+    return sorted(m for m in mods if m.startswith(demo_pkg + "."))
+
+
 def _write_tt_model_yaml(
     path: Path,
     *,
@@ -170,15 +395,20 @@ def _write_tt_model_yaml(
     lock: str | None = None,
     vllm_path: str | None = None,
     plugin_path: str | None = None,
+    overrides: list[str] | None = None,
+    card_terms: dict | None = None,
 ) -> None:
     """Emit a schema-5.1 tt-model.yaml describing how to build+serve this optimized model as a
     v5.1 container package. Fields the run can't provide (the vLLM adapter dir, plugin) are stated
     as sane defaults/overrides; `tt-model package --container` resolves and validates the rest."""
-    a, hw, mesh = _serve_target(box, state.get("env"))
     _batch = state.get("batch")
     serve_max = _batch or 32
     serve_maxlen = None
     serve_hf_override = None
+    # The adapter's own launch settings (on-chip sampling, trace memory, batched-token budget):
+    # the speed it was measured at depends on them, so a republish must carry them, not drop them.
+    serve_additional = {}
+    serve_extra_args = []
     try:
         _bm = Path(checkout) / extra_models_dir / slug / "vllm_metadata.json"
         if _bm.is_file():
@@ -192,38 +422,31 @@ def _write_tt_model_yaml(
             _ovr = _md.get("serve_hf_override_arch")
             if isinstance(_ovr, str) and _ovr:
                 serve_hf_override = _ovr
+            _ac = _md.get("additional_config")
+            if isinstance(_ac, dict):
+                serve_additional = _ac
+            _sa = _md.get("serve_args")
+            if isinstance(_sa, list):
+                serve_extra_args = [str(x) for x in _sa]
+            serve_additional = _with_declared_device_sampling(
+                serve_additional, Path(checkout), _bm.parent, _md.get("main_class")
+            )
     except Exception:
         pass
-    arch = arch or a
     # A novel-arch adapter is not a vLLM/Transformers built-in, so the engine must be told which
     # registered TT class to use (there is no built-in to ride); stock arches omit this.
     _serve_args = ["--trust-remote-code"]
     if serve_hf_override:
         _serve_args += ["--hf-overrides", json.dumps({"architectures": [serve_hf_override]})]
-    hardware_given = hardware
-    hardware = hardware or hw
-    mesh_device = mesh_device or mesh
-    if not (arch and hardware and mesh_device):
-        raise ValueError(
-            "no serve target: the run's detected hardware (%s) is no single known box and no --box / "
-            "--arch / --hardware / --mesh was given" % (state.get("env") or {}).get("arch")
-        )
-    _validate_mesh_device(mesh_device)
-    # A run that opened fewer chips than its box (1 chip of a QB2) serves on that smaller mesh, and
-    # tt-model refuses a hardware label naming more chips than the mesh opens. So the label names the
-    # chips opened, and the card says which box they are on.
-    import re as _re
-
-    hw_phrase, perf_hw = _hardware_phrase(state, hardware), hardware
-    _mt = _re.fullmatch(r"\(\s*(\d+)\s*,\s*(\d+)\s*\)", str(mesh_device))
-    if _mt and not hardware_given:
-        opened = int(_mt.group(1)) * int(_mt.group(2))
-        fitted = _hardware_for_chips(hardware, arch, opened)
-        if fitted != hardware:
-            unit = "chip" if opened == 1 else "chips"
-            hw_phrase = f"{opened} Tenstorrent {_arch_name({'env': {'arch': arch}})} {unit} of a {hardware}"
-            perf_hw = f"{opened} {unit} of a {hardware}"
-            hardware = fitted
+    _serve_args += serve_extra_args
+    target = _serve_hardware(state, box, arch, hardware, mesh_device)
+    arch, hardware, mesh_device = target["arch"], target["hardware"], target["mesh_device"]
+    hw_phrase, perf_hw = target["hw_phrase"], target["perf_hw"]
+    demo_pkg = f"models.demos.{slug}"
+    verify = [f"import {demo_pkg} as m; assert m"] + [
+        f"import {m}"
+        for m in _adapter_demo_modules(checkout, Path(checkout) / extra_models_dir / slug / "adapter.py", demo_pkg)
+    ]
     thr = state.get("throughput") or {}
     sv = state.get("serving") or {}
     pt = sv.get("per_token") or {}
@@ -254,8 +477,9 @@ def _write_tt_model_yaml(
         "    - models/common",
         # The vLLM adapter subclasses a base generator from models/tt_transformers/tt/generator_vllm
         # (initialize_vllm_model etc.), so that package MUST be in the image or the import fails at
-        # serve time and the engine dies with AttributeError.
-        "    - models/tt_transformers",
+        # serve time and the engine dies with AttributeError. After the layout move the old path is
+        # only an import alias for the new one, so every layout the checkout has ships.
+        *[f"    - {d}" for d in ([d for d in TTT_DIRS if (Path(checkout) / d).is_dir()] or [ttt_dir(checkout)])],
         f"    - models/demos/{slug}",
         '  ubuntu: "22.04"',
         '  python: "3.12"',
@@ -265,18 +489,20 @@ def _write_tt_model_yaml(
         (
             f"  plugin: {{path: {plugin_path}}}"
             if plugin_path
-            else f"  plugin: {{repo: https://github.com/tenstorrent/vllm-tt-plugin, ref: {plugin_ref}}}"
+            else f"  plugin: {{repo: {_PLUGIN_REPO}, ref: {plugin_ref}}}"
         ),
         f"  extra_models_dir: {extra_models_dir}",
         # runtime.lock is optional; only emit it when a real requirements.lock is provided, else the
         # build fails resolving a path that doesn't exist. Deps resolve live without it.
         *([f"  lock: {lock}"] if lock else []),
+        *([f"  overrides: {json.dumps(list(overrides))}"] if overrides else []),
         "",
         "serve:",
         "  port: 8000",
         "  block_size: 64",
         f"  max_num_seqs: {serve_max}",
         *([f"  max_model_len: {serve_maxlen}"] if serve_maxlen else []),
+        *([f"  additional_config: {json.dumps(serve_additional)}"] if serve_additional else []),
         f"  hardware: {hardware}",
         f"  mesh_device: {mesh_device}",
         "  env:",
@@ -284,7 +510,7 @@ def _write_tt_model_yaml(
         f"  args: {json.dumps(_serve_args)}",
         "",
         "verify:",
-        f'  - "import models.demos.{slug} as m; assert m"',
+        *(f"  - {json.dumps(v)}" for v in verify),
         "",
         "card:",
         f"  description: >",
@@ -296,9 +522,7 @@ def _write_tt_model_yaml(
         f"    Validated on {hw_phrase}.",
         f"  architecture: autoport ({slug})",
         f"  status: Experimental community bring-up",
-        "  license:",
-        "    id: apache-2.0",
-        "  pipeline_tag: text-generation",
+        *_card_terms_lines(card_terms or {}, "text-generation"),
     ]
     if weights:
         lines.append(f"  base_model: [{weights}]")
@@ -428,15 +652,38 @@ def _tt_validated_block(state: dict, hw_phrase: str, commit: str | None) -> str:
     pt = sv.get("per_token") or {}
     ft = sv.get("first_token") or {}
     batch = state.get("batch")
+    served = state.get("served") or {}
+    measured_on = served.get("measured_on") or hw_phrase
     rows = [f"| Hardware | {hw_phrase} |"]
-    if batch is not None:
-        rows.append(f"| Concurrency (batch) | {batch} |")
-    if thr.get("current") is not None:
-        rows.append(f"| Decode throughput | {_fmt(thr['current'])} tok/s/user |")
-    if ft.get("ms") is not None:
-        rows.append(f"| TTFT | {_fmt(ft['ms'], 1)} ms |")
-    if pt.get("ms") is not None:
-        rows.append(f"| TPOT / ITL | {_fmt(pt['ms'], 1)} ms |")
+    if measured_on != hw_phrase:
+        rows.append(f"| Measured on | {measured_on} |")
+    if served.get("rows"):
+        # What a customer gets from `tt serve`, measured on this package before it was uploaded. The
+        # perf test's figures are bring-up measurements (fixed batch, no server) and go below it.
+        rows.append(f"| Concurrent users (`tt serve`) | up to {served.get('max_num_seqs')} |")
+        if served.get("max_model_len"):
+            rows.append(
+                f"| Context per request (`tt serve`) | {int(served['max_model_len']):,} tokens, prompt + answer |"
+            )
+        for users, isl, osl, ttft, tpot_ms, per_user, total in served["rows"]:
+            who = "1 user" if users == 1 else f"{users} users at once"
+            rows.append(
+                f"| Served, {who} (ISL {isl} / OSL {osl}) | {_fmt(per_user, 1)} tok/s/user, "
+                f"{_fmt(total, 0)} tok/s total, TTFT {_fmt(ttft, 2)} s |"
+            )
+        if thr.get("current") is not None:
+            rows.append(
+                f"| Optimized decode (on-device perf test, batch {batch}) | {_fmt(thr['current'])} tok/s/user |"
+            )
+    else:
+        if batch is not None:
+            rows.append(f"| Concurrency (batch) | {batch} |")
+        if thr.get("current") is not None:
+            rows.append(f"| Decode throughput | {_fmt(thr['current'])} tok/s/user |")
+        if ft.get("ms") is not None:
+            rows.append(f"| TTFT | {_fmt(ft['ms'], 1)} ms |")
+        if pt.get("ms") is not None:
+            rows.append(f"| TPOT / ITL | {_fmt(pt['ms'], 1)} ms |")
     if m.get("name") and m.get("current") is not None:
         rows.append(f"| {m['name']} | {_fmt(m.get('current'), 1)} {m.get('unit', '')} |")
     if cfg.get("pcc_test"):
@@ -446,16 +693,32 @@ def _tt_validated_block(state: dict, hw_phrase: str, commit: str | None) -> str:
     table = "\n".join(["| Measured on Tenstorrent | Value |", "| --- | --- |", *rows])
     return (
         "## Validated on Tenstorrent\n\n"
-        f"Brought up and measured on {hw_phrase} through a PCC-gated end-to-end pipeline. "
+        f"Brought up and measured on {measured_on} through a PCC-gated end-to-end pipeline. "
         "Every figure in this section is measured on Tenstorrent hardware; the sections below are the "
         "upstream base-model card (measured by the base-model authors on GPU), reproduced for reference.\n\n"
-        + table + "\n"
+        + table
+        + "\n"
     )
 
 
 _GPU_TITLE_KEYS = (
-    "vllm", "sglang", "tensorrt", "trt-llm", "gpu", "cuda", "nvidia", "deploy", "deployment",
-    "quick start", "quickstart", "serving", "serve", "run with", "run on", "installation", "docker",
+    "vllm",
+    "sglang",
+    "tensorrt",
+    "trt-llm",
+    "gpu",
+    "cuda",
+    "nvidia",
+    "deploy",
+    "deployment",
+    "quick start",
+    "quickstart",
+    "serving",
+    "serve",
+    "run with",
+    "run on",
+    "installation",
+    "docker",
 )
 
 
@@ -470,7 +733,7 @@ def _strip_gpu_sections(body: str) -> str:
     kept = []
     for p in parts:
         m = re.match(r"##\s+(.*)", p)
-        title = (m.group(1).strip().lower() if m else "")
+        title = m.group(1).strip().lower() if m else ""
         low = p.lower()
         gpu_title = bool(title) and any(k in title for k in _GPU_TITLE_KEYS)
         gpu_body = (
@@ -590,6 +853,11 @@ def _mirror_body_tt(body: str, base_weights: str, demo_dir, state: dict) -> str:
         return body
 
 
+# tenstorrent 1.2.1 accepts any typer>=0.27.2, and typer 0.29.0 dropped the click module its CLI
+# imports, so a plain `uv tool install tenstorrent` gives a `tt` that fails on its first command.
+_TT_CLI_INSTALL = "uv tool install tenstorrent --with 'typer<0.29'"
+
+
 def _tt_run_section(repo_id: str | None, base_weights: str | None = None) -> str:
     """How to actually serve this model on Tenstorrent: the `tt` CLI (Tenstorrent's packaged serving
     flow) pulls the published package and serves it as an OpenAI-compatible API, then any OpenAI
@@ -599,17 +867,17 @@ def _tt_run_section(repo_id: str | None, base_weights: str | None = None) -> str
     return (
         "## Run on Tenstorrent\n\n"
         "```bash\n"
-        "uv tool install tenstorrent          # once \u2014 the Tenstorrent CLI, `tt`\n"
+        f"{_TT_CLI_INSTALL}   # once \u2014 the Tenstorrent CLI, `tt`\n"
         f"tt model pull {rid}\n"
         f"tt serve {rid}                       # OpenAI-compatible API on http://localhost:20000/v1\n"
         "```\n\n"
-        "Then query it with any OpenAI client:\n\n"
+        "Then query it with any OpenAI client (`pip install openai`):\n\n"
         "```python\n"
         "from openai import OpenAI\n"
-        "client = OpenAI(base_url=\"http://localhost:20000/v1\", api_key=\"EMPTY\")\n"
+        'client = OpenAI(base_url="http://localhost:20000/v1", api_key="EMPTY")\n'
         "resp = client.chat.completions.create(\n"
-        f"    model=\"{model}\",\n"
-        "    messages=[{\"role\": \"user\", \"content\": \"What is the capital of Japan?\"}],\n"
+        f'    model="{model}",\n'
+        '    messages=[{"role": "user", "content": "What is the capital of Japan?"}],\n'
         "    max_tokens=256,\n"
         ")\n"
         "print(resp.choices[0].message.content)\n"
@@ -674,8 +942,11 @@ def _maybe_run_container_eval(args, slug, demo_dir) -> None:
             if "Application startup complete" in (lg.stdout + lg.stderr):
                 ready = True
                 break
-            st = _sp.run(["docker", "ps", "-a", "--filter", "name=" + cname, "--format", "{{.Status}}"],
-                         capture_output=True, text=True).stdout
+            st = _sp.run(
+                ["docker", "ps", "-a", "--filter", "name=" + cname, "--format", "{{.Status}}"],
+                capture_output=True,
+                text=True,
+            ).stdout
             if "Exited" in st:
                 break
             _t.sleep(30)
@@ -696,7 +967,12 @@ def _maybe_run_container_eval(args, slug, demo_dir) -> None:
 
 
 def _compose_mirrored_card(
-    state: dict, slug: str, base_weights: str | None, commit: str | None, token: str | None, demo_dir=None,
+    state: dict,
+    slug: str,
+    base_weights: str | None,
+    commit: str | None,
+    token: str | None,
+    demo_dir=None,
     repo_id: str | None = None,
 ) -> str | None:
     """A card that MIRRORS the upstream HF model card, with a TT-validated header whose numbers all
@@ -711,24 +987,39 @@ def _compose_mirrored_card(
     _, hw_tag, _ = _serve_target(None, state.get("env"))
     hw = _hardware_phrase(state, hw_tag)
     arch_tag = str((state.get("env") or {}).get("arch") or "").strip().lower()
-    fm = ["---", f"base_model: {base_weights}", "base_model_relation: finetune",
-          "library_name: tt-metal", "pipeline_tag: text-generation",
-          "tags:", "  - tenstorrent", "  - tt-metal", "  - ttnn"]
+    fm = [
+        "---",
+        f"base_model: {base_weights}",
+        "base_model_relation: finetune",
+        "library_name: tt-metal",
+        "pipeline_tag: text-generation",
+        "tags:",
+        "  - tenstorrent",
+        "  - tt-metal",
+        "  - ttnn",
+    ]
     if arch_tag:
         fm.append(f"  - {arch_tag}")
     fm.append("---")
+    measured_on = (state.get("served") or {}).get("measured_on") or hw
+    tables = (
+        "the base-model benchmark tables are shown with a Tenstorrent column (the on-device score when a "
+        "bounded TT eval has been run, else 'pending (TT)')."
+        if "| Tenstorrent |" in body
+        else "the base-model benchmark results are the base-model authors' own, reproduced unchanged."
+    )
     intro = (
         f"A Tenstorrent deployment of [`{base_weights}`](https://huggingface.co/{base_weights}) — the same "
-        f"weights, brought up on {hw}. This card mirrors the upstream model card: the "
+        f"weights, brought up on {measured_on}. This card mirrors the upstream model card: the "
         "**Validated on Tenstorrent** section holds figures measured on Tenstorrent hardware. GPU-specific "
-        "deployment/usage has been removed; the base-model benchmark tables are shown with a Tenstorrent "
-        "column (the on-device score when a bounded TT eval has been run, else 'pending (TT)')."
+        f"deployment/usage has been removed; {tables}"
     )
     return (
         "\n".join(fm)
         + f"\n\n# {base_weights} — on Tenstorrent\n\n{intro}\n\n"
         + _tt_validated_block(state, hw, commit)
-        + "\n" + _tt_run_section(repo_id, base_weights)
+        + "\n"
+        + _tt_run_section(repo_id, base_weights)
         + _tt_accuracy_section(_load_tt_eval(demo_dir) if demo_dir else {})
         + "\n## Base model (upstream) — reference\n\n"
         + body
@@ -736,7 +1027,14 @@ def _compose_mirrored_card(
     )
 
 
-def _build_card(state: dict, slug: str, base_weights: str | None, commit: str | None, token: str | None = None, repo_id: str | None = None) -> str:
+def _build_card(
+    state: dict,
+    slug: str,
+    base_weights: str | None,
+    commit: str | None,
+    token: str | None = None,
+    repo_id: str | None = None,
+) -> str:
     mirrored = _compose_mirrored_card(state, slug, base_weights, commit, token, repo_id=repo_id)
     if mirrored is not None:
         return mirrored
@@ -769,8 +1067,7 @@ def _build_card(state: dict, slug: str, base_weights: str | None, commit: str | 
         "",
         f"# {slug} — Tenstorrent-optimized",
         "",
-        "Optimized for Tenstorrent hardware with kernel/lever autotuning "
-        "against a PCC-gated end-to-end pipeline.",
+        "Optimized for Tenstorrent hardware with kernel/lever autotuning " "against a PCC-gated end-to-end pipeline.",
         "",
     ]
     if base_weights:
@@ -1060,6 +1357,12 @@ Starting serve profile (matches the validated demo): ONE sequence at a time (--m
 and generated tokens bounded by the pipeline KV capacity (--max-model-len @KV@), host-side sampling
 (logits are returned to vLLM). Concurrent users / long context / on-device sampling are model work; see
 the TODOs below.
+
+Decode is traced whenever vLLM asks for it (enable_trace): one step of the pipeline's decode_trace_step is
+captured and replayed for every token, with vLLM's sampled token written into the resident tok_u32 buffer
+before each replay -- the speed the demo was optimized for. Prefill stays eager (its length follows the
+prompt). A prefill at a length not seen before compiles new programs whose buffers may overlap the
+captured trace, so the trace is released then and captured again at the next decode.
 """
 from __future__ import annotations
 
@@ -1088,14 +1391,20 @@ class @TTARCH@:
     # Read by the plugin off the CLASS before the model exists.
     model_capabilities = {"supports_sample_on_device": False}
 
-    def __init__(self, pipe, max_batch_size, max_seq_len):
+    def __init__(self, pipe, max_batch_size, max_seq_len, mesh_device=None):
         self.pipe = pipe
+        self.mesh_device = mesh_device
         self.max_batch_size = int(max_batch_size)
         self.max_seq_len = int(max_seq_len)
         self.vocab_size = int(getattr(pipe.config, "vocab_size", 0)) or None
         self._state = None
         self._active = False
         self.already_warmed_up_prefill = False
+        self._traceable = mesh_device is not None and callable(getattr(pipe, "decode_trace_step", None))
+        self._trace_id = None
+        self._trace_logits = None
+        self._decode_compiled = False
+        self._prefill_lens = set()
 
     @classmethod
     def initialize_vllm_model(cls, hf_config, mesh_device, max_batch_size, max_seq_len=None, n_layers=None, **_ignored):
@@ -1114,7 +1423,7 @@ class @TTARCH@:
             raise RuntimeError("pipeline module @PMOD@ not importable; run inside the serving image")
         pipe = _build_pipeline(mesh_device, layers=n_layers)
         log.info("built @SLUG@ pipeline (device rows=%s, KV=%s)", getattr(pipe, "batch", "?"), _KV_CAPACITY)
-        return cls(pipe, max_batch_size, msl)
+        return cls(pipe, max_batch_size, msl, mesh_device)
 
     def allocate_kv_cache_per_layer(self, per_layer_specs):
         return [None for _ in per_layer_specs]  # the pipeline owns its cache
@@ -1127,6 +1436,42 @@ class @TTARCH@:
         v = self.vocab_size or host.numel()
         return host[:v].float().reshape(1, 1, v)
 
+    def _capture_decode_trace(self):
+        """Record one decode step (recording runs nothing on the device). False when it cannot be traced."""
+        tid = None
+        try:
+            tid = ttnn.begin_trace_capture(self.mesh_device, cq_id=0)
+            out = self.pipe.decode_trace_step()
+            ttnn.end_trace_capture(self.mesh_device, tid, cq_id=0)
+        except Exception as e:  # noqa: BLE001
+            if tid is not None:
+                try:
+                    ttnn.end_trace_capture(self.mesh_device, tid, cq_id=0)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    ttnn.release_trace(self.mesh_device, tid)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._traceable = False
+            log.warning("@SLUG@: decode trace capture failed (%s); decoding eagerly from here, which is much slower", e)
+            return False
+        if isinstance(out, dict):
+            out = out["logits"]
+        elif isinstance(out, (tuple, list)):
+            out = out[0]
+        self._trace_id, self._trace_logits = tid, out
+        log.info("@SLUG@: decode trace captured; every decode token replays it")
+        return True
+
+    def _release_trace(self):
+        if self._trace_id is not None:
+            try:
+                ttnn.release_trace(self.mesh_device, self._trace_id)
+            except Exception:  # noqa: BLE001
+                pass
+            self._trace_id = self._trace_logits = None
+
     def prefill_forward(self, tokens, page_table=None, *, prompt_lens=None, start_pos=None, **_compat):
         if tokens.shape[0] != 1:
             raise ValueError("one sequence at a time: got a prefill batch of %d" % tokens.shape[0])
@@ -1138,9 +1483,13 @@ class @TTARCH@:
         ids = tokens[0, :T].to(torch.int64).tolist()
         self._state = self.pipe.decode_prefill([ids])  # seeds the resident caches for every device row
         self._active = True
+        plen = int(getattr(self.pipe, "prefill_len", T) or T)
+        if plen not in self._prefill_lens:
+            self._prefill_lens.add(plen)
+            self._release_trace()
         return self._host_logits_row0(self._state["logits"])
 
-    def decode_forward(self, tokens, start_pos=None, page_table=None, **_compat):
+    def decode_forward(self, tokens, start_pos=None, page_table=None, *, enable_trace=False, **_compat):
         if not self._active:
             raise RuntimeError("decode_forward before prefill_forward")
         # Honor vLLM's host-sampled token: the demo pipeline commits its OWN device-sampled token, so
@@ -1158,36 +1507,211 @@ class @TTARCH@:
                 )
         except Exception:  # noqa: BLE001
             pass
+        # Capturing before the decode programs have run once would compile them mid-capture.
+        if (
+            enable_trace
+            and self._traceable
+            and self._decode_compiled
+            and (self._trace_id is not None or self._capture_decode_trace())
+        ):
+            ttnn.execute_trace(self.mesh_device, self._trace_id, cq_id=0, blocking=False)
+            return self._host_logits_row0(self._trace_logits)
         self._state = self.pipe.decode_step(self._state)
+        self._decode_compiled = True
         return self._host_logits_row0(self._state["logits"])
 
     def warmup_model_prefill(self, *, kv_cache=None, can_sample_on_device=False, enable_trace=False):
         if enable_trace:
-            return  # eager generator; trace warmup is a no-op
+            return  # prefill stays eager: its length follows the prompt
         bos = int(getattr(self.pipe.config, "bos_token_id", 1) or 1)
         self.prefill_forward(torch.full((1, 8), bos, dtype=torch.int64), None, prompt_lens=[8])
         self.already_warmed_up_prefill = True
 
     def warmup_model_decode(self, *, kv_cache=None, max_batch_size=1, num_blocks=0, can_sample_on_device=False, enable_trace=False):
-        if enable_trace or not self._active:
+        if enable_trace:
+            if not self._traceable:
+                log.warning(
+                    "@SLUG@: vLLM asked for traced decode but @PMOD@ has no decode_trace_step; "
+                    "decoding eagerly, which is much slower"
+                )
+            elif self._trace_id is None and self._decode_compiled:
+                self._capture_decode_trace()
+            return
+        if not self._active:
             return
         self.decode_forward(torch.zeros((1, 1), dtype=torch.int64), None, None)
         self._active = False  # warmup sequence done; next prefill reseeds
 
     def cleanup(self):
-        pass
+        self._release_trace()
 '''
+
+
+def _demo_tt_dir(checkout, slug) -> Path:
+    return Path(checkout) / "models" / "demos" / slug / "tt"
+
+
+def _demo_tt_module(slug, stem) -> str:
+    return "models.demos.%s.tt.%s" % (slug, stem)
 
 
 def _demo_pipeline_module(checkout, slug):
     """Dotted import path to the demo resident pipeline if it exposes build_pipeline, else None."""
-    pf = Path(checkout) / "models" / "demos" / slug / "tt" / "pipeline.py"
+    pf = _demo_tt_dir(checkout, slug) / "pipeline.py"
     try:
         if pf.is_file() and "def build_pipeline" in pf.read_text(errors="replace"):
-            return "models.demos.%s.tt.pipeline" % slug
+            return _demo_tt_module(slug, pf.stem)
     except Exception:  # noqa: BLE001
         pass
     return None
+
+
+# The row-per-request serving hooks a demo module declares to be served by _ROWS_ADAPTER_TMPL.
+_SERVING_BUILDER = "build_serving_pipeline"
+_SERVING_ROWS = "SERVING_ROWS"
+_SERVING_KV = "SERVING_KV_CAPACITY"
+_SERVING_DEVICE_PARAMS = "SERVING_DEVICE_PARAMS"
+# Extra `vllm serve` flags the pipeline's measured speed depends on (e.g. a prefill token budget that fits
+# SERVING_ROWS prompts in one step), rendered into the bundle's serve_args.
+_SERVING_SERVE_ARGS = "SERVING_SERVE_ARGS"
+# The rendered adapter's first docstring line: a bundle adapter carrying it is the tool's rendering, re-rendered on
+# every publish so it follows the template and the demo's current hooks.
+_ROWS_ADAPTER_MARK = "Rendered by tt_hw_planner publish-hf from the demo's serving hooks"
+
+
+_NOT_LITERAL = type("_NotLiteral", (), {"__repr__": lambda self: "an expression, not a literal"})()
+
+
+def _literal_assignments(tree) -> dict:
+    """Module-level NAME = <value> assignments of a parsed module: the literal value, or _NOT_LITERAL."""
+    import ast
+
+    out = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            target, value = node.target, node.value
+        else:
+            continue
+        if isinstance(target, ast.Name):
+            try:
+                out[target.id] = ast.literal_eval(value)
+            except (ValueError, TypeError, SyntaxError):
+                out[target.id] = _NOT_LITERAL
+    return out
+
+
+def _demo_serving_hooks(checkout, slug):
+    """The demo's row-per-request serving hooks, read from source (never imported), or None when no module of its
+    tt/ package defines a top-level build_serving_pipeline.
+
+    Returns {"module", "rows", "kv", "device_params", "serve_args"}, or {"module", "problem"} when the hooks are
+    incomplete: the module must also assign SERVING_ROWS and SERVING_KV_CAPACITY positive int literals;
+    SERVING_DEVICE_PARAMS, when present, is a literal dict of the device-open settings the pipeline needs (the plugin's
+    tt config keys); SERVING_SERVE_ARGS, when present, a literal list of extra `vllm serve` arguments."""
+    import ast
+
+    tt_dir = _demo_tt_dir(checkout, slug)
+    hits = []
+    for pf in sorted(tt_dir.glob("*.py")) if tt_dir.is_dir() else []:
+        try:
+            tree = ast.parse(pf.read_text(errors="replace"))
+        except (SyntaxError, ValueError):
+            continue
+        if any(isinstance(n, ast.FunctionDef) and n.name == _SERVING_BUILDER for n in tree.body):
+            hits.append((_demo_tt_module(slug, pf.stem), _literal_assignments(tree)))
+    if not hits:
+        return None
+    module, consts = hits[0]
+    if len(hits) > 1:
+        return {"module": module, "problem": "%s is defined in %s" % (_SERVING_BUILDER, ", ".join(m for m, _ in hits))}
+    rows, kv, params = consts.get(_SERVING_ROWS), consts.get(_SERVING_KV), consts.get(_SERVING_DEVICE_PARAMS, {})
+    for name, value in ((_SERVING_ROWS, rows), (_SERVING_KV, kv)):
+        if not (isinstance(value, int) and not isinstance(value, bool) and value > 0):
+            return {"module": module, "problem": "%s is not a positive int literal (got %r)" % (name, value)}
+    if not (isinstance(params, dict) and all(isinstance(k, str) for k in params)):
+        return {"module": module, "problem": "%s is not a literal dict (got %r)" % (_SERVING_DEVICE_PARAMS, params)}
+    serve_args = consts.get(_SERVING_SERVE_ARGS, [])
+    if not (isinstance(serve_args, (list, tuple)) and all(isinstance(a, str) for a in serve_args)):
+        return {
+            "module": module,
+            "problem": "%s is not a literal list of strings (got %r)" % (_SERVING_SERVE_ARGS, serve_args),
+        }
+    return {"module": module, "rows": rows, "kv": kv, "device_params": params, "serve_args": list(serve_args)}
+
+
+# A model whose output is not tokens (speech) or whose input the vLLM plugin cannot carry (audio) serves through its
+# OWN HTTP server, packaged as tt-model's http-server kind. One module of the demo package declares, as literals, the
+# command `tt serve` runs ({host}/{port} placeholders), the log line it prints once it serves, the device mesh it
+# opens and, optionally, the pip packages it needs beyond tt-metal's own install. The server must answer GET
+# /v1/models: that is how the serve gate knows it came up.
+_SERVING_HTTP_COMMAND = "SERVING_HTTP_COMMAND"
+_SERVING_HTTP_READY = "SERVING_HTTP_READY_LINE"
+_SERVING_HTTP_MESH = "SERVING_HTTP_MESH"
+_SERVING_HTTP_PACKAGES = "SERVING_HTTP_PACKAGES"
+_HTTP_SERVER_KIND = "http-server"
+
+
+def _demo_http_server_hooks(demo_dir):
+    """The demo's own-HTTP-server hooks, read from source (never imported), or None when no module of the demo
+    package (its top level or tt/) assigns SERVING_HTTP_COMMAND.
+
+    Returns {"module", "command", "ready_line", "mesh", "packages"}, or {"module", "problem"} when they are
+    incomplete: the command must be a literal list of strings naming {port}, the ready line a non-empty string, the
+    mesh a "(rows, cols)" string and the packages, when present, a literal list of strings."""
+    import ast
+    import re as _re
+
+    demo_dir = Path(demo_dir).resolve()
+    checkout = _checkout_of(demo_dir)
+    hits = []
+    for pf in sorted(list(demo_dir.glob("*.py")) + list((demo_dir / "tt").glob("*.py"))):
+        try:
+            tree = ast.parse(pf.read_text(errors="replace"))
+        except (SyntaxError, ValueError):
+            continue
+        consts = _literal_assignments(tree)
+        if _SERVING_HTTP_COMMAND in consts:
+            hits.append((".".join(pf.relative_to(checkout).with_suffix("").parts), consts))
+    if not hits:
+        return None
+    module, consts = hits[0]
+    if len(hits) > 1:
+        return {
+            "module": module,
+            "problem": "%s is assigned in %s" % (_SERVING_HTTP_COMMAND, ", ".join(m for m, _ in hits)),
+        }
+    command, ready, mesh = (consts.get(k) for k in (_SERVING_HTTP_COMMAND, _SERVING_HTTP_READY, _SERVING_HTTP_MESH))
+    packages = consts.get(_SERVING_HTTP_PACKAGES, [])
+    if not (
+        isinstance(command, (list, tuple))
+        and all(isinstance(a, str) and a for a in command)
+        and any("{port}" in a for a in command)
+    ):
+        problem = "%s is not a literal list of strings naming {port} (got %r)" % (_SERVING_HTTP_COMMAND, command)
+    elif not (isinstance(ready, str) and ready.strip()):
+        problem = "%s is not a non-empty string (got %r)" % (_SERVING_HTTP_READY, ready)
+    elif not (isinstance(mesh, str) and _re.fullmatch(r"\(\s*\d+\s*,\s*\d+\s*\)", mesh)):
+        problem = '%s is not a "(rows, cols)" string (got %r)' % (_SERVING_HTTP_MESH, mesh)
+    elif not (isinstance(packages, (list, tuple)) and all(isinstance(p, str) and p for p in packages)):
+        problem = "%s is not a literal list of strings (got %r)" % (_SERVING_HTTP_PACKAGES, packages)
+    else:
+        return {
+            "module": module,
+            "command": list(command),
+            "ready_line": ready,
+            "mesh": mesh,
+            "packages": list(packages),
+        }
+    return {"module": module, "problem": problem}
+
+
+def _rendered_rows_adapter(bundle_dir) -> bool:
+    try:
+        return _ROWS_ADAPTER_MARK in (Path(bundle_dir) / "adapter.py").read_text(errors="replace")
+    except OSError:
+        return False
 
 
 def _pipeline_serve_profile(checkout, slug):
@@ -1196,7 +1720,7 @@ def _pipeline_serve_profile(checkout, slug):
 
     kv = 2048
     try:
-        pf = Path(checkout) / "models" / "demos" / slug / "tt" / "pipeline.py"
+        pf = _demo_tt_dir(checkout, slug) / "pipeline.py"
         m = _re.search(r"KV_CAPACITY\\s*=\\s*(\\d+)", pf.read_text(errors="replace"))
         if m:
             kv = int(m.group(1))
@@ -1223,12 +1747,461 @@ def _pipeline_adapter_src(slug, arch, tt_arch, pipeline_mod, kv):
     )
 
 
+_ROWS_ADAPTER_TMPL = '''# SPDX-License-Identifier: Apache-2.0
+"""@MARK@ (@SMOD@); edit those, not this file.
+
+vLLM generator for @SLUG@ (@ARCH@) on Tenstorrent: the demo's own optimized pipeline, one device row per request.
+The tt-metal vLLM plugin registers this class as @TTARCH@ via vllm_metadata.json (a bundle registers ahead of the
+plugin's built-in generators) and drives it through the generator contract (initialize_vllm_model ->
+allocate_kv_cache_per_layer -> warmups -> prefill_forward / decode_forward).
+
+Serve profile: up to @ROWS@ concurrent sequences (--max-num-seqs @ROWS@, the pipeline's device rows), prompt and
+generated tokens bounded by the resident KV capacity (--max-model-len @KV@).
+
+Sampling: with --additional-config '{"tt": {"sample_on_device_mode": "decode_only"}}' every decode token is sampled
+on device by the pipeline's own sampler, each row by its request's temperature / top_k / top_p (greedy is
+temperature 0 or top_k 1), among the row's top pipe.top_k candidates, from the request's seed (a random one when
+unset); only the token ids are read back. vLLM samples on the host whenever a request needs what the device does not
+do (logprobs, min_p, logit bias, ...): that step returns the logits. A request with a repetition / presence /
+frequency penalty is sampled on the host here, from the logits and its token history. Prefill always returns the
+logits (vLLM samples the first token).
+
+Each request owns one device row for its whole life: the plugin hands prefill the row (`empty_slots`), the prompt's
+K, V go into that row only, and the row is remembered by the request's first KV block id (unique per live request;
+block 0 is vLLM's null block, so padding rows never match). Decode writes every row's input token before the step,
+and the positions only when they change (a request joined or left). Rows with no request repeat a served row's token
+and position; whatever they write into their own cache rows is rewritten by that row's next prefill -- a preempted
+request is re-prefilled on resume.
+
+Decode is traced whenever vLLM asks for it (enable_trace): one step of each kind (sampled ids, logits) is captured
+and replayed for every token, the per-row inputs written in place before each replay. Under vLLM's async scheduling
+a sampled step's ids are read back without waiting and the next step is queued before they arrive (its input ids are
+the ones the last step left on device), so the chip runs while vLLM handles the last step. Prefill stays eager (its
+length follows the prompt). A prefill that compiled programs the device had not run before may have placed their
+buffers over a captured trace's, so the traces are released then and captured again at the next decode.
+"""
+from __future__ import annotations
+
+import logging
+import secrets
+from types import SimpleNamespace
+
+import torch
+
+try:
+    import @SMOD@ as _serving_module
+    import ttnn  # noqa: F401
+
+    _build_serving_pipeline = _serving_module.build_serving_pipeline
+    _import_error = None
+except Exception as e:  # noqa: BLE001  (available only inside the serving image)
+    _build_serving_pipeline = None
+    _import_error = e
+
+log = logging.getLogger(__name__)
+
+_SLUG = "@SLUG@"
+_SERVING_MODULE = "@SMOD@"
+_KV_CAPACITY = @KV@
+# Concurrent prompts of this many tokens are compiled at startup, in every power-of-two count up to --max-num-seqs,
+# rather than under a client's first requests.
+_WARM_PREFILL_LEN = 128
+_GREEDY = (1.0, 1, 1.0, None)  # a row's device rule: (1 / temperature, top_k, top_p, seed)
+# Decode step kinds in recording order. Every recording records all of them in this order: one kind recorded
+# beside the other's held trace lays L1 out differently, and its circular buffers can then clash with that
+# trace's L1 outputs.
+_KINDS = ("tokens", "logits")
+
+
+def _request_seed(seed):
+    return int(seed) if seed is not None and int(seed) >= 0 else secrets.randbits(31)
+
+
+class _DeviceIds:
+    """A sampled decode step's ids on device (`dev`), each request's device row (`rows`, vLLM's batch order) and,
+    once a read is queued, its host destination."""
+
+    __slots__ = ("dev", "rows", "host")
+
+    def __init__(self, dev, rows):
+        self.dev, self.rows, self.host = dev, rows, None
+
+
+class @TTARCH@:
+    """Generator contract over the demo's serving pipeline (@SMOD@)."""
+
+    # Read by the plugin off the CLASS before the model exists.
+    model_capabilities = {"supports_sample_on_device": True, "supports_async_decode": True}
+
+    def __init__(self, pipe, max_batch_size, max_seq_len, mesh_device=None):
+        self.pipe = pipe
+        self.mesh_device = mesh_device
+        self.max_batch_size = int(max_batch_size)
+        self.max_seq_len = int(max_seq_len)
+        self.vocab_size = int(getattr(pipe.config, "vocab_size", 0)) or None
+        self.rows = int(pipe.batch)
+        self.pad_id = int(pipe.pad_id)
+        self._row_of_block = {}  # a live request's first KV block id -> its device row
+        self._dev_pos = None  # every row's position on device now (None: unknown, write them all)
+        self._dev_rule = None  # every row's rule on device now (None: never written)
+        self._seeds = [None] * self.rows  # each row's request seed
+        self._fresh = set()  # rows prefilled since their request's seed was taken
+        self._host_gens = {}  # row -> the host sampler's generator for its request
+        self.already_warmed_up_prefill = False
+        self._traceable = mesh_device is not None
+        self._traces = {}  # "tokens" / "logits" -> (trace id, its output tensor)
+        self._untraceable = set()
+        self._compiled = set()
+        self._last_kind = None  # the last decode step's kind; "tokens": every row's next input is on device
+
+    @classmethod
+    def initialize_vllm_model(cls, hf_config, mesh_device, max_batch_size, max_seq_len=None, n_layers=None, **_ignored):
+        msl = int(max_seq_len or _KV_CAPACITY)
+        if msl > _KV_CAPACITY:
+            raise ValueError(
+                "%s: resident KV capacity is %d tokens; use --max-model-len %d or less (got %d)."
+                % (cls.__name__, _KV_CAPACITY, _KV_CAPACITY, msl)
+            )
+        if _build_serving_pipeline is None:
+            raise RuntimeError("serving module %s not importable: %s" % (_SERVING_MODULE, _import_error))
+        pipe = _build_serving_pipeline(mesh_device, capacity=msl, layers=n_layers)
+        if not 1 <= int(max_batch_size) <= int(pipe.batch):
+            raise ValueError(
+                "%s serves up to %d concurrent sequences (the pipeline's device rows); launch vLLM with "
+                "--max-num-seqs %d or less (got %s)." % (cls.__name__, pipe.batch, pipe.batch, max_batch_size)
+            )
+        log.info(
+            "built %s serving pipeline (device rows=%s, KV=%s, max seqs=%s)", _SLUG, pipe.batch, msl, max_batch_size
+        )
+        return cls(pipe, max_batch_size, msl, mesh_device)
+
+    def allocate_kv_cache_per_layer(self, per_layer_specs):
+        return [None for _ in per_layer_specs]  # the pipeline owns its cache
+
+    def allocate_kv_cache(self, kv_cache_shape=None, dtype=None, num_layers=None):
+        return [None for _ in range(int(num_layers or 0))]
+
+    def _vocab(self, logits):
+        return logits[..., : self.vocab_size or logits.shape[-1]].float()
+
+    def _programs(self):
+        """Programs the device has compiled (None when the device does not say)."""
+        count = getattr(self.mesh_device, "num_program_cache_entries", None)
+        try:
+            return int(count()) if callable(count) else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _run(self, kind):
+        """One decode step on device: "tokens" -> the sampled ids, "logits" -> the logits."""
+        return self.pipe.decode_tokens() if kind == "tokens" else self.pipe.decode_logits()
+
+    def _capture(self, kind):
+        """Record one decode step of this kind (recording runs nothing on the device); None when it cannot be."""
+        tid = None
+        try:
+            tid = ttnn.begin_trace_capture(self.mesh_device, cq_id=0)
+            out = self._run(kind)
+            ttnn.end_trace_capture(self.mesh_device, tid, cq_id=0)
+        except Exception as e:  # noqa: BLE001
+            if tid is not None:
+                try:
+                    ttnn.end_trace_capture(self.mesh_device, tid, cq_id=0)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    ttnn.release_trace(self.mesh_device, tid)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._untraceable.add(kind)
+            log.warning(
+                "%s: %s decode trace capture failed (%s); those steps decode eagerly, much slower", _SLUG, kind, e
+            )
+            return None
+        self._traces[kind] = (tid, out)
+        log.info("%s: %s decode trace captured; every such decode token replays it", _SLUG, kind)
+        return self._traces[kind]
+
+    def _release_traces(self):
+        for tid, _ in self._traces.values():
+            try:
+                ttnn.release_trace(self.mesh_device, tid)
+            except Exception:  # noqa: BLE001
+                pass
+        self._traces = {}
+
+    def _capture_all(self):
+        """Record every compiled step kind afresh, in _KINDS order; a kind that cannot be recorded decodes eagerly."""
+        self._release_traces()
+        for kind in _KINDS:
+            if kind in self._compiled and kind not in self._untraceable:
+                self._capture(kind)
+
+    def _step(self, kind, enable_trace):
+        # Capturing before the step's programs have run once would compile them mid-capture.
+        if enable_trace and self._traceable and kind in self._compiled and kind not in self._untraceable:
+            if kind not in self._traces:
+                self._capture_all()
+            trace = self._traces.get(kind)
+            if trace is not None:
+                ttnn.execute_trace(self.mesh_device, trace[0], cq_id=0, blocking=False)
+                return trace[1]
+        # An eager step beside a held trace can clash with its L1 outputs, and a first run compiles programs whose
+        # buffers may overlap it.
+        self._release_traces()
+        out = self._run(kind)
+        self._compiled.add(kind)
+        return out
+
+    @staticmethod
+    def _generator(seed):
+        g = torch.Generator()
+        g.manual_seed(_request_seed(seed))
+        return g
+
+    @staticmethod
+    def _penalised(sp, n):
+        return any(
+            float(sp.presence_penalty[i]) != 0.0
+            or float(sp.frequency_penalty[i]) != 0.0
+            or float(sp.repetition_penalty[i]) != 1.0
+            for i in range(n)
+        )
+
+    def _load_rule(self, sp, served):
+        """Each served row's request rule -> the device sampler (written only on change); a row new to its request
+        takes the request's seed (a random one when unset)."""
+        K = int(self.pipe.top_k)
+        seeds = getattr(sp, "seed", None)
+        rule = list(self._dev_rule or [_GREEDY] * self.rows)
+        for i, row in enumerate(served):
+            if row in self._fresh:
+                self._seeds[row] = _request_seed(seeds[i] if seeds is not None else None)
+                self._fresh.discard(row)
+            temp, top_k, top_p = float(sp.temperature[i]), int(sp.top_k[i]), float(sp.top_p[i])
+            if temp <= 0.0 or top_k == 1:
+                rule[row] = _GREEDY
+            else:
+                rule[row] = (1.0 / temp, min(top_k, K) if top_k > 0 else K, min(top_p, 1.0), self._seeds[row])
+        if rule != self._dev_rule:
+            inv_t, k, p, row_seeds = (list(c) for c in zip(*rule))
+            self.pipe.set_sampling(inv_t, k, p, row_seeds)
+            self._dev_rule = rule
+
+    def _host_sample(self, logits, sp, served, prompt_tokens, output_tokens):
+        """vLLM's rule on the host for a step whose requests carry penalties: logits [n, V] -> ids [n] int32."""
+        ids = torch.empty((logits.shape[0],), dtype=torch.int32)
+        seeds = getattr(sp, "seed", None)
+        for i, row in enumerate(served):
+            x = logits[i].clone()
+            out = output_tokens[i][output_tokens[i] >= 0].long() if output_tokens is not None else x.new_empty(0).long()
+            rep, pres, freq = (
+                float(sp.repetition_penalty[i]),
+                float(sp.presence_penalty[i]),
+                float(sp.frequency_penalty[i]),
+            )
+            if rep != 1.0:
+                seen = (
+                    out if prompt_tokens is None else torch.cat([out, prompt_tokens[i][prompt_tokens[i] >= 0].long()])
+                )
+                seen = seen[seen < x.shape[0]].unique()
+                x[seen] = torch.where(x[seen] > 0, x[seen] / rep, x[seen] * rep)
+            if pres != 0.0 or freq != 0.0:
+                count = torch.bincount(out[out < x.shape[0]], minlength=x.shape[0]).float()
+                x -= freq * count + pres * (count > 0).float()
+            temp, top_k, top_p = float(sp.temperature[i]), int(sp.top_k[i]), float(sp.top_p[i])
+            if temp <= 0.0 or top_k == 1:
+                ids[i] = int(torch.argmax(x))
+                continue
+            x = x / temp
+            if 0 < top_k < x.shape[0]:
+                x[x < torch.topk(x, top_k).values[-1]] = float("-inf")
+            if top_p < 1.0:
+                order = torch.argsort(x, descending=True)
+                probs = torch.softmax(x[order], dim=-1)
+                drop = torch.cumsum(probs, dim=-1) - probs >= top_p  # exclusive cumulative probability
+                x[order[drop]] = float("-inf")
+            if row not in self._host_gens:
+                self._host_gens[row] = self._generator(seeds[i] if seeds is not None else None)
+            ids[i] = int(torch.multinomial(torch.softmax(x, dim=-1), 1, generator=self._host_gens[row]))
+        return ids
+
+    def prefill_forward(
+        self, tokens, page_table=None, *, prompt_lens=None, start_pos=None, empty_slots=None, **_compat
+    ):
+        n = int(tokens.shape[0])
+        if start_pos is not None and int(torch.as_tensor(start_pos).max()) != 0:
+            raise ValueError("chunked / prefix-cached prefill is not supported by this generator")
+        rows = [int(s) for s in empty_slots] if empty_slots is not None else list(range(n))
+        if len(rows) != n:
+            raise ValueError("prefill of %d sequences got %d slots" % (n, len(rows)))
+        lens = [int(prompt_lens[i]) if prompt_lens is not None else int(tokens.shape[1]) for i in range(n)]
+        for T in lens:
+            if T > self.max_seq_len:
+                raise ValueError("prompt of %d tokens exceeds max_model_len=%d" % (T, self.max_seq_len))
+        before = self._programs()
+        logits = self.pipe.prefill_rows([tokens[i, : lens[i]].to(torch.int64).tolist() for i in range(n)], rows)
+        if before is None or self._programs() != before:
+            self._release_traces()
+        for i, row in enumerate(rows):
+            if page_table is not None:
+                self._row_of_block[int(page_table[i, 0])] = row
+            self._fresh.add(row)
+            self._host_gens.pop(row, None)
+        self._last_kind = None
+        return self._vocab(torch.as_tensor(logits)).reshape(n, 1, -1)
+
+    def decode_forward(
+        self,
+        tokens,
+        start_pos=None,
+        page_table=None,
+        *,
+        enable_trace=False,
+        sampling_params=None,
+        prompt_tokens=None,
+        output_tokens=None,
+        reset_batch=None,
+        read_from_device=True,
+        **_compat,
+    ):
+        tokens = torch.as_tensor(tokens).reshape(-1)
+        n = int(tokens.shape[0])
+        positions = (
+            torch.as_tensor(start_pos).reshape(-1) if start_pos is not None else torch.zeros(n, dtype=torch.int64)
+        )
+        dev = self._dev_pos
+        tok = torch.full((self.rows,), self.pad_id, dtype=torch.int32)
+        pos = dev.clone() if dev is not None else torch.zeros((self.rows,), dtype=torch.int32)
+        idle = torch.ones((self.rows,), dtype=torch.bool)
+        served = []  # device row of each request, in vLLM's batch order (padding rows trail)
+        for i in range(n):
+            p = int(positions[i])
+            if p < 0:
+                break  # vLLM's padding rows
+            row = self._row_of_block.get(int(page_table[i, 0])) if page_table is not None else i
+            if row is None:
+                raise RuntimeError("decode row %d (first KV block %d) was never prefilled" % (i, int(page_table[i, 0])))
+            tok[row], pos[row], idle[row] = int(tokens[i]), p, False
+            served.append(row)
+        if served:
+            tok[idle], pos[idle] = tok[served[0]], pos[served[0]]
+        # vLLM's async decode submits a step before the last one's ids are back and applied, so its tokens are
+        # placeholders and its positions one step behind: after a sampled step over the same rows (reset_batch
+        # False) each row's next input id and position are the ones that step left on device.
+        if reset_batch is False and self._last_kind == "tokens" and dev is not None:
+            tok, pos = None, dev
+        self.pipe.set_decode_rows(tok, None if dev is not None and torch.equal(pos, dev) else pos)
+        self._dev_pos = None
+        sp = sampling_params
+        on_device = sp is not None and not self._penalised(sp, len(served))
+        if on_device:
+            self._load_rule(sp, served)
+        kind = "tokens" if on_device else "logits"
+        out = self._step(kind, enable_trace)
+        self._last_kind = kind
+        self._dev_pos = pos + 1
+        rows = torch.tensor(served, dtype=torch.long)
+        if on_device:
+            ids = _DeviceIds(out, rows)
+            return ids if not read_from_device else self.process_decode_output_host(ids)
+        logits = self._vocab(self.pipe.logits_to_torch(out)).index_select(0, rows)
+        if sp is not None:  # vLLM wants ids, but a penalty needs the token history the device does not keep
+            return self._host_sample(logits, sp, served, prompt_tokens, output_tokens)
+        return logits.unsqueeze(1)
+
+    def read_decode_output(self, tt_out, async_read=False, **_compat):
+        """vLLM's async decode: start reading a sampled step's ids back without waiting (the copy is queued
+        behind the step); returns (the pending output, [its event]). Host outputs pass through."""
+        if not isinstance(tt_out, _DeviceIds):
+            return (tt_out, []) if async_read else tt_out
+        if not async_read:
+            return self.process_decode_output_host(tt_out)
+        tt_out.host = tt_out.dev.cpu(blocking=False)
+        return tt_out, [ttnn.record_event(self.mesh_device, 0)]
+
+    def process_decode_output_host(self, tt_out, is_tokens=True, **_compat):
+        """A sampled step's ids (read, or still on device) -> int32 [n] in vLLM's batch order."""
+        if not isinstance(tt_out, _DeviceIds):
+            return tt_out
+        host = tt_out.host if tt_out.host is not None else tt_out.dev.cpu(blocking=True)
+        ids = ttnn.to_torch(ttnn.get_device_tensors(host)[0]).reshape(-1)[: self.rows].to(torch.int64)  # may be uint32
+        return ids.index_select(0, tt_out.rows).to(torch.int32)
+
+    def warmup_model_prefill(self, *, kv_cache=None, can_sample_on_device=False, enable_trace=False, **_compat):
+        if enable_trace:
+            return  # prefill stays eager: its length follows the prompt
+        bos = getattr(self.pipe.config, "bos_token_id", None)
+        bos = int(bos) if bos is not None else self.pad_id
+        T = min(_WARM_PREFILL_LEN, self.max_seq_len - 2)
+        n = 1
+        while n <= self.max_batch_size:
+            self.prefill_forward(
+                torch.full((n, T), bos, dtype=torch.int64), None, prompt_lens=[T] * n, empty_slots=list(range(n))
+            )
+            n *= 2
+        self.already_warmed_up_prefill = True
+
+    def warmup_model_decode(
+        self,
+        *,
+        kv_cache=None,
+        max_batch_size=1,
+        num_blocks=0,
+        can_sample_on_device=False,
+        enable_trace=False,
+        **_compat,
+    ):
+        if enable_trace:
+            if not self._traceable:
+                log.warning(
+                    "%s: vLLM asked for traced decode without a mesh device; decoding eagerly, which is much slower",
+                    _SLUG,
+                )
+                return
+            self._capture_all()
+            return
+        if not self.already_warmed_up_prefill:
+            return
+        T = min(_WARM_PREFILL_LEN, self.max_seq_len - 2)
+        self.decode_forward(torch.zeros((1, 1), dtype=torch.int64), torch.tensor([T]), None)
+        greedy = SimpleNamespace(
+            temperature=[0.0],
+            top_k=[1],
+            top_p=[1.0],
+            presence_penalty=[0.0],
+            frequency_penalty=[0.0],
+            repetition_penalty=[1.0],
+            seed=[None],
+        )
+        self.decode_forward(torch.zeros((1, 1), dtype=torch.int64), torch.tensor([T + 1]), None, sampling_params=greedy)
+
+    def cleanup(self):
+        self._release_traces()
+'''
+
+
+def _rows_adapter_src(slug, arch, tt_arch, hooks) -> str:
+    """Render the row-per-request generator over the demo's serving hooks (see _demo_serving_hooks)."""
+    return (
+        _ROWS_ADAPTER_TMPL.replace("@MARK@", _ROWS_ADAPTER_MARK)
+        .replace("@SLUG@", slug)
+        .replace("@TTARCH@", tt_arch)
+        .replace("@ARCH@", arch)
+        .replace("@SMOD@", hooks["module"])
+        .replace("@ROWS@", str(hooks["rows"]))
+        .replace("@KV@", str(hooks["kv"]))
+    )
+
+
 def _scaffold_vllm_bundle(
     checkout: Path, extra_models_dir: str, arch: str, model_type: str | None, weights: str | None, slug: str
 ) -> tuple[bool, bool, str]:
     """Create the vLLM adapter bundle (vllm_metadata.json + adapter.py) under the checkout if absent,
     so the container manifest is complete for ANY model. Returns (created, is_stub, path).
 
+    - A demo declaring the row-per-request serving hooks (_demo_serving_hooks), any arch -> adapter is
+      _ROWS_ADAPTER_TMPL over them: the demo's own pipeline serves, servable (is_stub False).
     - Stock arch (Llama/Qwen/Mistral/Gemma/...) -> adapter is a trivial subclass of the stock
       generator: servable as-is.
     - Novel arch -> adapter subclasses the closest base with a clearly-marked TODO body."""
@@ -1247,6 +2220,31 @@ def _scaffold_vllm_bundle(
     created = not meta.is_file()
     bundle.mkdir(parents=True, exist_ok=True)
     tt_arch = arch if arch.startswith("TT") else "TT" + arch
+
+    hooks = _demo_serving_hooks(checkout, slug)
+    if hooks and hooks.get("problem"):
+        print(f"  [publish-hf] serving hooks in {hooks['module']} not used: {hooks['problem']}")
+    elif hooks:
+        serve_args = hooks.get("serve_args") or []
+        rows_meta = {
+            "arch": arch,
+            "main_class": "adapter:" + tt_arch,
+            "weights": weights or "REPLACE/with-base-weights-repo",
+            "note": "Generator over the demo's serving pipeline (%s), one device row per request; serve with "
+            "--max-num-seqs %d --max-model-len %d%s."
+            % (hooks["module"], hooks["rows"], hooks["kv"], "".join(" " + a for a in serve_args)),
+            "max_num_seqs": hooks["rows"],
+            "max_model_len": hooks["kv"],
+        }
+        if hooks["device_params"]:
+            rows_meta["additional_config"] = {_PLUGIN_CONFIG_KEY: dict(hooks["device_params"])}
+        if serve_args:
+            rows_meta["serve_args"] = list(serve_args)
+        if is_stub:  # not a plugin built-in: the engine must be told which registered class serves it
+            rows_meta["serve_hf_override_arch"] = tt_arch
+        meta.write_text(json.dumps(rows_meta, indent=2) + "\n")
+        (bundle / "adapter.py").write_text(_rows_adapter_src(slug, arch, tt_arch, hooks))
+        return created, False, str(bundle)
 
     # Novel arch WITH its own resident demo pipeline -> ship a real pipeline-wrapping generator
     # skeleton (the Nemotron-shaped serve contract) instead of a no-op stub, so publish-hf always
@@ -1441,6 +2439,41 @@ def _perf_card_body(rows, depth, perf_name: str) -> str:
     )
 
 
+def _full_depth(demo_dir, weights: str | None, token: str | None) -> int | None:
+    """The model's full layer count, from a config.json in the demo or else the base-weights repo."""
+    import glob as _g
+
+    cfgs = []
+    for cfg in _g.glob(str(Path(demo_dir) / "**" / "config.json"), recursive=True):
+        try:
+            cfgs.append(json.loads(Path(cfg).read_text()))
+        except Exception:  # noqa: BLE001
+            continue
+    if not cfgs and weights:
+        try:
+            from huggingface_hub import hf_hub_download
+
+            cfgs.append(json.load(open(hf_hub_download(repo_id=weights, filename="config.json", token=token))))
+        except Exception:  # noqa: BLE001
+            pass
+    for d in cfgs:
+        for c in (d, d.get("text_config") or {}):
+            for k in ("num_hidden_layers", "n_layers", "num_layers"):
+                if isinstance(c.get(k), int) and c[k] > 0:
+                    return c[k]
+    return None
+
+
+def _bench_layers_env(args, demo_dir) -> dict:
+    """TT_PERF_LAYERS for the card's sweep: --bench-layers, else the model's full depth. Never the
+    perf test's own default or a cap inherited from the shell: nemotron's test defaults to 7 of its 52
+    layers, and a card filled from that showed a 7-layer ~80 tok/s/user as the model's speed."""
+    if getattr(args, "bench_layers", None):
+        return {"TT_PERF_LAYERS": str(args.bench_layers)}
+    full = _full_depth(demo_dir, getattr(args, "weights", None), _hf_token(args))
+    return {"TT_PERF_LAYERS": str(full)} if full else {}
+
+
 def _enrich_card_with_benchmarks(
     args, slug: str, checkout: Path, demo_dir: Path, perf_node: str | None, pcc_node: str | None
 ) -> None:
@@ -1463,14 +2496,16 @@ def _enrich_card_with_benchmarks(
     isls = [int(x) for x in (getattr(args, "bench_isl", None) or "128,1024").split(",")]
     osl = int(getattr(args, "bench_osl", None) or "128")
     users_grid = [int(x) for x in (getattr(args, "bench_batches", None) or "1,8,32").split(",")]
-    layers_env = {}
-    if getattr(args, "bench_layers", None):
-        layers_env["TT_PERF_LAYERS"] = str(args.bench_layers)
-    print(f"  [publish-hf] bench: on-device sweep via {perf_node} — ISL {isls} x Users {users_grid}, OSL {osl}…")
+    layers_env = _bench_layers_env(args, demo_dir)
+    base_env = {k: v for k, v in os.environ.items() if k != "TT_PERF_LAYERS"}
+    print(
+        f"  [publish-hf] bench: on-device sweep via {perf_node} — ISL {isls} x Users {users_grid}, OSL {osl}, "
+        f"layers {layers_env.get('TT_PERF_LAYERS', 'the test default (no depth found in config.json)')}…"
+    )
 
     def _run(isl, users):
         env = dict(
-            os.environ,
+            base_env,
             TT_METAL_HOME=str(checkout),
             TT_HW_PLANNER_SHARD_RUN="1",
             TT_PERF_ISL_TOKENS=str(isl),
@@ -1599,6 +2634,365 @@ def _adapter_is_working(bundle_dir) -> bool:
     return "TODO(author)" not in src
 
 
+_EAGER_PIPELINE_ADAPTER_MARK = "return  # eager generator; trace warmup is a no-op"
+
+
+def _refresh_eager_pipeline_adapter(checkout, slug, bundle_dir) -> bool:
+    """Re-render an adapter.py written by an earlier _PIPELINE_ADAPTER_TMPL, which ignored vLLM's
+    enable_trace and decoded every token eagerly: a package published with it serves several times
+    slower than the traced speed its card reports (kolibri_1: ~8 tok/s served vs 39.5 traced). Only the
+    tool's own rendering is replaced, never a hand-written adapter. True when the file was rewritten."""
+    ap = Path(bundle_dir) / "adapter.py"
+    try:
+        src = ap.read_text()
+        meta = json.loads((Path(bundle_dir) / "vllm_metadata.json").read_text())
+    except Exception:  # noqa: BLE001
+        return False
+    if _EAGER_PIPELINE_ADAPTER_MARK not in src:
+        return False
+    pipeline_mod = _demo_pipeline_module(checkout, slug)
+    arch = meta.get("arch")
+    tt_arch = str(meta.get("main_class") or "").partition(":")[2]
+    if not (pipeline_mod and arch and tt_arch):
+        return False
+    kv, _mesh = _pipeline_serve_profile(checkout, slug)
+    ap.write_text(_pipeline_adapter_src(slug, arch, tt_arch, pipeline_mod, kv))
+    return True
+
+
+def _adapter_never_traces(bundle_dir) -> bool:
+    """True when the bundle's adapter runs decode itself (defines decode_forward) but never replays a
+    trace, so every served token runs eagerly. An adapter riding a stock generator inherits that
+    generator's traced decode and is not flagged."""
+    try:
+        src = (Path(bundle_dir) / "adapter.py").read_text()
+    except Exception:  # noqa: BLE001
+        return False
+    return "def decode_forward" in src and "execute_trace" not in src
+
+
+_SERVED_TITLE = "Served speed (tt serve)"
+# What a served adapter logs when it decodes without its trace. The server still starts and answers,
+# at a fraction of the optimized speed: kolibri_1's package served ~9.5 tok/s against a traced 39.47.
+_EAGER_SERVE_MARKS = ("decoding eagerly", "decode eagerly", "decode trace capture failed")
+_SERVE_GATE_MIN = 0.7
+
+
+def _eager_serve_lines(log: str) -> list:
+    return [ln.strip() for ln in (log or "").splitlines() if any(m in ln for m in _EAGER_SERVE_MARKS)]
+
+
+def _time_served_decode(base_url: str, model: str, users: int, osl: int = 128, timeout: int = 1800) -> dict:
+    """``users`` concurrent streamed greedy completions of exactly ``osl`` tokens, each with its own
+    ~128-token prompt. Mean TTFT (s) and TPOT (ms), per-user and total decode tok/s. ``ignore_eos`` alone
+    fixes the length: ``min_tokens`` would add a logits processor, which moves TT sampling off the device
+    and so times a slower path than a plain client request takes."""
+    import threading
+    import time
+    import urllib.request
+
+    res = [None] * users
+
+    def one(u):
+        body = {
+            "model": model,
+            "prompt": f"Reader {u}: " + " ".join(["The quick brown fox jumps over the lazy dog."] * 12),
+            "max_tokens": osl,
+            "ignore_eos": True,
+            "temperature": 0,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        req = urllib.request.Request(
+            base_url.rstrip("/") + "/v1/completions",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        t0, first, last, chunks, n = time.time(), None, None, 0, 0
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                for raw in r:
+                    ln = raw.decode(errors="replace").strip()
+                    if not ln.startswith("data:") or ln[5:].strip() == "[DONE]":
+                        continue
+                    d = json.loads(ln[5:])
+                    n = (d.get("usage") or {}).get("completion_tokens") or n
+                    if any(c.get("text") for c in d.get("choices") or []):
+                        last = time.time()
+                        first = first or last
+                        chunks += 1
+        except Exception as e:  # noqa: BLE001
+            res[u] = {"error": str(e)}
+            return
+        n = n or chunks
+        res[u] = {
+            "ttft": (first - t0) if first else None,
+            "tpot": (last - first) / (n - 1) if first and n > 1 else None,
+        }
+
+    threads = [threading.Thread(target=one, args=(u,)) for u in range(users)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    ok = [r for r in res if r and r.get("tpot")]
+    errors = [r["error"] for r in res if r and r.get("error")]
+    if not ok:
+        return {"users": users, "completed": 0, "error": errors[0] if errors else "no tokens came back"}
+    tpot = sum(r["tpot"] for r in ok) / len(ok)
+    return {
+        "users": users,
+        "completed": len(ok),
+        "errors": errors,
+        "ttft": sum(r["ttft"] for r in ok) / len(ok),
+        "tpot_ms": 1000.0 * tpot,
+        "per_user": 1.0 / tpot,
+        "total": len(ok) / tpot,
+    }
+
+
+def _serve_gate_problems(
+    optimized,
+    one_user: dict,
+    many: dict | None,
+    eager_lines: list,
+    min_ratio: float,
+    optimized_batch: int | None = None,
+) -> list:
+    """Why the built package must not be uploaded; empty when it serves at its optimized speed.
+
+    `optimized_batch` is the batch the optimized tok/s/user was measured at. When the concurrent
+    timing ran that many users, their per-user speed is held to the same bar as the 1-user one: a
+    package sampling every decode step on the host served 1 user near its optimized speed and 32 at
+    about half of it, and the 1-user check alone passed it."""
+    problems = []
+    if eager_lines:
+        problems.append("the server decodes without its trace (%s)" % eager_lines[0][:240])
+    if not one_user or not one_user.get("per_user"):
+        problems.append("a 1-user request did not complete (%s)" % ((one_user or {}).get("error") or "no reply"))
+    elif optimized and one_user["per_user"] < min_ratio * optimized:
+        problems.append(
+            "1 user decodes at %.1f tok/s, under %d%% of the %.1f tok/s/user the model was optimized to"
+            % (one_user["per_user"], round(100 * min_ratio), optimized)
+        )
+    if many and many.get("completed", 0) < many["users"]:
+        problems.append(
+            "only %d of %d concurrent requests completed (%s)"
+            % (many.get("completed", 0), many["users"], (many.get("errors") or [many.get("error")])[0])
+        )
+    elif (
+        many
+        and many.get("per_user")
+        and optimized
+        and optimized_batch
+        and int(optimized_batch) == int(many["users"])
+        and many["per_user"] < min_ratio * optimized
+    ):
+        problems.append(
+            "%d users at once decode at %.1f tok/s/user, under %d%% of the %.1f tok/s/user the model was "
+            "optimized to at batch %d"
+            % (many["users"], many["per_user"], round(100 * min_ratio), optimized, optimized_batch)
+        )
+    return problems
+
+
+def _served_speed_gate(args, state: dict, staged) -> tuple:
+    """Serve the BUILT package the way a customer will (``tt-model serve`` on its manifest) BEFORE it
+    is uploaded, and time real requests: 1 user, then max_num_seqs users at once. (ok, served): not ok
+    when the server cannot serve, decodes without its trace, drops concurrent requests, or decodes 1
+    user -- or, when the model was optimized at max_num_seqs users, that many users -- under
+    --serve-gate-min (default 70%) of the optimized tok/s/user. A clean startup proves
+    nothing about speed: kolibri_1's package started cleanly and served a quarter of its traced speed."""
+    import datetime as _dt
+    import socket
+    import time
+    import urllib.request
+
+    if getattr(args, "no_serve_gate", False):
+        print("  [publish-hf] serve gate: skipped (--no-serve-gate); uploading without timing the served package.")
+        return True, None
+    manifest = Path(staged) / "tt_kernel_manifest.json"
+    docker = shutil.which("docker")
+    if not docker or not manifest.is_file():
+        print(
+            f"  [publish-hf] serve gate: cannot serve the build here ({'no docker' if not docker else 'no ' + str(manifest)})."
+        )
+        return False, None
+    try:
+        mani = json.loads(manifest.read_text())
+    except Exception:  # noqa: BLE001
+        mani = {}
+    seqs = int(((mani.get("container") or {}).get("serve") or {}).get("max_num_seqs") or 1)
+    port = 20500
+    while port < 20600:
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", port)) != 0:
+                break
+        port += 1
+    base = f"http://127.0.0.1:{port}"
+    ttm = getattr(args, "tt_model_bin", None) or "tt-model"
+    cname_key = "tt-model-%s-" % (mani.get("name") or Path(staged).name)
+
+    def _containers():
+        ps = subprocess.run(
+            [docker, "ps", "-a", "--filter", "name=" + cname_key, "--format", "{{.Names}} {{.Status}}"],
+            capture_output=True,
+            text=True,
+        ).stdout
+        return [ln.split(" ", 1) for ln in ps.splitlines() if ln.strip()]
+
+    def _logs():
+        return "".join(
+            (r.stdout or "") + (r.stderr or "")
+            for r in (subprocess.run([docker, "logs", c[0]], capture_output=True, text=True) for c in _containers())
+        )
+
+    print(
+        f"  [publish-hf] serve gate: serving the built package on port {port} before upload (first start compiles kernels) …"
+    )
+    timeout = int(getattr(args, "serve_gate_timeout", None) or 5400)
+    model, one, many, log = None, None, None, ""
+    try:
+        st = subprocess.run(
+            [ttm, "serve", str(manifest), "--detach", "--port", str(port)],
+            capture_output=True,
+            text=True,
+            timeout=4 * 3600,
+        )
+        if st.returncode != 0:
+            print(
+                "  [publish-hf] serve gate: tt-model serve failed:\n" + ((st.stdout or "") + (st.stderr or ""))[-1500:]
+            )
+            return False, None
+        t0 = time.time()
+        while time.time() < t0 + timeout:
+            try:
+                with urllib.request.urlopen(base + "/v1/models", timeout=10) as r:
+                    model = json.loads(r.read())["data"][0]["id"]
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+            cs = _containers()
+            if (cs and all(c[1].startswith("Exited") for c in cs)) or (not cs and time.time() > t0 + 300):
+                break
+            time.sleep(15)
+        if model is None:
+            print("  [publish-hf] serve gate: the built package did not start serving:\n" + _logs()[-1500:])
+            return False, None
+        if (mani.get("container") or {}).get("kind") == _HTTP_SERVER_KIND:
+            print(
+                f"  [publish-hf] serve gate: PASS -- the package's own HTTP server serves {model}; it streams no "
+                "tokens, so there is no decode speed to time."
+            )
+            return True, None
+        print(f"  [publish-hf] serve gate: serving {model}; timing 1 user, then {seqs} at once …")
+        _time_served_decode(base, model, 1, osl=16)  # first request: one-time compiles and trace capture
+        one = _time_served_decode(base, model, 1)
+        if seqs > 1:
+            _time_served_decode(base, model, seqs, osl=16)
+            many = _time_served_decode(base, model, seqs)
+        log = _logs()
+    except Exception as e:  # noqa: BLE001
+        print(f"  [publish-hf] serve gate: could not serve and time the build ({e}).")
+        return False, None
+    finally:
+        for c in _containers():
+            subprocess.run([docker, "rm", "-f", c[0]], capture_output=True, text=True)
+    optimized = (state.get("throughput") or {}).get("current")
+    min_ratio = float(getattr(args, "serve_gate_min", None) or _SERVE_GATE_MIN)
+    for r in (one, many):
+        if r and r.get("per_user"):
+            print(
+                f"  [publish-hf] serve gate: {r['users']} user(s): {r['per_user']:.1f} tok/s/user, "
+                f"{r['total']:.0f} tok/s total, TTFT {r['ttft']:.2f} s"
+            )
+    if optimized:
+        print(f"  [publish-hf] serve gate: optimized on-device decode: {optimized:.1f} tok/s/user")
+    problems = _serve_gate_problems(
+        optimized, one, many, _eager_serve_lines(log), min_ratio, optimized_batch=state.get("batch")
+    )
+    if problems:
+        for p in problems:
+            print("  [publish-hf] serve gate: FAIL -> " + p)
+        return False, None
+    rows = [
+        (r["users"], 128, 128, r["ttft"], r["tpot_ms"], r["per_user"], r["total"])
+        for r in (one, many)
+        if r and r.get("per_user")
+    ]
+    print("  [publish-hf] serve gate: PASS")
+    return True, {
+        "rows": rows,
+        "max_num_seqs": seqs,
+        "max_model_len": ((mani.get("container") or {}).get("serve") or {}).get("max_model_len"),
+        "optimized": optimized,
+        "date": _dt.date.today().isoformat(),
+    }
+
+
+def _served_headline(served: dict, perf_hw: str) -> str:
+    """The card's one-line speed from the serve gate's rows: what `tt serve` measured on this package."""
+    rows = sorted(served["rows"], key=lambda r: r[0], reverse=True)
+    parts = [
+        (
+            f"{per_user:.1f} tok/s/user with 1 user"
+            if users == 1
+            else f"{per_user:.1f} tok/s/user with {users} users at once ({total:,.0f} tok/s total)"
+        )
+        for users, _isl, _osl, _ttft, _tpot, per_user, total in rows
+    ]
+    _u, isl, osl, *_ = rows[0]
+    return (
+        f"{' and '.join(parts)}, served by `tt serve` on {perf_hw} "
+        f"(~{isl}-token prompts, {osl} output tokens each, greedy)."
+    )
+
+
+def _restate_card_speed(staged, headline: str) -> bool:
+    """Replace the built package's card speed (the bring-up number tt-model wrote into README.md and the manifest's
+    container.card.performance) with `headline`. True when the manifest held one to replace."""
+    mpath, rpath = Path(staged) / "tt_kernel_manifest.json", Path(staged) / "README.md"
+    try:
+        mani = json.loads(mpath.read_text())
+    except (OSError, ValueError):
+        return False
+    card = (mani.get("container") or {}).get("card")
+    old = str((card or {}).get("performance") or "").strip()
+    if not old:
+        return False
+    card["performance"] = headline + "\n"
+    mpath.write_text(json.dumps(mani, indent=2))
+    try:
+        readme = rpath.read_text()
+    except OSError:
+        return True
+    if old in readme:
+        rpath.write_text(readme.replace(old, headline, 1))
+    else:
+        print(f"  [publish-hf] card speed: {rpath} does not carry the manifest's line; only the manifest was restated.")
+    return True
+
+
+def _served_card_body(served: dict) -> str:
+    tbl = [
+        "| Users (at once) | ISL | OSL | TTFT (s) | TPOT (ms) | tok/s/user | tok/s total |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for users, isl, osl, ttft, tpot_ms, per_user, total in served["rows"]:
+        tbl.append(f"| {users} | ~{isl} | {osl} | {ttft:.2f} | {tpot_ms:.1f} | {per_user:.1f} | {total:,.0f} |")
+    opt = served.get("optimized")
+    tail = (
+        f"\n\nThe model's optimized on-device decode (its perf test, no server) is {opt:.1f} tok/s/user." if opt else ""
+    )
+    return (
+        f"Measured on this package with `tt serve` before it was uploaded: greedy decoding, each user "
+        f"streaming its own prompt, up to {served['max_num_seqs']} users at once. TPOT is the time per "
+        f"output token after the first; tok/s/user = 1000 / TPOT. _Measured {served['date']}._\n\n"
+        + "\n".join(tbl)
+        + tail
+    )
+
+
 def _git_info(path):
     """(commit_sha, origin_url) for a git checkout, or (None, None). Never raises."""
     import subprocess
@@ -1610,6 +3004,34 @@ def _git_info(path):
             return ""
 
     return (g("rev-parse", "HEAD") or None, g("remote", "get-url", "origin") or None)
+
+
+def _recipe_vllm_version(recipe: str):
+    """The one vLLM release a plugin install recipe installs, or None when it names none or several."""
+    import re
+
+    pins = set(re.findall(r"\bvllm==([0-9][0-9A-Za-z.+!-]*)", recipe or ""))
+    return pins.pop() if len(pins) == 1 else None
+
+
+def _plugin_serving_pair(repo: str, ref: str):
+    """(commit, vLLM release) for the plugin at ``ref``, or None when either cannot be read: the commit ``ref``
+    names now, and the release that commit's install recipe installs. A plugin imports vLLM modules of the release
+    it is built against, so both come from one commit; pinning the commit keeps a later move of ``ref`` from
+    pairing the image's plugin with another vLLM."""
+    with tempfile.TemporaryDirectory(prefix="ttpub_plugin_") as d:
+
+        def git(*a):
+            return subprocess.run(["git", "-C", d, *a], capture_output=True, text=True, timeout=300)
+
+        try:
+            if git("init", "-q").returncode or git("fetch", "-q", "--depth", "1", repo, ref).returncode:
+                return None
+            commit = git("rev-parse", "FETCH_HEAD").stdout.strip()
+            version = _recipe_vllm_version(git("show", f"FETCH_HEAD:{_PLUGIN_INSTALL_RECIPE}").stdout)
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return (commit, version) if commit and version else None
 
 
 def _discover_serving_stack():
@@ -1636,12 +3058,29 @@ def _discover_serving_stack():
     return None
 
 
+# What a vLLM install must not move: torch with the torchvision built for it (ttnn's extension modules are
+# built against that torch) and the transformers stack the model code was validated with.
+_VALIDATED_PACKAGES = ("torch", "torchvision", "transformers", "tokenizers")
+
+
 def _auto_constraint_file(checkout):
-    """Write a minimal pip CONSTRAINT pinning the versions the model was validated against (torch,
-    transformers, tokenizers) discovered from the checkout's python env, so a source-built vLLM cannot
-    pull a torch/transformers that mismatches the ttnn modules or the model code. Returns path or None."""
-    import subprocess
+    """Write a minimal pip CONSTRAINT of _validated_pins, so a source-built vLLM cannot pull a torch/transformers
+    that mismatches the ttnn modules or the model code. Returns path or None."""
     import tempfile
+    from pathlib import Path as _P
+
+    pins = _validated_pins(checkout)
+    if not pins:
+        return None
+    f = _P(tempfile.mkdtemp(prefix="ttpub_constraint_")) / "constraint.lock"
+    f.write_text("\n".join(pins) + "\n")
+    return str(f)
+
+
+def _validated_pins(checkout):
+    """``pkg==version`` for each of _VALIDATED_PACKAGES installed in the checkout's python env, the env the model
+    was validated in."""
+    import subprocess
     from pathlib import Path as _P
 
     py = str(_P(checkout) / "python_env" / "bin" / "python")
@@ -1662,15 +3101,11 @@ def _auto_constraint_file(checkout):
             return None
 
     pins = []
-    for pkg in ("torch", "transformers", "tokenizers"):
+    for pkg in _VALIDATED_PACKAGES:
         v = ver(pkg)
         if v:
             pins.append(f"{pkg}=={v.split('+')[0]}")
-    if not pins:
-        return None
-    f = _P(tempfile.mkdtemp(prefix="ttpub_constraint_")) / "constraint.lock"
-    f.write_text("\n".join(pins) + "\n")
-    return str(f)
+    return pins
 
 
 def _capture_vllm_provenance(args) -> None:
@@ -1892,11 +3327,156 @@ def _ensure_plugin_novel_arch_support(plugin_path) -> bool:
         return False
 
 
+def _pinned_packages(checkout, packages) -> list:
+    """Each bare package name pinned to the version installed in the checkout's python env (the env the model was
+    validated in); a requirement that already names a version, or a package that env lacks, is kept as given."""
+    import re as _re
+
+    py = Path(checkout) / "python_env" / "bin" / "python"
+    bare = [p for p in packages if _re.fullmatch(r"[A-Za-z0-9_.-]+", p)]
+    found = {}
+    if bare and py.is_file():
+        code = (
+            "import importlib.metadata as m, json, sys\n"
+            "out = {}\n"
+            "for p in sys.argv[1:]:\n"
+            "    try:\n"
+            "        out[p] = m.version(p)\n"
+            "    except m.PackageNotFoundError:\n"
+            "        pass\n"
+            "print(json.dumps(out))\n"
+        )
+        try:
+            found = json.loads(subprocess.run([str(py), "-c", code, *bare], capture_output=True, text=True).stdout)
+        except (OSError, ValueError):
+            found = {}
+    return [f"{p}=={found[p].split('+')[0]}" if p in found else p for p in packages]
+
+
+def _write_http_server_yaml(
+    path: Path,
+    *,
+    state: dict,
+    slug: str,
+    repo_id: str,
+    checkout: str,
+    demo_rel: str,
+    weights: str | None,
+    box: str | None,
+    arch: str | None,
+    hardware: str | None,
+    http: dict,
+    packages: list,
+    commit: str | None,
+    card_terms: dict | None = None,
+) -> None:
+    """A schema-5.1 tt-model.yaml for a demo served by its own HTTP server (tt-model's http-server kind): the
+    hooks' command and ready line, the packages it needs and the mesh it opens; no vLLM engine, adapter or KV
+    settings. Raises ValueError when there is no serve target."""
+    target = _serve_hardware(state, box, arch, hardware, http["mesh"])
+    arch, hardware, mesh_device = target["arch"], target["hardware"], target["mesh_device"]
+    hw_phrase = target["hw_phrase"]
+    lines = [
+        'schema: "5.1"',
+        f"repo: {repo_id}",
+        f"name: {slug}",
+        f"weights: {weights or 'REPLACE/with-base-weights-repo'}",
+        f"kind: {_HTTP_SERVER_KIND}",
+        f"arch: {arch}",
+        "",
+        "source:",
+        f"  tt_metal: {checkout}",
+        "  code:",
+        "    - models/common",
+        *[f"    - {d}" for d in ([d for d in TTT_DIRS if (Path(checkout) / d).is_dir()] or [ttt_dir(checkout)])],
+        f"    - {demo_rel}",
+        '  ubuntu: "22.04"',
+        '  python: "3.12"',
+        "",
+        "runtime:",
+        f"  command: {json.dumps(http['command'])}",
+        f"  ready_line: {json.dumps(http['ready_line'])}",
+        *([f"  packages: {json.dumps(packages)}"] if packages else []),
+        "",
+        "serve:",
+        "  port: 8000",
+        f"  hardware: {hardware}",
+        f"  mesh_device: {mesh_device}",
+        "  env:",
+        f"    ARCH_NAME: {arch}",
+        "",
+        "verify:",
+        f"  - {json.dumps('import ' + http['module'])}",
+        "",
+        "card:",
+        "  description: >",
+        f"    {slug}, brought up and optimized on {hw_phrase}, served by its own HTTP server.",
+        "  performance: >",
+        "    measured on Tenstorrent; see the card.",
+        "  limitations: >",
+        f"    Validated on {hw_phrase}.",
+        f"  architecture: autoport ({slug})",
+        "  status: Experimental community bring-up",
+        *_card_terms_lines(card_terms or {}, None),
+    ]
+    if weights:
+        lines.append(f"  base_model: [{weights}]")
+    if commit:
+        lines.append(f"  related: tt-metal commit {commit}")
+    path.write_text("\n".join(lines) + "\n")
+
+
+def _run_http_server_container(args, state: dict, slug: str, demo_dir, commit: str | None, http: dict) -> int:
+    """Package a demo that declares its own HTTP server (the SERVING_HTTP_* hooks) as tt-model's http-server kind:
+    no vLLM adapter is scaffolded and no engine is installed; `tt serve` runs the demo's server."""
+    import tempfile
+
+    if http.get("problem"):
+        print(f"  [publish-hf] NOT publishing: {http['module']} declares its own HTTP server, but {http['problem']}.")
+        return 2
+    checkout = _checkout_of(demo_dir)
+    demo_rel = Path(demo_dir).resolve().relative_to(checkout).as_posix()
+    packages = _pinned_packages(checkout, http["packages"])
+    print(
+        f"  [publish-hf] {http['module']} serves the model over its own HTTP server: packaging it as tt-model's "
+        f"{_HTTP_SERVER_KIND} kind, `tt serve` runs `{' '.join(http['command'])}` (no vLLM adapter)"
+    )
+    yaml_path = Path(tempfile.mkdtemp(prefix="tt_ttmodel_")) / "tt-model.yaml"
+    try:
+        _write_http_server_yaml(
+            yaml_path,
+            state=state,
+            slug=slug,
+            repo_id=args.repo,
+            checkout=str(checkout),
+            demo_rel=demo_rel,
+            weights=getattr(args, "weights", None),
+            box=getattr(args, "box", None),
+            arch=getattr(args, "arch", None),
+            hardware=getattr(args, "hardware", None),
+            http=http,
+            packages=packages,
+            commit=commit,
+            card_terms=_upstream_card_terms(getattr(args, "weights", None), _hf_token(args)),
+        )
+    except ValueError as exc:
+        print(f"  [publish-hf] {exc}")
+        return 2
+    ttm = getattr(args, "tt_model_bin", None) or "tt-model"
+    out = getattr(args, "out", None) or str(Path.home() / "tt-model-builds")
+    return _package_and_publish(
+        args, state, slug, checkout, demo_dir, yaml_path, ttm, out, True, http["mesh"], http["ready_line"]
+    )
+
+
 def _run_container(args, state: dict, slug: str, demo_dir, commit: str | None) -> int:
     """Build + push a real v5.1 container bundle via tt-model (exactly like the published TT repos):
     generate tt-model.yaml, then `tt-model package --container` (2.5-4h OCI build) and `tt-model push`."""
-    import subprocess
     import tempfile
+
+    http = _demo_http_server_hooks(demo_dir)
+    if http is not None:
+        return _run_http_server_container(args, state, slug, demo_dir, commit, http)
 
     def _has_submodules(root: Path) -> bool:
         return (Path(root) / "tt_metal/third_party/umd/CMakeLists.txt").is_file()
@@ -1964,7 +3544,20 @@ def _run_container(args, state: dict, slug: str, demo_dir, commit: str | None) -
     # arch gets a scaffolded stub and is NOT servable until an adapter is written. Drives honest card
     # labeling below — the tool never claims a stub package can serve.
     bundle_dir = Path(checkout) / extra / slug
-    adapter_ready = _adapter_is_working(bundle_dir)
+    adapter_ready = _adapter_is_working(bundle_dir) and not _rendered_rows_adapter(bundle_dir)
+    if adapter_ready and _refresh_eager_pipeline_adapter(checkout, slug, bundle_dir):
+        print(
+            f"  [publish-hf] re-rendered {bundle_dir / 'adapter.py'}: it was an earlier copy of the tool's "
+            "pipeline adapter, which decoded every token eagerly; decode is now traced when vLLM asks"
+        )
+    if adapter_ready and _adapter_never_traces(bundle_dir) and not getattr(args, "no_serve_gate", False):
+        print(
+            f"  [publish-hf] NOT publishing: {bundle_dir / 'adapter.py'} runs decode itself but never calls "
+            "ttnn.execute_trace, so every served token would run eagerly, several times slower than the speed "
+            "the model was optimized to. Make decode_forward replay a captured trace when vLLM passes "
+            "enable_trace (the tool's pipeline adapter template does), or pass --no-serve-gate to publish it anyway."
+        )
+        return 5
     servable = True
     if not adapter_ready:
         if arch_det:
@@ -2001,17 +3594,32 @@ def _run_container(args, state: dict, slug: str, demo_dir, commit: str | None) -
         created, is_stub, bpath = _scaffold_vllm_bundle(
             checkout, extra, _arch_for_bundle, mtype, getattr(args, "weights", None), slug
         )
-        state_note = (
-            "STUB — not servable until an adapter is written"
-            if (is_stub or _mistral_fallback or not arch_det)
-            else "stock generator — servable as-is"
-        )
+        rows_adapter = _rendered_rows_adapter(bpath)
+        if rows_adapter and arch_det and not _mistral_fallback:
+            servable = True
+        if is_stub or _mistral_fallback or not arch_det:
+            state_note = "STUB — not servable until an adapter is written"
+        elif rows_adapter:
+            state_note = "the demo's own serving pipeline, one device row per request — servable"
+        else:
+            state_note = "stock generator — servable as-is"
         print(f"  [publish-hf] vLLM bundle {'created' if created else 'exists'}: {bpath}  ({state_note})")
+        _own_pipeline = _demo_pipeline_module(checkout, slug) if not (is_stub or rows_adapter) else None
+        if _own_pipeline:
+            print(
+                f"  [publish-hf] NOTE: this package serves the stock "
+                f"{_pick_base_generator(_arch_for_bundle, mtype)[0]} from {_GEN_MOD}, not this demo's own "
+                f"optimized pipeline ({_own_pipeline}); what customers get is the served speed, not the "
+                f"optimized run's number. To serve the pipeline itself, give one module of the demo's tt/ package "
+                f"the serving hooks ({_SERVING_BUILDER}, {_SERVING_ROWS}, {_SERVING_KV})."
+            )
 
     # A novel-arch pipeline adapter must serve out of the box: build the image from the MATCHED
     # local vLLM+plugin (no version skew) and give that plugin novel-arch support. Stock arches are
     # unaffected (they ride a vLLM built-in; the hooks only fire on a novel EXTRA_MODELS_DIR bundle).
-    _is_pipeline_adapter = (not adapter_ready) and bool(_demo_pipeline_module(checkout, slug))
+    _is_pipeline_adapter = (not adapter_ready) and (
+        bool(_demo_pipeline_module(checkout, slug)) or _rendered_rows_adapter(bundle_dir)
+    )
     if getattr(args, "container", False) and _is_pipeline_adapter:
         if not getattr(args, "vllm_path", None):
             disc = _discover_serving_stack()
@@ -2032,6 +3640,30 @@ def _run_container(args, state: dict, slug: str, demo_dir, commit: str | None) -
     mesh_rc = _detect_mesh(Path(demo_dir))
     mesh_override = getattr(args, "mesh", None) or (f"({mesh_rc[0]}, {mesh_rc[1]})" if mesh_rc else None)
 
+    plugin_ref = getattr(args, "plugin_ref", None) or _PLUGIN_DEFAULT_REF
+    vllm_version = getattr(args, "vllm_version", None)
+    if not vllm_version and not getattr(args, "vllm_path", None):
+        if getattr(args, "plugin_path", None):
+            recipe = Path(args.plugin_path) / _PLUGIN_INSTALL_RECIPE
+            vllm_version = _recipe_vllm_version(recipe.read_text() if recipe.is_file() else "")
+            source = str(recipe)
+        else:
+            plugin_ref, vllm_version = _plugin_serving_pair(_PLUGIN_REPO, plugin_ref) or (plugin_ref, None)
+            source = f"{_PLUGIN_REPO} @ {plugin_ref}: {_PLUGIN_INSTALL_RECIPE}"
+        if not vllm_version:
+            print(
+                f"  [publish-hf] cannot read the vLLM release the plugin installs ({source}); "
+                "pass --vllm-version with the release that plugin needs."
+            )
+            return 2
+        print(f"  [publish-hf] serving stack: plugin {source} installs vLLM {vllm_version}")
+    # vLLM installed by version resolves the CUDA build's PyPI requirements, which name their own torch and
+    # transformers; with no lock to fix the set, hold those at the versions the model was validated with.
+    overrides = None
+    if not getattr(args, "vllm_path", None) and not getattr(args, "lock", None):
+        overrides = _validated_pins(checkout)
+        print(f"  [publish-hf] held at the validated env's versions: {', '.join(overrides) or 'none found'}")
+
     yaml_path = Path(tempfile.mkdtemp(prefix="tt_ttmodel_")) / "tt-model.yaml"
     try:
         _write_tt_model_yaml(
@@ -2046,17 +3678,27 @@ def _run_container(args, state: dict, slug: str, demo_dir, commit: str | None) -
             hardware=getattr(args, "hardware", None),
             mesh_device=mesh_override,
             kind=getattr(args, "kind", None) or "vllm-plugin",
-            plugin_ref=getattr(args, "plugin_ref", None) or "main",
-            vllm_version=getattr(args, "vllm_version", None) or "0.24.0",
+            plugin_ref=plugin_ref,
+            vllm_version=vllm_version,
             extra_models_dir=extra,
             commit=commit,
             lock=getattr(args, "lock", None),
             vllm_path=getattr(args, "vllm_path", None),
             plugin_path=getattr(args, "plugin_path", None),
+            overrides=overrides,
+            card_terms=_upstream_card_terms(getattr(args, "weights", None), _hf_token(args)),
         )
     except ValueError as exc:
         print(f"  [publish-hf] {exc}")
         return 2
+    return _package_and_publish(args, state, slug, checkout, demo_dir, yaml_path, ttm, out, servable, mesh_override)
+
+
+def _package_and_publish(
+    args, state, slug, checkout, demo_dir, yaml_path, ttm, out, servable, mesh_override, ready_line=None
+) -> int:
+    """Validate the written tt-model.yaml, build the container, serve it through the gate, then upload it and
+    finish its card. `ready_line` is the log line an own-HTTP-server package prints once it serves (None for vLLM)."""
     print(f"  [publish-hf] tt-model.yaml -> {yaml_path}")
     print("  " + "-" * 60)
     for ln in yaml_path.read_text().splitlines():
@@ -2115,6 +3757,37 @@ def _run_container(args, state: dict, slug: str, demo_dir, commit: str | None) -
         subs = [p for p in Path(out).iterdir() if p.is_dir()] if Path(out).is_dir() else []
         if subs:
             staged = max(subs, key=lambda p: p.stat().st_mtime)
+    gate_ok, served = _served_speed_gate(args, state, staged) if servable else (True, None)
+    if not gate_ok:
+        print(
+            f"  [publish-hf] NOT uploading {staged}: the package does not serve at the speed it was optimized to "
+            "(see the serve gate lines above). Fix the adapter or its serve settings in vllm_metadata.json "
+            "(e.g. additional_config.tt.trace_region_size when the trace capture failed) and re-run, or pass "
+            "--no-serve-gate to upload it anyway."
+        )
+        return 5
+    if served:
+        target = _serve_hardware(
+            state,
+            getattr(args, "box", None),
+            getattr(args, "arch", None),
+            getattr(args, "hardware", None),
+            mesh_override,
+        )
+        served = {**served, "measured_on": target["hw_phrase"]}
+        state["served"] = served
+        if _restate_card_speed(staged, _served_headline(served, target["perf_hw"])):
+            print("  [publish-hf] card speed: the served numbers above (was the bring-up measurement).")
+    if getattr(args, "no_upload", False):
+        print(f"  [publish-hf] --no-upload: built and gated, NOT uploading. Package: {staged}")
+        try:
+            perf = json.loads((Path(staged) / "tt_kernel_manifest.json").read_text())["container"]["card"][
+                "performance"
+            ]
+            print(f"  [publish-hf] card speed: {perf.strip()}")
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return 0
     # Upload the built bundle OURSELVES (create_repo + upload_large_folder) rather than `tt-model push`:
     # tt-model's push depends on a huggingface_hub version whose folder-upload API drifts between
     # releases, so doing it in-process with this interpreter's hub keeps the whole flow one automated
@@ -2166,22 +3839,30 @@ def _run_container(args, state: dict, slug: str, demo_dir, commit: str | None) -
         if run_it:
             _upload_card_section(args, _RUN_IT_TITLE, run_it)
         print("  [publish-hf] card marked NOT-YET-SERVABLE + added on-device run instructions.")
-    # Auto-benchmark: serve the bundle and write a measured latency sweep into the card. Universal +
-    # best-effort — measures any model that serves, skips (publish stands) for one that can't yet.
-    if not getattr(args, "no_bench", False):
+    if served:
+        _upload_card_section(args, _SERVED_TITLE, _served_card_body(served))
+    # Card speed: a package that serves shows what `tt serve` measured above; only one that cannot serve
+    # falls back to the perf test's sweep (a bring-up measurement, run at the model's full depth). An own-HTTP-server
+    # package gets neither: it serves no tokens, so a tokens-per-second sweep does not describe what customers get.
+    if not getattr(args, "no_bench", False) and ready_line is None:
         cfg = state.get("config") or {}
-        _enrich_card_with_benchmarks(args, slug, checkout, demo_dir, cfg.get("perf_test"), cfg.get("pcc_test"))
-    _verify_published_package(args, slug, servable)
+        if served:
+            py = str(Path(checkout) / "python_env" / "bin" / "python")
+            _enrich_card_with_accuracy(args, checkout, Path(demo_dir), py, cfg.get("pcc_test"))
+        else:
+            _enrich_card_with_benchmarks(args, slug, checkout, demo_dir, cfg.get("perf_test"), cfg.get("pcc_test"))
+    _verify_published_package(args, slug, servable, ready_line)
     return 0
 
 
 _VERIFY_TITLE = "Published-package verification"
 
 
-def _verify_published_package(args, slug: str, servable: bool) -> None:
+def _verify_published_package(args, slug: str, servable: bool, ready_line: str | None = None) -> None:
     """Pull THE JUST-PUBLISHED package back and run its own quickstart, so the page is proven, not
     asserted. `tt model pull` must succeed; `tt serve` must then reach either `Application startup
-    complete` (a servable package) or the documented scaffold stop (`initialize_vllm_model` missing)
+    complete` (a servable package; `ready_line` for one that serves through its own HTTP server) or the
+    documented scaffold stop (`initialize_vllm_model` missing)
     for a not-yet-servable one. The VERIFIED outcome is written into the card and printed; a result
     that CONTRADICTS the card's serve claim is flagged loudly. Best-effort: skips (the publish
     stands) when the `tt` CLI or docker is absent, and never raises."""
@@ -2233,8 +3914,15 @@ def _verify_published_package(args, slug: str, servable: bool) -> None:
             if cname:
                 r = subprocess.run([docker, "logs", cname], capture_output=True, text=True)
                 low = ((r.stdout or "") + (r.stderr or "")).lower()
+                if ready_line and ready_line.lower() in low:
+                    outcome, detail = "ready", ready_line
+                    break
                 if "application startup complete" in low:
-                    outcome, detail = "ready", "Application startup complete"
+                    eager = _eager_serve_lines((r.stdout or "") + (r.stderr or ""))
+                    if eager:
+                        outcome, detail = "eager", eager[0][:240]
+                    else:
+                        outcome, detail = "ready", "Application startup complete"
                     break
                 if (
                     "initialize_vllm_model" in low
@@ -2252,7 +3940,9 @@ def _verify_published_package(args, slug: str, servable: bool) -> None:
                     outcome, detail = "error", f"container exited: {st}"
                     break
             if beat % 6 == 0:
-                print(f"  [publish-hf] verify: … waiting for the served container ({int(deadline - time.time())}s left)")
+                print(
+                    f"  [publish-hf] verify: … waiting for the served container ({int(deadline - time.time())}s left)"
+                )
             beat += 1
             time.sleep(10)
         if cname:
@@ -2261,7 +3951,9 @@ def _verify_published_package(args, slug: str, servable: bool) -> None:
     if not pull_ok:
         verdict = "FAIL (the published package did not pull)"
     elif servable and outcome == "ready":
-        verdict = "PASS (pulled + served: Application startup complete)"
+        verdict = f"PASS (pulled + served: {detail})"
+    elif outcome == "eager":
+        verdict = f"MISMATCH (served, but decodes without its trace -- several times slower: {detail})"
     elif (not servable) and outcome == "scaffold_stop":
         verdict = "PASS as documented (pulled; serve stops at the pending vLLM adapter)"
     elif servable and outcome != "ready":
@@ -2286,7 +3978,6 @@ def _verify_published_package(args, slug: str, servable: bool) -> None:
         _upload_card_section(args, _VERIFY_TITLE, section)
     except Exception as e:  # noqa: BLE001
         print(f"  [publish-hf] verify: card section not written ({e}).")
-
 
 
 def _maybe_autocommit(args, demo_dir) -> None:
@@ -2414,10 +4105,14 @@ def cmd_publish_hf(args) -> int:
             args.weights = detected
             print(f"  [publish-hf] base weights auto-detected: {detected}")
     base_weights = getattr(args, "weights", None)
+    current = _current_repo_id(args.repo, _hf_token(args))
+    if current != args.repo:
+        print(f"  [publish-hf] {args.repo} is now {current} on HF; publishing under {current}.")
+        args.repo = current
 
     if getattr(args, "container", False):
         rc = _run_container(args, state, slug, demo_dir, commit)
-        if rc == 0:
+        if rc == 0 and not getattr(args, "no_upload", False):
             _maybe_run_container_eval(args, slug, demo_dir)
             _maybe_mirror_container_card(args, slug, state, base_weights, commit, demo_dir)
             _maybe_autocommit(args, demo_dir)
