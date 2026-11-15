@@ -74,7 +74,9 @@ void kernel_main() {
         cb_wait_front(cb_x, BATCH);
         for (uint32_t j = 0; j < BATCH; ++j) {
             copy_tile(cb_x, j, 1);
-            MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_square, (APPROX), 1, VectorMode::RC));
+            // The DEST mode goes in explicitly: calculate_square's own default rounds every square to bf16.
+            MATH(SFPU_UNARY_CALL(
+                DST_SYNC_MODE, DST_ACCUM_MODE, calculate_square, (APPROX, DST_ACCUM_MODE), 1, VectorMode::RC));
             if (w == 0 && j == 0) {
                 MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, fold_faces_add, (true), 0, VectorMode::None));
             } else {

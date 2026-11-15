@@ -31,7 +31,9 @@ constexpr auto cb_x = tt::CBIndex::c_0;
 constexpr auto cb_y = tt::CBIndex::c_16;
 
 inline void square_half(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_square, (APPROX), idst, VectorMode::R));
+    // The DEST mode goes in explicitly: calculate_square's own default rounds every square to bf16.
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_square, (APPROX, DST_ACCUM_MODE), idst, VectorMode::R));
 }
 
 inline void add_half(uint32_t a, uint32_t b, uint32_t out) {
