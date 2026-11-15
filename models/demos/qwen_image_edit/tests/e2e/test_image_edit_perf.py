@@ -186,7 +186,7 @@ def test_image_edit_perf():
                 try:
                     from models.experimental.perf_automation.agent import stage_marks as _tt_sm2
 
-                    print("STAGE_MARKS_RESULT=%d" % _tt_sm2.mark_stages_in_scope(locals(), device), flush=True)
+                    print("STAGE_MARKS_RESULT=%d" % _tt_sm2.mark_stages_in_scope(locals()), flush=True)
                 except Exception as _tt_e2:  # noqa: BLE001
                     print("STAGE_MARKS_SKIPPED=%r" % (_tt_e2,), flush=True)
                 images, prompts, seeds = _inputs(cfg.batch)
@@ -274,7 +274,11 @@ def test_image_edit_perf():
                 _tt_sm = None
             if _tt_sm is not None:
                 _tt_sm.signpost("start")
-            _eager_forward()
+            try:
+                _eager_forward()
+            except Exception as _tt_e:  # noqa: BLE001
+                if _tt_sm is None or not _tt_sm.window_reached(_tt_e):
+                    raise
             if _tt_sm is not None:
                 _tt_sm.signpost("stop")
             if _PERF_TRACE:

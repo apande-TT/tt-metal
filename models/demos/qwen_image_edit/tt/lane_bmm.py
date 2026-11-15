@@ -65,16 +65,16 @@ def _balanced_chunks(rows, n_t, cores_n, n_copies):
     return best
 
 
-def fused_lane_bmm(pa, pb, lanes, transpose_b, mem):
+def fused_lane_bmm(pa, pb, lanes, transpose_b, mem, fidelity=None):
     """pa, pb: (hi, lo) bf16 TILE limbs of a [..., M, K] and b [..., K, N] ([..., N, K] if transpose_b),
     same batch dims; lanes: lane id of each of a's K entries. -> float32 [..., M, N] in `mem`.
     None when the operands do not fit the kernel (the caller then runs the stock path)."""
     k_t = int(pa[0].padded_shape[-1]) // _TILE if len(pa) == 2 else 0
     diag = lambda device: _diag_tiles(device, lanes, k_t)  # noqa: E731
-    return lane_program(pa, pb, transpose_b, mem, diag, _LANES * k_t, 2 * _LANES * k_t, "lane_bmm.cpp")
+    return lane_program(pa, pb, transpose_b, mem, diag, _LANES * k_t, 2 * _LANES * k_t, "lane_bmm.cpp", fidelity)
 
 
-def lane_program(pa, pb, transpose_b, mem, diag_fn, n_diag, n_copies, compute_kernel):
+def lane_program(pa, pb, transpose_b, mem, diag_fn, n_diag, n_copies, compute_kernel, fidelity=None):
     """One exact-lane product program over two-limb operands (reader_lane_bmm.cpp + compute_kernel + the
     stock tile writer): diag_fn(device) -> the n_diag diagonal lane tiles, n_copies lane-copy tiles per row
     block in cb 3. -> float32 [..., M, N] in `mem`, or None when the operands do not fit the kernel."""
@@ -136,7 +136,7 @@ def lane_program(pa, pb, transpose_b, mem, diag_fn, n_diag, n_copies, compute_ke
                     start += per
     ct = [m_t, k_t, n_t, chunks, csize, 1 if transpose_b else 0]
     cfg = ttnn.ComputeConfigDescriptor()
-    cfg.math_fidelity = ttnn.MathFidelity.HiFi4
+    cfg.math_fidelity = ttnn.MathFidelity.HiFi4 if fidelity is None else fidelity
     cfg.fp32_dest_acc_en = True
     cfg.dst_full_sync_en = True  # 8 float32 DEST tiles: lane_bmm.cpp batches 7 lane products per group
     cfg.math_approx_mode = False
