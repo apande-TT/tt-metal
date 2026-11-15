@@ -910,6 +910,28 @@ def _small_linear_config(mt, kt, nt, grid):
     return _LINEAR_CONFIGS[key]
 
 
+# Round a prime / odd per-core tile count up to a nearby one with small factors when the grid rows / columns used
+# stay the same (the LM's 245 row tiles: per_core_M 31 -> 32; gate/up's 296 column tiles: 37 -> 40). A prime per-core
+# M forces out_block_h 1 and 1-row subblocks: every core then re-streams its weight block once per output tile row.
+LINEAR_SMOOTH_PER_CORE = True
+
+
+def _smooth_per_core(base, tiles):
+    """For an odd base: the smallest c in [base, base + base // 4 + 1] that splits `tiles` over as many cores as base does, preferring
+    a multiple of 8, then 4, then 2 (base itself when none does better)."""
+    if base <= 2 or base % 2 == 0:  # (an even count already admits 2-row / 2-wide subblocks)
+        return base
+    used = -(-tiles // base)
+    best, best_rank = base, (0 if base % 2 else 1) + (base % 4 == 0) + (base % 8 == 0)
+    for c in range(base + 1, base + base // 4 + 2):
+        if -(-tiles // c) != used:
+            continue
+        rank = (0 if c % 2 else 1) + (c % 4 == 0) + (c % 8 == 0)
+        if rank > best_rank:
+            best, best_rank = c, rank
+    return best
+
+
 def linear_program_config(x, w):
     """2D-multicast config for a batched float32-output linear x [..., M, K] @ w [K, N], or None (auto).
 
@@ -936,6 +958,8 @@ def linear_program_config(x, w):
         gx, gy = grid.x, grid.y
         pcm = -(-mt // gy)
         pcn = -(-nt // gx)
+        if LINEAR_SMOOTH_PER_CORE:
+            pcm, pcn = _smooth_per_core(pcm, mt), _smooth_per_core(pcn, nt)
         even = pcn + (pcn % 2 if pcn > 1 else 0)  # an even width admits 2-wide subblocks
         # ... unless rounding it up leaves grid columns idle (the VAE's 384 -> 1152: 36 tiles on 6 of 8 columns)
         pcn = even if -(-nt // even) >= -(-nt // pcn) else pcn

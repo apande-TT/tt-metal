@@ -383,6 +383,12 @@ class TtQwenImageEditPipeline:
             _te_attention,
             "B_REP_FOLD",
             True,
+        ), self._hook(
+            # (and the hand 2D linear configs' odd per-core tile counts rounded to even ones: the LM's 245 row tiles
+            # as 32 per core, not 31 -- a prime per_core_M forced 1-row output blocks that re-streamed the weight)
+            _te_attention,
+            "LINEAR_SMOOTH_PER_CORE",
+            True,
         ):
             yield
 
