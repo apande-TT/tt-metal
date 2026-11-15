@@ -266,21 +266,19 @@ def build(device, torch_module):
         rank = len(list(x.shape))
 
         h = ttnn.reshape(x, [batch, 1, seq, dim])
-        # HiFi2 on the bf8_b weights (two phases cover a bf8_b mantissa); the hidden activation is
-        # handed over in L1 and in bf16, since the down projection multicasts it whole.
+        # shard: the float32 hidden activation is handed over in L1 while it fits (<= 256 rows: the frame's 192),
+        # since the down projection multicasts it whole; `velocity`'s 16 tile-padded samples (512 rows, 19 MB
+        # each) clashed with the down projection's circular buffers there.
+        hid_mem = ttnn.L1_MEMORY_CONFIG if batch * seq <= 256 else None
         gated = (
             cpp_swiglu.apply(h, w13)
             if cpp_swiglu.serves(h, w13)
             else ttnn.multiply(
-                _lin(
-                    h, w1, dtype=ttnn.float32, compute_kernel_config=_TALL_COMPUTE, memory_config=ttnn.L1_MEMORY_CONFIG
-                ),
-                _lin(
-                    h, w3, dtype=ttnn.float32, compute_kernel_config=_TALL_COMPUTE, memory_config=ttnn.L1_MEMORY_CONFIG
-                ),
+                _lin(h, w1, dtype=ttnn.float32, compute_kernel_config=_TALL_COMPUTE, memory_config=hid_mem),
+                _lin(h, w3, dtype=ttnn.float32, compute_kernel_config=_TALL_COMPUTE, memory_config=hid_mem),
                 input_tensor_a_activations=[ttnn.UnaryOpType.SILU],
                 dtype=ttnn.float32,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
+                memory_config=hid_mem,
             )
         )
         if cpp_down.serves(gated, w2_cpp):

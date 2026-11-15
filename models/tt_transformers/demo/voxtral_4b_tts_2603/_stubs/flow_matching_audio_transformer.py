@@ -50,7 +50,9 @@ from models.demos.voxtral_4b_tts_2603.tt import (
     cpp_bcast_mul,
     cpp_down,
     cpp_pv_dec,
+    cpp_scores_diag,
     cpp_softmax,
+    cpp_softmax_diag,
     cpp_sqmean,
     cpp_swiglu,
     ttl_down,
@@ -524,13 +526,47 @@ def _attention(h, wqkv, wo, n_heads, n_kv_heads, scale, attn_mask):
 _COMPACT_MASKS = {}
 _COMPACT_ROWS = (96, 192)
 
+# Samples a compact attention group. The compact rows go group by group with each group's tokens contiguous --
+# row `g * tokens * _GROUP + t * _GROUP + i` is token t of sample `g * _GROUP + i` -- so every key a sample
+# attends lies in its own group. The groups ride the batch axis as separate sequences, and no row scores the
+# other groups' keys, whose softmax weights the mask makes exactly 0 anyway.
+_GROUP = 32
+
+
+def _groups(rows, tokens):
+    """The sample groups of a `rows`-row compact sequence: one when its samples are not a multiple of `_GROUP`."""
+    samples = rows // tokens
+    return samples // _GROUP if samples % _GROUP == 0 else 1
+
+
+def _compact_sequence(parts):
+    """The compact sequence `[1, 1, tokens * R, dim]` of the per-token `[1, 1, R, dim]` rows, in group order."""
+    tokens = len(parts)
+    samples, dim = int(parts[0].shape[-2]), int(parts[0].shape[-1])
+    groups = _groups(tokens * samples, tokens)
+    if groups == 1:
+        return ttnn.concat(parts, dim=2)
+    split = [ttnn.reshape(p, [groups, 1, samples // groups, dim]) for p in parts]
+    return ttnn.reshape(ttnn.concat(split, dim=2), [1, 1, tokens * samples, dim])
+
+
+def _first_token(h, tokens):
+    """Token 0's rows of a compact sequence `[1, 1, tokens * R, dim]`, as `[1, 1, R, dim]` in sample order."""
+    rows, dim = int(h.shape[-2]), int(h.shape[-1])
+    groups = _groups(rows, tokens)
+    if groups == 1:
+        return ttnn.slice(h, [0, 0, 0, 0], [1, 1, rows // tokens, dim])
+    seq = rows // groups
+    first = ttnn.slice(ttnn.reshape(h, [groups, 1, seq, dim]), [0, 0, 0, 0], [groups, 1, seq // tokens, dim])
+    return ttnn.reshape(first, [1, 1, rows // tokens, dim])
+
 
 def _compact_mask(device, rows, tokens, repeats, q_rows=None):
-    """Additive `[1, 1, repeats * rows, rows]` mask letting a row attend only to its own sample.
+    """Additive `[1, 1, repeats * rows, rows]` mask letting a row of one group attend only to its own sample.
 
-    Row/column `t * R + r` is token t of sample r, so the allowed pairs are those with equal
+    Row/column `t * R + r` of a group is token t of its sample r, so the allowed pairs are those with equal
     `index % R`; the `repeats` grouped query heads stack the same pattern vertically. One per
-    (device, rows) shape, shared by every block, created at build time for the usual row counts
+    (device, rows) shape, shared by every block and group, created at build time for the usual row counts
     so nothing is allocated inside a trace.
     """
     q_rows = rows if q_rows is None else q_rows
@@ -545,7 +581,7 @@ def _compact_mask(device, rows, tokens, repeats, q_rows=None):
 
 
 def _split_heads(qkv, n_heads, n_kv_heads):
-    """`nlp_create_qkv_heads` on the fused `[1, 1, rows, (H + 2 H_kv) * D]` projection, split over HEADS.
+    """`nlp_create_qkv_heads` on the fused `[G, 1, rows, (H + 2 H_kv) * D]` projection, split over HEADS.
 
     The fused q/k/v mode deals out one work unit per 32-row tile, so a 96-row compact projection
     runs on 3 cores. Its Q-only mode (`num_kv_heads=0`) deals out (row tile, head) pairs instead;
@@ -561,14 +597,16 @@ def _split_heads(qkv, n_heads, n_kv_heads):
 
 
 def _compact_attention(h, wqkv, wo, n_heads, n_kv_heads, scale, tokens, readout=False):
-    """The same attention on the COMPACT layout: `[1, 1, tokens * R, dim]`, token t in rows t*R..
+    """The same attention on the COMPACT layout: `[1, 1, tokens * R, dim]` in `_compact_sequence`'s group order.
 
-    No 32-row pad per sample, so nothing downstream computes on 29 padding rows. All
-    `tokens * R` rows form one sequence and a constant mask keeps each row to its own sample's
+    No 32-row pad per sample, so nothing downstream computes on 29 padding rows. Each group of `_GROUP`
+    samples is one sequence on the batch axis and a constant mask keeps each row to its own sample's
     tokens, so this is ordinary head-batched attention with last-axis reductions -- no per-key
-    loop and no batch-axis reduction (which ttnn implements with a full permute).
+    loop and no batch-axis reduction (which ttnn implements with a full permute) -- over a group's keys.
     """
     rows = int(h.shape[-2])
+    groups = _groups(rows, tokens)
+    seq = rows // groups
     repeats = n_heads // n_kv_heads
     # bf16 q/k/v for the head split; the scores come back float32 for the softmax.
     # Widest K blocks: the bf16 output is also the L1 partial-sum format, so fewer blocks round fewer times.
@@ -580,23 +618,55 @@ def _compact_attention(h, wqkv, wo, n_heads, n_kv_heads, scale, tokens, readout=
         program_config=_short_cfg(h, wqkv, rows, ttnn.float32),
         memory_config=ttnn.L1_MEMORY_CONFIG,
     )
-    q, k, v = _split_heads(qkv, n_heads, n_kv_heads)
+    q_tiles = 1 if readout else tokens
+    if (
+        scale is None
+        and seq == tokens * 32
+        and cpp_pv_dec.enabled()
+        and cpp_scores_diag.supports(qkv, groups, n_heads, n_kv_heads, tokens, q_tiles)
+    ):
+        # A group of 32 samples leaves the mask only the diagonal of each score tile: the scores read q and k
+        # in place from the projection and keep those (tt/cpp_scores_diag), the softmax runs on them alone
+        # (tt/cpp_softmax_diag) and the P@V rebuilds the weight tiles, reading V in place -- bit for bit the
+        # head split, score matmul, cpp_softmax and cpp_pv_dec below.
+        raw = cpp_scores_diag.apply(qkv, groups, n_heads, n_kv_heads, tokens, q_tiles)
+        pk = cpp_softmax_diag.apply(raw)
+        ttnn.deallocate(raw)
+        merged = cpp_pv_dec.apply_diag(
+            pk,
+            qkv,
+            groups,
+            n_heads,
+            n_kv_heads,
+            tokens,
+            q_tiles,
+            cpp_scores_diag.PACK,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+        ttnn.deallocate(pk)
+        return _down_2d(
+            merged,
+            wo,
+            dtype=ttnn.float32,
+            compute_kernel_config=_TALL_COMPUTE,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+    q, k, v = _split_heads(ttnn.reshape(qkv, [groups, 1, seq, int(qkv.shape[-1])]), n_heads, n_kv_heads)
     head_dim = int(q.shape[-1])
-    # After the last block only token 0 is read out, so only its queries (the first R = rows /
-    # tokens rows; token t lives in rows t*R..) go through the scores, softmax, context and o_proj.
-    # Every token's k/v is still needed.
-    q_rows = rows // tokens if readout else rows
+    # After the last block only token 0 is read out, so only its queries (each group's first seq / tokens
+    # rows) go through the scores, softmax, context and o_proj. Every token's k/v is still needed.
+    q_rows = seq // tokens if readout else seq
     if readout:
-        q = ttnn.slice(q, [0, 0, 0, 0], [1, n_heads, q_rows, head_dim])
-    q = ttnn.reshape(q, [1, n_kv_heads, repeats * q_rows, head_dim])
+        q = ttnn.slice(q, [0, 0, 0, 0], [groups, n_heads, q_rows, head_dim])
+    q = ttnn.reshape(q, [groups, n_kv_heads, repeats * q_rows, head_dim])
 
     q = q if scale is None else ttnn.multiply(q, scale)
-    # 3 tile rows a core (64 cores), not 2 (96): each (head, key block) is re-read by 8 M blocks
-    # instead of 12, a quarter fewer input tiles for the memory-bound scores.
-    # The float32 scores land in L1 (~43 KB a core) for the mask add alone, which writes DRAM as
-    # before and frees them, so nothing big holds L1 through the softmax and the FFN behind it.
+    # 3 tile rows a core (64 cores), not 2 (96): each (head, key block) is re-read by 4 M blocks
+    # instead of 6, a third fewer input tiles for the memory-bound scores.
+    # The float32 scores land in L1 for the softmax alone, which writes DRAM and frees them, so nothing
+    # big holds L1 through the softmax and the FFN behind it.
     raw = _bmm(q, k, per_core_m=3, transpose_b=True, dtype=ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG)
-    cmask = _compact_mask(h.device(), rows, tokens, repeats, q_rows)
+    cmask = _compact_mask(h.device(), seq, tokens, repeats, q_rows)
     if cpp_softmax.supports(raw, cmask):
         # The mask add and the whole softmax in ONE pass over the scores (tt/cpp_softmax): the same
         # float32 SFPU primitives in the same order as the five-op chain below, bit-identical.
@@ -608,19 +678,21 @@ def _compact_attention(h, wqkv, wo, n_heads, n_kv_heads, scale, tokens, readout=
         weights = ttnn.subtract(scores, ttnn.max(scores, dim=-1, keepdim=True), activations=[ttnn.UnaryOpType.EXP])
         weights = ttnn.divide(weights, ttnn.sum(weights, dim=-1, keepdim=True))
 
-    # bf16 context: the head merge moves it and o_proj multicasts it whole; the scores and the
-    # softmax that produced it stay float32.
-    # 3 tile rows a core (64 cores), as the scores: each (head, V) block is re-read by 8 M blocks, not 12.
-    if q_rows == 64 and cpp_pv_dec.supports_rows(weights, v):
-        # The readout: the C++ P@V, one (kv head, query tile row) unit a core over 64 cores.
-        pv_out = cpp_pv_dec.apply(weights, v, rb=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    # float32 context, into L1: o_proj is its only reader.
+    if cpp_pv_dec.supports_rows(weights, v):
+        # The C++ P@V, one (group, kv head, query tile row) unit a core, each writing its context tiles
+        # straight to their place in the head-merged rows o_proj reads -- no head merge or reshard after it.
+        merged = cpp_pv_dec.apply(weights, v, rb=seq // 32, memory_config=ttnn.L1_MEMORY_CONFIG, merge_heads=repeats)
     else:
-        pv_out = _bmm(weights, v, per_core_m=3, dtype=ttnn.float32)
-    out = ttnn.reshape(pv_out, [1, n_heads, q_rows, head_dim])
-    # bf16 into L1: the residual add is its only reader, and fp32 in DRAM doubles the bytes it writes.
+        out = ttnn.reshape(_bmm(weights, v, per_core_m=3, dtype=ttnn.float32), [groups, n_heads, q_rows, head_dim])
+        if groups == 1:
+            merged = _concat_heads(out)
+        else:
+            merged = ttnn.experimental.nlp_concat_heads(out, memory_config=ttnn.L1_MEMORY_CONFIG)
+            merged = ttnn.reshape(merged, [1, 1, groups * q_rows, n_heads * head_dim])
     # o_proj is a short, wide-K linear like the FFN down: the full grid as a 2D multicast (`_down_2d`).
     return _down_2d(
-        _concat_heads(out),
+        merged,
         wo,
         dtype=ttnn.float32,
         compute_kernel_config=_TALL_COMPUTE,
@@ -710,7 +782,7 @@ def _compile_block(device, blk, mask):
         else:
             attn_out = _attention(xn, wqkv, wo, n_heads, n_kv_heads, None, mask)
         if tokens and readout:
-            h = ttnn.slice(h, [0, 0, 0, 0], [1, 1, int(h.shape[-2]) // tokens, int(h.shape[-1])])
+            h = _first_token(h, tokens)
         h = _residual_add(h, attn_out)
 
         hn = _block_norm(h, eps, norm_scale, ttnn.float32, memory_config=_FFN_IN_MEM if w13 is not None else None)
@@ -730,17 +802,20 @@ def _compile_block(device, blk, mask):
                     memory_config=ttnn.L1_MEMORY_CONFIG,
                 ),
             )
-        short = int(hn.shape[0]) * int(hn.shape[1]) * int(hn.shape[2]) < 128
+        rows = int(hn.shape[0]) * int(hn.shape[1]) * int(hn.shape[2])
+        short = rows < 128
         ckc = _READOUT_FFN_COMPUTE if short else _TALL_COMPUTE
+        # shard: the float32 hidden (w1 / w3 outputs, the gated product) in L1 while it fits (<= 256 rows: the
+        # frame's 192); `velocity`'s 16 tile-padded samples (512 rows, 19 MB each) clashed with the down
+        # projection's circular buffers there.
+        hid_mem = ttnn.L1_MEMORY_CONFIG if rows <= 256 else None
         gated = ttnn.multiply(
-            _lin(hn, w1, dtype=ttnn.float32, compute_kernel_config=ckc, memory_config=ttnn.L1_MEMORY_CONFIG),
-            _lin(hn, w3, dtype=ttnn.float32, compute_kernel_config=ckc, memory_config=ttnn.L1_MEMORY_CONFIG),
+            _lin(hn, w1, dtype=ttnn.float32, compute_kernel_config=ckc, memory_config=hid_mem),
+            _lin(hn, w3, dtype=ttnn.float32, compute_kernel_config=ckc, memory_config=hid_mem),
             input_tensor_a_activations=[ttnn.UnaryOpType.SILU],
-            # Consumed once, by the down projection: hand it over in L1, not through DRAM, and in
-            # bf16 -- the down projection multicasts all of it to every core, and its bf8_b weight
-            # already rounds coarser than a bf16 activation does.
+            # Consumed once, by the down projection: hand it over in L1 (while it fits), not through DRAM.
             dtype=ttnn.float32,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
+            memory_config=hid_mem,
         )
         return _residual_add(
             h,
@@ -821,7 +896,7 @@ def build(device, torch_module, batch=None):
         return _lin(t_emb, w_time, compute_kernel_config=_COMPUTE)
 
     def _compact_forward(llm_hidden, x_t, t, batch, cache=None, t_proj=None):
-        # Token t of every sample in rows t*batch.. -- no per-sample 29-row tile pad.
+        # Token t of every sample in its group's rows (`_compact_sequence`) -- no per-sample 29-row tile pad.
         # `llm_projection(llm_hidden)` and the semantic head read only `llm_hidden`, which is the
         # same at every Euler step of a frame: a caller-owned `cache` computes them once per frame.
         if cache is not None and "llm_proj" in cache:
@@ -839,14 +914,7 @@ def build(device, torch_module, batch=None):
         if t_proj is None:
             t_proj = _time_projection(t)
         x_in = ttnn.typecast(ttnn.reshape(x_t, [1, 1, batch, int(x_t.shape[-1])]), ttnn.float32)
-        h = ttnn.concat(
-            [
-                _lin(x_in, w_input, compute_kernel_config=_COMPUTE),
-                t_proj,
-                llm_proj,
-            ],
-            dim=2,
-        )
+        h = _compact_sequence([_lin(x_in, w_input, compute_kernel_config=_COMPUTE), t_proj, llm_proj])
         for i, block in enumerate(blocks):
             h = block(h, tokens=n_real_tokens, readout=i == len(blocks) - 1)
         # The norm is per row and only token 0 is read out, so normalise just those rows.

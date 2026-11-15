@@ -63,7 +63,7 @@ from __future__ import annotations
 import torch
 
 import ttnn
-from models.demos.voxtral_4b_tts_2603.tt import common, cpp_argmax
+from models.demos.voxtral_4b_tts_2603.tt import common, cpp_argmax, cpp_sqmean
 
 # One tile holds the whole sequence: 3 real tokens + 29 pad rows. (The stubs' head-batched `_bmm`
 # runs the 192-row scores (into L1 for the mask add) and P@V 3 tile rows a core; o_proj runs as a full-grid 2D multicast; the readout gate/up run HiFi2; mask add + softmax are one C++ pass; the readout P@V is C++; the argmax runs tt/cpp_argmax.)
@@ -248,13 +248,19 @@ def _rms_norm(x, gamma, eps, dtype=None, memory_config=None):
     stubs beside this file (`flow_matching_audio_transformer`, `acoustic_transformer_block`)
     already spell it out; this is the same four ops so the two bodies agree.
     """
+    whole = common.import_stub(_WHOLE_STUB)
     if isinstance(gamma, tuple):
         gamma, scaled = gamma
-        y = common.import_stub(_WHOLE_STUB)._sharded_rms_norm(x, eps, ttnn.float32, memory_config=memory_config)
+        y = whole._sharded_rms_norm(x, eps, ttnn.float32, memory_config=memory_config)
         if y is not None:
             return ttnn.multiply(y, scaled, dtype=dtype or ttnn.float32, memory_config=memory_config)
-    scale = ttnn.add(ttnn.mean(ttnn.square(x), dim=-1, keepdim=True), eps, activations=[ttnn.UnaryOpType.RSQRT])
-    return ttnn.multiply(ttnn.multiply(x, scale), gamma, dtype=dtype or ttnn.float32, memory_config=memory_config)
+    # The stubs' square-mean (tt/cpp_sqmean) and row scale (tt/cpp_bcast_mul): the stock ops' bits on more cores.
+    if cpp_sqmean.supports(x, site="acoustic"):
+        mean = cpp_sqmean.sq_mean(x)
+    else:
+        mean = ttnn.mean(ttnn.square(x), dim=-1, keepdim=True)
+    scale = ttnn.add(mean, eps, activations=[ttnn.UnaryOpType.RSQRT])
+    return ttnn.multiply(whole._scale_rows(x, scale), gamma, dtype=dtype or ttnn.float32, memory_config=memory_config)
 
 
 def _build_stub(name, device, torch_module, counter=None, **kwargs):
@@ -324,7 +330,7 @@ def _composed_block(device, torch_block, layer_id, counter):
         xn = _rms_norm(h, g_attn, eps, dtype=ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG)
         a = attn(xn, attn_mask=attn_mask, tokens=tokens, readout=readout)
         if tokens and readout:
-            h = ttnn.slice(h, [0, 0, 0, 0], [1, 1, int(h.shape[-2]) // tokens, int(h.shape[-1])])
+            h = common.import_stub(_WHOLE_STUB)._first_token(h, tokens)
         h = ttnn.add(h, a, memory_config=ttnn.L1_MEMORY_CONFIG)
         hn = _rms_norm(h, g_ffn, eps, dtype=ttnn.float32)
         return ttnn.add(h, ff(hn), memory_config=ttnn.L1_MEMORY_CONFIG)
@@ -589,7 +595,8 @@ class AcousticStage:
         return velocity, semantic
 
     def _part_body_compact(self, llm, x, t, rows, cache=None, t_proj=None):
-        """`_part_body` on the COMPACT layout: token k of every sample in rows k*rows.., no pad.
+        """`_part_body` on the COMPACT layout: every sample's 3 tokens in its group's rows
+        (the whole-section stub's `_compact_sequence`), no pad.
 
         Every linear, norm and eltwise in the blocks then runs on 3*rows real rows instead of
         32*rows, 29 of every 32 of which were padding. Needs `rows` to be tile-aligned.
@@ -615,13 +622,8 @@ class AcousticStage:
             t_emb = ttnn.reshape(p["time_embedding"](t), [1, 1, rows, self.dim])
             t_proj = _lin(t_emb, p["w_time"], compute_kernel_config=_COMPUTE)
         x_in = ttnn.typecast(ttnn.reshape(x, [1, 1, rows, self.n_acoustic]), ttnn.float32)
-        h = ttnn.concat(
-            [
-                _lin(x_in, p["w_input"], compute_kernel_config=_COMPUTE),
-                t_proj,
-                llm_proj,
-            ],
-            dim=2,
+        h = common.import_stub(_WHOLE_STUB)._compact_sequence(
+            [_lin(x_in, p["w_input"], compute_kernel_config=_COMPUTE), t_proj, llm_proj]
         )
         for i, block in enumerate(self.blocks[: self.n_layers]):
             # The last block computes only token 0's rows, the only ones read out below.
@@ -700,6 +702,9 @@ class AcousticStage:
         # CFG doubles the BATCH axis: [cond rows ; zero-conditioned rows].
         llm_cfg = ttnn.concat([llm_hidden, self._zeros(batch)], dim=0)
         one_minus = ttnn.subtract(self._ones(batch), alpha)
+        # Broadcast across the codebooks once a frame: every step's CFG multiplies are then plain eltwise.
+        alpha = ttnn.repeat(alpha, [1, self.n_acoustic])
+        one_minus = ttnn.repeat(one_minus, [1, self.n_acoustic])
         # Per-frame: the llm projection + semantic head, computed at step 0 and reused. Both bodies
         # spell them the same way, so the cache is shared across steps whichever body runs.
         cache = {}
