@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Native TTNN port of `mistral_decoder_layer` -- one text-backbone `MistralDecoderLayer`
+"""Native TTNN port of `layer` -- one text-backbone `MistralDecoderLayer`
 (`model.layers.0`).
 
     h = x + self_attn(input_layernorm(x));   out = h + mlp(post_attention_layernorm(h))
@@ -369,6 +369,16 @@ def _kept_rows_lin(x, w, full_rows, **kwargs):
     return ttnn.linear(x, w, **kwargs)
 
 
+# shard: a prefill's activations live in L1 up to this many rows -- the pipeline's 160-row prefix and 640-row tail,
+# and continuation's 32 x 32 batch-folded recompute. A taller batch-folded prefill (the 32 x 64 recompute) leaves its
+# pinned buffers low in the L1 banks, where the next matmul's circular buffers then clash with them: DRAM.
+_L1_PREFILL_ROWS = 1024
+
+
+def _prefill_mem(rows):
+    return ttnn.L1_MEMORY_CONFIG if rows <= _L1_PREFILL_ROWS else ttnn.DRAM_MEMORY_CONFIG
+
+
 def _merge_heads(a, w, out_dtype, compute):
     """`nlp_concat_heads` of the attention output `a` `[1, H, S, D]`, laid out for its o_proj `w`.
 
@@ -424,7 +434,23 @@ def _merge_heads(a, w, out_dtype, compute):
         out = ttnn.to_memory_config(merged, ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(merged)
         return out
-    return ttnn.experimental.nlp_concat_heads(a, memory_config=ttnn.L1_MEMORY_CONFIG)
+    merged_bytes = b * rows * n_heads * head_dim * (4 if a.dtype == ttnn.float32 else 2)
+    if merged_bytes <= (8 << 20):
+        return ttnn.experimental.nlp_concat_heads(a, memory_config=ttnn.L1_MEMORY_CONFIG)
+    # shard: a bigger batch-folded merge (the 32 x 64 recompute) goes to DRAM, a group of heads at a time. The
+    # interleaved merge's circular buffer holds two head-dim rows of EVERY head it merges (~512 KB a core for 32
+    # heads, whatever the rows), which clashed with an L1 buffer left low in the bank; 8 heads hold a quarter.
+    group = max(g for g in range(1, 9) if n_heads % g == 0)
+    parts = []
+    for h0 in range(0, n_heads, group):
+        part = ttnn.slice(a, [0, h0, 0, 0], [b, h0 + group, rows, head_dim], memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        parts.append(ttnn.experimental.nlp_concat_heads(part, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+        ttnn.deallocate(part)
+    ttnn.deallocate(a)
+    merged = ttnn.concat(parts, dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    for part in parts:
+        ttnn.deallocate(part)
+    return merged
 
 
 def _from_torch(t, device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
@@ -472,7 +498,7 @@ def _sq_mean(x):
         rows *= d
     # x^2 and its row means live in L1 -- the mean is a one-core-per-tile-row reduce, which reads x^2
     # back faster from L1 -- and x^2 is freed before any other op runs (~72 KB a core at 640 rows).
-    l1 = ttnn.L1_MEMORY_CONFIG
+    l1 = _prefill_mem(rows)
     # A one-tile-row (decode-step) mean takes the FPU reduce path (x^2 truncated to TF32 on the way in)
     # instead of the accurate SFPU one; the prefill's taller norms keep the accurate path.
     if rows > 32 and cpp_sqmean.supports(x):
@@ -623,9 +649,10 @@ def _rope_prefill(q, k, cos, sin, half):
         cos, sin = ttnn.typecast(cos, ttnn.bfloat16), ttnn.typecast(sin, ttnn.bfloat16)
     # SDPA is q's only reader and streams it chunk by chunk, so q lands in L1, and k does too
     # (interleaved, whatever layout the head split sliced it in).
+    mem = _prefill_mem(int(q.shape[0]) * int(q.shape[-2]))
     return (
-        ttnn.experimental.rotary_embedding(_rope_rows_sharded(q), cos, sin, memory_config=ttnn.L1_MEMORY_CONFIG),
-        ttnn.experimental.rotary_embedding(_rope_rows_sharded(k), cos, sin, memory_config=ttnn.L1_MEMORY_CONFIG),
+        ttnn.experimental.rotary_embedding(_rope_rows_sharded(q), cos, sin, memory_config=mem),
+        ttnn.experimental.rotary_embedding(_rope_rows_sharded(k), cos, sin, memory_config=mem),
     )
 
 
@@ -736,16 +763,17 @@ def _split_heads(qkv, n_heads, n_kv_heads, rope=False):
     With `rope` (the fused RoPE reads q and k next) a tall q and k are sliced straight into
     `_rope_rows_cfg`'s height-sharded layout, so no separate reshard runs before the RoPE.
     """
+    l1 = _prefill_mem(int(qkv.shape[0]) * int(qkv.shape[-2]))
     heads = ttnn.experimental.nlp_create_qkv_heads(
         qkv,
         num_heads=n_heads + 2 * n_kv_heads,
         num_kv_heads=0,
         transpose_k_heads=False,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
+        memory_config=l1,
     )[0]
     b, _, s, d = (int(x) for x in heads.shape)
     # q and k are read once, by the RoPE ops right after, so they land in L1.
-    l1 = ttnn.L1_MEMORY_CONFIG
+    rope = rope and l1 == ttnn.L1_MEMORY_CONFIG
     q_mem = _rope_rows_cfg([b, n_heads, s, d], heads.device(), short=True) if rope else None
     k_mem = _rope_rows_cfg([b, n_kv_heads, s, d], heads.device(), short=True) if rope else None
     q = ttnn.slice(heads, [0, 0, 0, 0], [b, n_heads, s, d], memory_config=q_mem or l1)
@@ -865,6 +893,7 @@ def _prefill_sdpa(q, k, v, kv_cache, keep=None):
     # (check_mask_equiv.py: is_causal == additive-causal-mask at PCC 1.0, and an additive pad
     # mask == physically dropping those keys at PCC 1.0.)
     prefill_mask = kv_cache.get("prefill_mask") if kv_cache is not None else None
+    out_mem = _prefill_mem(int(q.shape[0]) * int(q.shape[-2]))
     if prefill_mask is not None:
         a = ttnn.transformer.scaled_dot_product_attention(
             q,
@@ -874,11 +903,11 @@ def _prefill_sdpa(q, k, v, kv_cache, keep=None):
             attn_mask=prefill_mask,
             scale=1.0,
             program_config=_sdpa_cfg(q),
-            memory_config=ttnn.L1_MEMORY_CONFIG,
+            memory_config=out_mem,
         )
     else:
         a = ttnn.transformer.scaled_dot_product_attention(
-            q, k, v, is_causal=True, scale=1.0, program_config=_sdpa_cfg(q), memory_config=ttnn.L1_MEMORY_CONFIG
+            q, k, v, is_causal=True, scale=1.0, program_config=_sdpa_cfg(q), memory_config=out_mem
         )
     if phase == "stash":
         kv_cache["prefix_kv"] = (k, v)
@@ -1181,7 +1210,7 @@ def _fused_swiglu(h, w_gu, w_ttl=None, memory_config=None, w_cpp=None):
     if cpp_swiglu_mm.supports(h, w_c, 18, int(grid.x)):
         # cpp: the same arithmetic tile for tile (the same K blocks, in the same order), the weight streamed by every core
         # instead of minimal_matmul's grid.x column readers; handed to `memory_config` by one copy.
-        gated = cpp_swiglu_mm.apply(h, w_c, 8 if wide else 4, 18, int(grid.x))
+        gated = cpp_swiglu_mm.apply(h, w_c, 8 if wide else 4, 18, int(grid.x), memory_config=_prefill_mem(rows))
         if memory_config is None or memory_config == gated.memory_config():
             return gated
         out = ttnn.to_memory_config(gated, memory_config)
@@ -1570,7 +1599,8 @@ def build(device, torch_module):
 
     def _prefill_attn(xn, position_embeddings, kv_cache, seq, trim=None):
         # The fused qkv's only reader is the head split right after: L1.
-        qkv = _lin(xn, wqkv, dtype=_SDPA_DTYPE, compute_kernel_config=_COMPUTE, memory_config=ttnn.L1_MEMORY_CONFIG)
+        act = _prefill_mem(int(xn.shape[0]) * int(xn.shape[1]) * int(xn.shape[2]))
+        qkv = _lin(xn, wqkv, dtype=_SDPA_DTYPE, compute_kernel_config=_COMPUTE, memory_config=act)
         q, k, v = _qkv_heads_rope(qkv, n_heads, n_kv_heads, position_embeddings, seq, head_dim, half)
         ttnn.deallocate(qkv)
         # The stack's last block reads only some rows (`trim`): their attention is all that runs.
@@ -1611,12 +1641,12 @@ def build(device, torch_module):
             wo,
             dtype=xn.dtype,
             compute_kernel_config=_COMPUTE,
-            memory_config=ttnn.L1_MEMORY_CONFIG,  # read once, by the residual add
+            memory_config=act,  # read once, by the residual add
         )
         ttnn.deallocate(merged)
         return out
 
-    def mistral_decoder_layer(
+    def layer(
         hidden_states,
         position_embeddings=None,
         kv_cache=None,
@@ -1626,6 +1656,7 @@ def build(device, torch_module):
         **kwargs,
     ):
         h, lead, seq, rank = _view4(hidden_states, dim)
+        act = ttnn.L1_MEMORY_CONFIG if decode else _prefill_mem(lead * seq)
 
         # A decode step's norm output (the qkv matmul's only input) is small: L1.
         xn = _rms_norm(
@@ -1633,7 +1664,7 @@ def build(device, torch_module):
             g_in,
             eps_in,
             dtype=None if decode else ttnn.bfloat16,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
+            memory_config=act,
         )
         if decode:
             attn_out = _decode_attn(xn, position_embeddings, kv_cache, position)
@@ -1645,7 +1676,7 @@ def build(device, torch_module):
         # The float32 residual stream lives in L1 between blocks -- the 160-row prefix's, the 640-row
         # tail's (~72 KB a core) and a decode step's: both adds write it there and both norms read
         # it from there instead of re-streaming it from DRAM.
-        resid = ttnn.L1_MEMORY_CONFIG
+        resid = act
         if trim is not None and not decode and int(attn_out.shape[-2]) != int(h.shape[-2]):
             # The attention ran on the kept rows only: the residual is trimmed to them first.
             kept = trim(h)
@@ -1674,7 +1705,7 @@ def build(device, torch_module):
             g_post,
             eps_post,
             dtype=None if decode else ttnn.bfloat8_b,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
+            memory_config=ttnn.L1_MEMORY_CONFIG if decode else act,
         )
         if decode:
             l1 = ttnn.L1_MEMORY_CONFIG  # gate / up / their product are each read once, right after
@@ -1709,11 +1740,15 @@ def build(device, torch_module):
             down = cpp_down_dec.apply(gated, w_down_cpp)  # the C++ decode down projection, every layer
         else:
             down = _down_short(
-                gated, w_down, dtype=down_dtype, compute_kernel_config=_COMPUTE, memory_config=ttnn.L1_MEMORY_CONFIG
+                gated,
+                w_down,
+                dtype=down_dtype,
+                compute_kernel_config=_COMPUTE,
+                memory_config=ttnn.L1_MEMORY_CONFIG if decode else act,
             )
         h = ttnn.add(h, down, memory_config=resid)
         ttnn.deallocate(gated)
 
         return h if trim is not None or kept_rows else _restore(h, lead, seq, rank, dim)
 
-    return mistral_decoder_layer
+    return layer

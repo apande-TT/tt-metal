@@ -431,6 +431,16 @@ def _ttl_swiglu_weights(gate, up, device):
     return tuple(_from_torch(w.contiguous(), device, dtype=ttnn.bfloat16) for w in (gate, up))
 
 
+# shard: a prefill's activations live in L1 up to this many rows -- the pipeline's 160-row prefix and 640-row tail,
+# and continuation's 32 x 32 batch-folded recompute. A taller batch-folded prefill (the 32 x 64 recompute) leaves its
+# pinned buffers low in the L1 banks, where the next matmul's circular buffers then clash with them: DRAM.
+_L1_PREFILL_ROWS = 1024
+
+
+def _prefill_mem(rows):
+    return ttnn.L1_MEMORY_CONFIG if rows <= _L1_PREFILL_ROWS else ttnn.DRAM_MEMORY_CONFIG
+
+
 def _fused_swiglu(h, w_gu, w_ttl=None):
     """Prefill `silu(h @ Wg) * (h @ Wu)` as ONE matmul: no gate/up tensors are written and there
     is no separate multiply pass over them."""
@@ -514,7 +524,7 @@ def build(device, torch_module):
             out = cpp_down_dec.apply(gated, w_down_cpp)  # the C++ decode down projection, every layer
         else:
             out = _down_short(
-                gated, w_down, dtype=x.dtype, compute_kernel_config=_COMPUTE, memory_config=ttnn.L1_MEMORY_CONFIG
+                gated, w_down, dtype=x.dtype, compute_kernel_config=_COMPUTE, memory_config=_prefill_mem(lead * seq)
             )
         ttnn.deallocate(gated)
         return _restore(out, lead, seq, rank, out_dim)

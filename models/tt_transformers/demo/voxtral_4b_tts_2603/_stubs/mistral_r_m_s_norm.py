@@ -76,8 +76,9 @@ def _sq_mean(x):
     for d in shape[:-1]:
         rows *= d
     # x^2 and its row means live in L1 -- the mean is a one-core-per-tile-row reduce, which reads x^2
-    # back faster from L1 -- and x^2 is freed before any other op runs (~72 KB a core at 640 rows).
-    l1 = ttnn.L1_MEMORY_CONFIG
+    # back faster from L1 -- and x^2 is freed before any other op runs (~72 KB a core at 640 rows). A taller
+    # batch-folded prefill than continuation's 1024 rows keeps them in DRAM, as the layer stubs do its activations.
+    l1 = ttnn.L1_MEMORY_CONFIG if rows <= 1024 else ttnn.DRAM_MEMORY_CONFIG
     # A one-tile-row (decode-step) mean takes the FPU reduce path (x^2 truncated to TF32 on the way in)
     # instead of the accurate SFPU one; the prefill's taller norms keep the accurate path.
     if rows > 32 and cpp_sqmean.supports(x):

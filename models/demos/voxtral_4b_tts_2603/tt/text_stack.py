@@ -159,6 +159,15 @@ def _resid_memory(h):
     return ttnn.L1_MEMORY_CONFIG if rows <= 640 else None
 
 
+def _norm_memory(h):
+    """L1 for a composed block's norm outputs up to the stubs' prefill limit (continuation's 32 x 32 recompute);
+    a taller batch-folded prefill writes them to DRAM, as the stubs do its other activations."""
+    rows = 1
+    for d in list(h.shape)[:-1]:
+        rows *= int(d)
+    return ttnn.L1_MEMORY_CONFIG if rows <= 1024 else ttnn.DRAM_MEMORY_CONFIG
+
+
 def _stash_in_dram(block):
     """Move the prefix k/v a block stashed for the tail (`prefix_kv`) from L1 to DRAM."""
     kv = block.kv or {}
@@ -237,7 +246,7 @@ class TextBlock:
         xn = self.parts["norm_in"](
             hidden_states,
             dtype=None if decode else ttnn.bfloat16,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
+            memory_config=_norm_memory(hidden_states),
         )
         attn_out = self.parts["attention"](
             xn,
@@ -265,7 +274,7 @@ class TextBlock:
         hn = self.parts["norm_post"](
             h,
             dtype=None if decode else ttnn.bfloat8_b,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
+            memory_config=_norm_memory(h),
         )
         mlp_out = self.parts["mlp"](hn)
         ttnn.deallocate(hn)
@@ -662,7 +671,9 @@ class TextStack:
                 "row_first": row_first,
                 "row_own": row_own,
                 "bank_index": ttnn.from_torch(
-                    bank_index.reshape(batch * self.n_kv_heads, rows).to(torch.int32).contiguous(), dtype=ttnn.uint32, **rm
+                    bank_index.reshape(batch * self.n_kv_heads, rows).to(torch.int32).contiguous(),
+                    dtype=ttnn.uint32,
+                    **rm,
                 ),
                 "tail_fill": (
                     ttnn.from_torch(block.reshape(-1, 1).repeat(1, 16).contiguous(), dtype=ttnn.int32, **rm),
@@ -700,9 +711,24 @@ class TextStack:
         voices, offset = {}, 0
         for name, n in key:
             own = n + 3
-            voices[name] = {"index": len(voices), "n": n, "own": own, "first": start - own, "span": _tile_ceil(own), "offset": offset}
+            voices[name] = {
+                "index": len(voices),
+                "n": n,
+                "own": own,
+                "first": start - own,
+                "span": _tile_ceil(own),
+                "offset": offset,
+            }
             offset += voices[name]["span"]
-        self._bank = {"key": key, "voices": voices, "start": start, "joined": offset, "bos": None, "embeddings": dict(bank), "device": None}
+        self._bank = {
+            "key": key,
+            "voices": voices,
+            "start": start,
+            "joined": offset,
+            "bos": None,
+            "embeddings": dict(bank),
+            "device": None,
+        }
         return self._bank
 
     def _bank_on_device(self, bank):
@@ -787,7 +813,9 @@ class TextStack:
                 # is gathered out of (`_fill_prefix_groups`).
                 n_kv, n_rows, width = (int(joined.shape[d]) for d in (1, 2, 3))
                 device[key + "_rows"].append(
-                    ttnn.reshape(ttnn.to_layout(joined, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram), [n_kv * n_rows, width])
+                    ttnn.reshape(
+                        ttnn.to_layout(joined, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram), [n_kv * n_rows, width]
+                    )
                 )
         bank["device"] = device
         return device
@@ -1242,7 +1270,10 @@ class TextStack:
         per_sample = ttnn.reshape(ttnn.to_layout(tail_out, ttnn.ROW_MAJOR_LAYOUT), [batch, 1, tail, self.hidden_size])
         ttnn.deallocate(tail_out)
         last = ttnn.to_layout(
-            ttnn.reshape(ttnn.slice(per_sample, [0, 0, tail - 1, 0], [batch, 1, tail, self.hidden_size]), [batch, self.hidden_size]),
+            ttnn.reshape(
+                ttnn.slice(per_sample, [0, 0, tail - 1, 0], [batch, 1, tail, self.hidden_size]),
+                [batch, self.hidden_size],
+            ),
             ttnn.TILE_LAYOUT,
         )
         # Each row's hidden state at [0, start): zeros under its front pad, then its voice's prefix.
@@ -1250,7 +1281,9 @@ class TextStack:
         for v, first in zip(multi["row_voice"], multi["row_first"]):
             own = bank_tt["heads"][v]
             if first:
-                pad = ttnn.zeros([1, 1, first, self.hidden_size], dtype=own.dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
+                pad = ttnn.zeros(
+                    [1, 1, first, self.hidden_size], dtype=own.dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device
+                )
                 own = ttnn.concat([pad, own], dim=2)
             heads.append(own)
         head = ttnn.concat(heads, dim=0)

@@ -265,6 +265,16 @@ def _lin(x, w, **kwargs):
     return ttnn.reshape(y, shape[:-1] + [int(y.shape[-1])])
 
 
+# shard: a prefill's activations live in L1 up to this many rows -- the pipeline's 160-row prefix and 640-row tail,
+# and continuation's 32 x 32 batch-folded recompute. A taller batch-folded prefill (the 32 x 64 recompute) leaves its
+# pinned buffers low in the L1 banks, where the next matmul's circular buffers then clash with them: DRAM.
+_L1_PREFILL_ROWS = 1024
+
+
+def _prefill_mem(rows):
+    return ttnn.L1_MEMORY_CONFIG if rows <= _L1_PREFILL_ROWS else ttnn.DRAM_MEMORY_CONFIG
+
+
 def _merge_heads(a, w, out_dtype, compute):
     """`nlp_concat_heads` of the attention output `a` `[1, H, S, D]`, laid out for its o_proj `w`.
 
@@ -320,7 +330,23 @@ def _merge_heads(a, w, out_dtype, compute):
         out = ttnn.to_memory_config(merged, ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(merged)
         return out
-    return ttnn.experimental.nlp_concat_heads(a, memory_config=ttnn.L1_MEMORY_CONFIG)
+    merged_bytes = b * rows * n_heads * head_dim * (4 if a.dtype == ttnn.float32 else 2)
+    if merged_bytes <= (8 << 20):
+        return ttnn.experimental.nlp_concat_heads(a, memory_config=ttnn.L1_MEMORY_CONFIG)
+    # shard: a bigger batch-folded merge (the 32 x 64 recompute) goes to DRAM, a group of heads at a time. The
+    # interleaved merge's circular buffer holds two head-dim rows of EVERY head it merges (~512 KB a core for 32
+    # heads, whatever the rows), which clashed with an L1 buffer left low in the bank; 8 heads hold a quarter.
+    group = max(g for g in range(1, 9) if n_heads % g == 0)
+    parts = []
+    for h0 in range(0, n_heads, group):
+        part = ttnn.slice(a, [0, h0, 0, 0], [b, h0 + group, rows, head_dim], memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        parts.append(ttnn.experimental.nlp_concat_heads(part, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+        ttnn.deallocate(part)
+    ttnn.deallocate(a)
+    merged = ttnn.concat(parts, dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    for part in parts:
+        ttnn.deallocate(part)
+    return merged
 
 
 def _from_torch(t, device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
@@ -460,9 +486,10 @@ def _rope_prefill(q, k, cos, sin, half):
         cos, sin = ttnn.typecast(cos, ttnn.bfloat16), ttnn.typecast(sin, ttnn.bfloat16)
     # SDPA is q's only reader and streams it chunk by chunk, so q lands in L1, and k does too
     # (interleaved, whatever layout the head split sliced it in).
+    mem = _prefill_mem(int(q.shape[0]) * int(q.shape[-2]))
     return (
-        ttnn.experimental.rotary_embedding(_rope_rows_sharded(q), cos, sin, memory_config=ttnn.L1_MEMORY_CONFIG),
-        ttnn.experimental.rotary_embedding(_rope_rows_sharded(k), cos, sin, memory_config=ttnn.L1_MEMORY_CONFIG),
+        ttnn.experimental.rotary_embedding(_rope_rows_sharded(q), cos, sin, memory_config=mem),
+        ttnn.experimental.rotary_embedding(_rope_rows_sharded(k), cos, sin, memory_config=mem),
     )
 
 
@@ -573,16 +600,17 @@ def _split_heads(qkv, n_heads, n_kv_heads, rope=False):
     With `rope` (the fused RoPE reads q and k next) a tall q and k are sliced straight into
     `_rope_rows_cfg`'s height-sharded layout, so no separate reshard runs before the RoPE.
     """
+    l1 = _prefill_mem(int(qkv.shape[0]) * int(qkv.shape[-2]))
     heads = ttnn.experimental.nlp_create_qkv_heads(
         qkv,
         num_heads=n_heads + 2 * n_kv_heads,
         num_kv_heads=0,
         transpose_k_heads=False,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
+        memory_config=l1,
     )[0]
     b, _, s, d = (int(x) for x in heads.shape)
     # q and k are read once, by the RoPE ops right after, so they land in L1.
-    l1 = ttnn.L1_MEMORY_CONFIG
+    rope = rope and l1 == ttnn.L1_MEMORY_CONFIG
     q_mem = _rope_rows_cfg([b, n_heads, s, d], heads.device(), short=True) if rope else None
     k_mem = _rope_rows_cfg([b, n_kv_heads, s, d], heads.device(), short=True) if rope else None
     q = ttnn.slice(heads, [0, 0, 0, 0], [b, n_heads, s, d], memory_config=q_mem or l1)
@@ -690,6 +718,7 @@ def _prefill_sdpa(q, k, v, kv_cache):
     # (check_mask_equiv.py: is_causal == additive-causal-mask at PCC 1.0, and an additive pad
     # mask == physically dropping those keys at PCC 1.0.)
     prefill_mask = kv_cache.get("prefill_mask") if kv_cache is not None else None
+    out_mem = _prefill_mem(int(q.shape[0]) * int(q.shape[-2]))
     if prefill_mask is not None:
         a = ttnn.transformer.scaled_dot_product_attention(
             q,
@@ -699,11 +728,11 @@ def _prefill_sdpa(q, k, v, kv_cache):
             attn_mask=prefill_mask,
             scale=1.0,
             program_config=_sdpa_cfg(q),
-            memory_config=ttnn.L1_MEMORY_CONFIG,
+            memory_config=out_mem,
         )
     else:
         a = ttnn.transformer.scaled_dot_product_attention(
-            q, k, v, is_causal=True, scale=1.0, program_config=_sdpa_cfg(q), memory_config=ttnn.L1_MEMORY_CONFIG
+            q, k, v, is_causal=True, scale=1.0, program_config=_sdpa_cfg(q), memory_config=out_mem
         )
     if phase == "stash":
         kv_cache["prefix_kv"] = (k, v)
@@ -1288,7 +1317,8 @@ def build(device, torch_module):
         x, lead, seq, rank = _view4(hidden_states, dim)
 
         # The fused qkv's only reader is the head split right after: L1.
-        qkv = _lin(x, wqkv, dtype=_SDPA_DTYPE, compute_kernel_config=_COMPUTE, memory_config=ttnn.L1_MEMORY_CONFIG)
+        act = _prefill_mem(lead * seq)
+        qkv = _lin(x, wqkv, dtype=_SDPA_DTYPE, compute_kernel_config=_COMPUTE, memory_config=act)
         q, k, v = _qkv_heads_rope(qkv, n_heads, n_kv_heads, position_embeddings, seq, head_dim, half)
         ttnn.deallocate(qkv)
 
@@ -1304,7 +1334,7 @@ def build(device, torch_module):
             wo,
             dtype=hidden_states.dtype,
             compute_kernel_config=_COMPUTE,
-            memory_config=ttnn.L1_MEMORY_CONFIG,  # read once, by the residual add
+            memory_config=act,  # read once, by the residual add
         )
         ttnn.deallocate(merged)
         return _restore(out, lead, seq, rank, out_dim)
