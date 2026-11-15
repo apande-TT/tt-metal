@@ -432,6 +432,11 @@ class TtQwenImageEditPipeline:
             _te_attention,
             "INPUT_LANES1",
             True,
+        ), self._hook(
+            # (and without the lo limb, as the denoiser's: the input rounded to bf16, one product per weight)
+            _te_attention,
+            "INPUT_DROP_LO",
+            True,
         ):
             return self.text_encoder.encode_text(up.te, image_embeds)
 
