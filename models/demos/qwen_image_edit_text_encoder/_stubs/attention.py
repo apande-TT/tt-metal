@@ -509,13 +509,20 @@ def _divisors(n):
     return [d for d in range(1, n + 1) if n % d == 0]
 
 
-def _block_config(x, w):
+def _block_config(x, w, lofi=False):
     """2-D multicast with the output block / subblock picked per shape: every core re-receives its in0
     rows once per output-block column pass and its in1 columns once per output-block row pass, so the
     pick minimises that per-core traffic divided by sqrt(subblock tiles) (subblocks up to 4 tiles with
     the fp32 dest), with the output block within _OUT_BLOCK_TILES. Per-core M/N are rounded up to even
     tile counts so a 2-wide subblock always exists (ttnn's own pick for the LM MLP, per_core_N=19, is
-    stuck at 1x1). None when the shapes are not tile aligned or M is a single tile row."""
+    stuck at 1x1). None when the shapes are not tile aligned or M is a single tile row.
+
+    lofi: the config of a LoFi product, its subblock both ways >= 2 tiles wherever the per-core block has one. A
+    Wormhole LoFi matmul whose subblock is 1 tile on a side clears the source register it is done with inside its
+    MOP's last MVMUL (the high-fidelity MOPs, and every 2-D subblock, clear it with a separate SETRWC /
+    CLEARDVALID), and that leaves the core's source-register handshake out of step at random: measured at a
+    1024 x 1024 area, the LM MLP down's LoFi lower-limb product (4 x 1 subblocks) left cores on which the next
+    one-tile op never finished. The subblock only groups output tiles: the product is bit-identical."""
     grid = LINEAR_CORE_GRID
     xs, ws = [int(d) for d in x.shape], [int(d) for d in w.shape]
     m = math.prod(xs[:-1])
@@ -527,15 +534,17 @@ def _block_config(x, w):
     # the grid rows idle (the LM MLP down on its 8 suffix tile rows: 32 of 64 cores)
     even = lambda v: v + (v % 2) if v > 1 else v  # noqa: E731
     per_m, per_n = even(-(-m_t // rows)), even(-(-n_t // cols))
+    blocks = [(h, w_) for h in _divisors(per_m) for w_ in _divisors(per_n) if h * w_ <= _OUT_BLOCK_TILES]
+
+    def subblocks(out_h, out_w):
+        return [(sh, sw) for sh in _divisors(out_h) for sw in _divisors(out_w) if sh * sw <= 4]
+
+    two_d = lofi and any(min(s) >= 2 for b in blocks for s in subblocks(*b))
     best = None
-    for out_h in _divisors(per_m):
-        for out_w in _divisors(per_n):
-            if out_h * out_w > _OUT_BLOCK_TILES:
-                continue
-            sub = max(
-                ((sh, sw) for sh in _divisors(out_h) for sw in _divisors(out_w) if sh * sw <= 4),
-                key=lambda t: (t[0] * t[1], t[1]),
-            )
+    for out_h, out_w in blocks:
+        subs = [s for s in subblocks(out_h, out_w) if min(s) >= 2 or not two_d]
+        if subs:
+            sub = max(subs, key=lambda t: (t[0] * t[1], t[1]))
             traffic = per_m * (per_n // out_w) + per_n * (per_m // out_h)
             score = traffic / math.sqrt(sub[0] * sub[1])
             if best is None or score < best[0]:
@@ -677,7 +686,10 @@ def split_linear(
         for i, part in enumerate(parts if y is None else ()):
             c = cfg if i == 0 or (lo_fidelity or LO_FIDELITY) is None else _lo_config(lo_fidelity)
             mem = dict(memory_config=ttnn.L1_MEMORY_CONFIG) if l1 else {}
-            t = ttnn.linear(part, w, compute_kernel_config=c, dtype=ttnn.float32, **kw, **mem)
+            pk = kw
+            if pc is not None and c.math_fidelity == ttnn.MathFidelity.LoFi:
+                pk = dict(program_config=_block_config(x, w, lofi=True))  # 2-D subblocks (see _block_config)
+            t = ttnn.linear(part, w, compute_kernel_config=c, dtype=ttnn.float32, **pk, **mem)
             if y is None:
                 y = t
             else:

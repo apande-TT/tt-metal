@@ -34,6 +34,7 @@ import math
 import os
 import sys
 import time
+from types import SimpleNamespace
 
 import torch
 
@@ -418,6 +419,8 @@ class QwenImageEditTT:
             "vae_decode": self.vae.decoder.up_blocks,
         }
         self._ts = {}  # per-stage resident trace inputs, keyed by stage name
+        self._ts_stage = None  # the stage whose trace step ran last (_trace_state)
+        self._trace_p = self._trace_p_key = None  # the trace inputs' PreparedInputs (_trace_prepared)
         self.trace_denoise = True  # replay one captured scheduler step for steps 1..N-1 (see _denoise_loop)
         # the prompt embeddings' txt_norm + txt_in run once per request, not in every step's cond / uncond pass
         self.hoist_txt = True
@@ -689,12 +692,44 @@ class QwenImageEditTT:
             self._trace_enc = encode_inputs(self.cfg)
         return self._trace_enc
 
+    def _trace_state(self, stage):
+        """`stage`'s resident trace inputs. Every stage's setup runs before any stage is timed, and the stages are
+        timed in PIPELINE_STAGES order, each trace released before the next: so the first step of a stage drops the
+        inputs of the stages before it and the VAE halo buffers they left (at 1024 they do not fit beside
+        vae_decode). The shared PreparedInputs stay while a stage still to run holds them, and are dropped once
+        none does (vae_decode keeps only its latents)."""
+        if self._ts_stage != stage:
+            self._ts_stage = stage
+            for done in PIPELINE_STAGES[: PIPELINE_STAGES.index(stage)]:
+                self._ts.pop(done, None)
+            if not any(v is self._trace_p for st in self._ts.values() for v in st.values()):
+                self._trace_p = self._trace_p_key = None
+            self.vae.release_buffers()
+            gc.collect()
+        return self._ts[stage]
+
     def _trace_prepared(self, inputs):
         key = id(inputs)
-        if getattr(self, "_trace_p_key", None) != key:
+        if self._trace_p_key != key:
             self._trace_p = self.prepare(inputs)
             self._trace_p_key = key
         return self._trace_p
+
+    def _trace_dims(self):
+        """The host sizes the stages' item counts read off the trace inputs, kept apart from the device
+        PreparedInputs (which _trace_state drops once no stage still to run holds them)."""
+        if getattr(self, "_trace_dims_cache", None) is None:
+            p = self._trace_prepared(self._trace_inputs_common())
+            self._trace_dims_cache = SimpleNamespace(
+                B=p.B,
+                patches=p.te.vision_consts.s,
+                s_pad=p.te.s_pad,
+                len_cond=p.te.len_cond,
+                len_uncond=p.te.len_uncond,
+                S_lat=p.S_lat,
+                do_cfg=p.do_cfg,
+            )
+        return self._trace_dims_cache
 
     # ---- vision_encode
     def vision_encode_trace_inputs(self):
@@ -704,11 +739,11 @@ class QwenImageEditTT:
         self._ts["vision_encode"] = {"p": self._trace_prepared(inputs)}
 
     def vision_encode_trace_step(self):
-        return self.vision_encode(self._ts["vision_encode"]["p"])
+        return self.vision_encode(self._trace_state("vision_encode")["p"])
 
     def vision_encode_trace_items(self):
-        p = self._trace_prepared(self._trace_inputs_common())
-        return int(p.B * p.te.vision_consts.s)  # patches through the 32 vision blocks
+        d = self._trace_dims()
+        return int(d.B * d.patches)  # patches through the 32 vision blocks
 
     # ---- text_encode
     def text_encode_trace_inputs(self):
@@ -720,13 +755,13 @@ class QwenImageEditTT:
         self._ts["text_encode"] = {"p": p, "img": img}
 
     def text_encode_trace_step(self):
-        s = self._ts["text_encode"]
+        s = self._trace_state("text_encode")
         pe, neg = self.text_encode(s["p"], s["img"])
         return pe
 
     def text_encode_trace_items(self):
-        p = self._trace_prepared(self._trace_inputs_common())
-        return int(2 * p.B * p.te.s_pad)  # prompts + negatives, padded capacity, through 28 layers
+        d = self._trace_dims()
+        return int(2 * d.B * d.s_pad)  # prompts + negatives, padded capacity, through 28 layers
 
     # ---- vae_encode
     def vae_encode_trace_inputs(self):
@@ -737,10 +772,10 @@ class QwenImageEditTT:
         self._ts["vae_encode"] = {"p": self._trace_prepared(inputs)}
 
     def vae_encode_trace_step(self):
-        return self.vae_encode(self._ts["vae_encode"]["p"])
+        return self.vae_encode(self._trace_state("vae_encode")["p"])
 
     def vae_encode_trace_items(self):
-        return int(self._trace_prepared(self._trace_inputs_common()).B * self._vae_items("encode"))
+        return int(self._trace_dims().B * self._vae_items("encode"))
 
     # ---- denoise (one scheduler step: cond + uncond transformer, true CFG, Euler update)
     def denoise_trace_inputs(self):
@@ -764,7 +799,7 @@ class QwenImageEditTT:
         }
 
     def denoise_trace_step(self):
-        s = self._ts["denoise"]
+        s = self._trace_state("denoise")
         return self.denoise_step(
             s["p"], 0, s["latents"], s["img_lat"], s["pe"], s["neg"], s["rope_c"], s["rope_u"], t=s["t"], dt=s["dt"]
         )
@@ -777,10 +812,11 @@ class QwenImageEditTT:
         return int(EditConfig().num_inference_steps)
 
     def denoise_trace_items(self):
-        p = self._trace_prepared(self._trace_inputs_common())
-        lc, lu = p.te.len_cond, p.te.len_uncond
-        n_img = 2 * p.S_lat  # noise latent + condition latent tokens
-        return int(p.B * (n_img + lc) + (p.B * (n_img + lu) if p.do_cfg else 0))  # tokens through the 60 blocks
+        d = self._trace_dims()
+        n_img = 2 * d.S_lat  # noise latent + condition latent tokens
+        return int(
+            d.B * (n_img + d.len_cond) + (d.B * (n_img + d.len_uncond) if d.do_cfg else 0)
+        )  # tokens through the 60 blocks
 
     # ---- vae_decode
     def vae_decode_trace_inputs(self):
@@ -788,14 +824,16 @@ class QwenImageEditTT:
 
     def vae_decode_trace_setup(self, inputs):
         self.vae.release_after_stage = False
-        self._ts["vae_decode"] = {"p": self._trace_prepared(inputs)}
+        p = self._trace_prepared(inputs)
+        # only what the decode reads: the shared PreparedInputs (text masks, vision / VAE inputs) can then go
+        self._ts["vae_decode"] = {"latents": p.latents, "dims": SimpleNamespace(lat_h=p.lat_h, lat_w=p.lat_w)}
 
     def vae_decode_trace_step(self):
-        p = self._ts["vae_decode"]["p"]
-        return self.vae_decode(p, p.latents)
+        s = self._trace_state("vae_decode")
+        return self.vae_decode(s["dims"], s["latents"])
 
     def vae_decode_trace_items(self):
-        return int(self._trace_prepared(self._trace_inputs_common()).B * self._vae_items("decode"))
+        return int(self._trace_dims().B * self._vae_items("decode"))
 
     def _vae_items(self, which):
         """Per-image items for the conv VAE: FLOPs / (2 x params), i.e. the parameter-weighted mean
@@ -894,7 +932,7 @@ class QwenImageEditTT:
             gc.collect()
         self.vae.release_after_stage = True
         self.vae.release_buffers()
-        self._ts = {}
+        self._ts, self._ts_stage = {}, None
         return ok_all
 
     def host_op_selftest(self, p=None, num_steps=None, on_step=None):
