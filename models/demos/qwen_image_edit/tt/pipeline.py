@@ -437,6 +437,11 @@ class TtQwenImageEditPipeline:
             _te_attention,
             "INPUT_DROP_LO",
             True,
+        ), self._hook(
+            # (so o_proj's input is gathered as its lead limb alone: half the gather bytes)
+            _te_layer,
+            "LEAD_ONLY_GATHER",
+            True,
         ):
             return self.text_encoder.encode_text(up.te, image_embeds)
 

@@ -631,6 +631,18 @@ def _row_lane_masks(device, k, dtype):
     return _ROW_LANE_MASKS[key]
 
 
+def linear_reads_lead_only(x, ws):
+    """True when the exact (guarded-mode) linears of x by ws read x only through its bf16 lead limb: lanes and lo
+    limb both dropped (INPUT_LANES1 + INPUT_DROP_LO, unguarded) and x too small for the weight-lane path (which folds
+    the lo limb in)."""
+    if not (EXACT_MODE == "guarded" and INPUT_LANES1 and INPUT_DROP_LO and LINEAR_NO_GUARD):
+        return False
+    rows = 1
+    for d in list(x.padded_shape)[:-1]:
+        rows *= d
+    return not (WEIGHT_LANES and 2 * sum(w.shape[-1] for w in ws) <= rows)
+
+
 def _weight_lane_sums(lead, ws, lo=None, folded=None, bias=None):
     """[sum_r lead @ (w masked to lane r's rows) for w in ws] (the exact-lane sums), or None when the weights
     are not small beside the input. lo: the trailing limb to fold into the masked kernel (LANE_MASKED_LO); then
