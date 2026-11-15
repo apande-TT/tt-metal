@@ -413,6 +413,9 @@ QK_LANES4 = False
 QK_LANES1 = False
 # With it: drop this index of its trailing limb terms (2 limbs: 0 = a0 x b1, 1 = a1 x b0; None: keep all)
 QK1_DROP_REST = None
+# Optional kernel for _unguarded_qk1's product: QK_TTL(a [.., M, K], b [.., N, K], make_bt) -> float32 a @ b^T, or None
+# (ttnn); make_bt() gives b^T (formed once per attention), called only for a shape the kernel takes
+QK_TTL = None
 # the 3-limb transposed product's (QK^T's) limb terms (i, j) to leave out, e.g. ((1, 1),): one of the three order-2
 # terms (~2^-16 of the logits each), one 128-wide block less of the K-stacked product's K
 QK_DROP_TERMS = ()
@@ -1380,6 +1383,23 @@ def _unguarded_qk1(pa0, pb0, rest, keep):
     rest_b = [pb for _, pb in rest]
     kr2, kr2_kept = _b_side(keep, "kr_fold1", [pb0] + rest_b, lambda: ttnn.concat([pb0] + rest_b, dim=-1))
     xs2 = ttnn.concat([pa0] + [pa for pa, _ in rest], dim=-1)
+    if QK_TTL is not None:  # the product as one tt-lang pass against the keys' side transposed (once per attention)
+        held = []
+
+        def _krt():
+            krt, krt_kept = _b_side(keep, "kr_fold1_t", [kr2], lambda: ttnn.transpose(kr2, -2, -1))
+            if not krt_kept:
+                held.append(krt)
+            return krt
+
+        y = QK_TTL(xs2, kr2, _krt)
+        for t in held:
+            ttnn.deallocate(t)
+        if y is not None:
+            ttnn.deallocate(xs2)
+            if not kr2_kept:
+                ttnn.deallocate(kr2)
+            return y
     pc = None if BMM_CONFIG is None else BMM_CONFIG(xs2, kr2, True)
     y = ttnn.matmul(
         xs2,

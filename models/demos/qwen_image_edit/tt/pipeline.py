@@ -26,7 +26,7 @@ import torch
 
 import ttnn
 from models.demos.qwen_image_edit.tt import inputs as I
-from models.demos.qwen_image_edit.tt import lanes_ttl, round_ttl, square_ttl
+from models.demos.qwen_image_edit.tt import lanes_ttl, qk_ttl, round_ttl, square_ttl
 from models.demos.qwen_image_edit.tt.guard_kernel import (
     _col_masks,
     batched_matmul,
@@ -542,6 +542,9 @@ class TtQwenImageEditPipeline:
             # (the exact all-reduces' 4-device axis as all_to_all + 1/4-sized sum + all_gather: half the link bytes)
             # (and the 2-device axis reduced on that 1/4 slice before the one all_gather back)
             (_dit_ccl, "A2A_REDUCE", bool(self.sum_parts)),
+            # (the lanes-free K-stacked QK^T as one tt-lang pass at long key counts: full-K (7 x 3)-tile blocks, no float32
+            # partial spill)
+            (_te_attention, "QK_TTL", qk_ttl.qk if self.lane_split else None),
         )
         with contextlib.ExitStack() as stack:
             for module, name, fn in hooks:
