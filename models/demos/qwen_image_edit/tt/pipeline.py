@@ -134,6 +134,8 @@ CFG_BATCH_ACT_BYTES = 256 * 1024 * 1024
 JOINT_NORM_TABLE_BYTES = 192 * 1024 * 1024
 # L1 bytes per device the denoise's largest staged activation may take for its on/off L1 placements to stay on
 DENOISE_L1_STAGING_BYTES = 32 * 1024 * 1024
+# L1 bytes per device the exact QK^T's q / k limbs may take to stay in L1 when the denoise's other placements do not
+EXACT_QK_LIMBS_L1_BYTES = 64 * 1024 * 1024
 
 
 def _free(*tensors):
@@ -403,6 +405,7 @@ class QwenImageEditTT:
         # the denoise's on/off L1 placements as configured above: they are sized for the activations they were
         # measured on, so prepare() runs them from DRAM for a request whose activations exceed the staging budget
         self._denoise_l1_knobs = _l1_knobs(_tr_precise.__name__.rpartition(".")[0])
+        self._exact_qk_limbs_l1 = bool(_tr_precise.EXACT_QK_LIMBS_L1)  # as configured (prepare re-gates it by size)
         tcfg = hf_pipe.transformer.config
         self._inner_dim = tcfg.num_attention_heads * tcfg.attention_head_dim
         self._head_dim = tcfg.attention_head_dim
@@ -472,6 +475,17 @@ class QwenImageEditTT:
         # passes and every denoise activation halves)
         act = 2 * p.B_local * 2 * p.S_lat * self._inner_dim * 4
         p.cfg_batch = CFG_BATCH and act <= CFG_BATCH_ACT_BYTES
+        if not stage_l1:
+            # the exact QK^T's q / k bf16 limbs (4 x [rows, heads, txt + img, D]) stay in L1 on their own while they fit
+            # EXACT_QK_LIMBS_L1_BYTES, when the larger staged activations have gone to DRAM (~60 MB at 1024 x 1024)
+            from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _precise as _tr_precise
+
+            rows = (2 if p.cfg_batch and p.do_cfg else 1) * p.B_local
+            txt = max(n for n in (p.te.len_cond, p.te.len_uncond, 1) if n)
+            s = -(-txt // 32) * 32 + 2 * p.S_lat
+            heads = self._inner_dim // self._head_dim // self.tp
+            limbs = 4 * rows * heads * s * self._head_dim * 2
+            _tr_precise.EXACT_QK_LIMBS_L1 = self._exact_qk_limbs_l1 and limbs <= EXACT_QK_LIMBS_L1_BYTES
         # JOINT_HEADS while the blocks' joint-row (q, k) norm tables [1, 1, L + S, D] float32 (two per block per text
         # length the passes see) fit JOINT_NORM_TABLE_BYTES per device: ~43 MB at 256 x 256 (one batched length);
         # ~590 MB at 1024 x 1024, where the streams then take their heads / norms apart
