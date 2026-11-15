@@ -25,6 +25,7 @@ matches its own golden better than any other sample's golden.
 from __future__ import annotations
 
 import importlib
+import math
 import os
 
 import pytest
@@ -71,9 +72,18 @@ MESH_PARAMS = pytest.mark.parametrize(
 MESH = pytest.mark.parametrize("mesh_device", [P.MESH_SHAPE], indirect=True)
 
 
-def _config():
+def _config(batch=E2E_BATCH):
     steps = int(os.environ.get("QIE_STEPS", "50"))  # QwenImageEditPipeline default
-    return EditConfig(batch=E2E_BATCH, num_inference_steps=steps)
+    return EditConfig(batch=batch, num_inference_steps=steps)
+
+
+def _run_batch(b):
+    """The batch the pipeline runs for a requested b: the VAE splits the batch over the mesh rows and the denoise
+    over the columns, so the demo / perf test pad it to a multiple of lcm(rows, cols) (8 on the 8x4 Galaxy).
+    Prompts, seeds and images are prefix-stable (inputs.sample_*), so sample i of the padded run is sample i of the
+    golden's; only the first b samples are gated."""
+    m = math.lcm(*[int(d) for d in P.MESH_SHAPE])
+    return b + ((-b) % m)
 
 
 @pytest.fixture(scope="module")
@@ -99,12 +109,14 @@ def hf_pipe():
 @MESH
 def test_e2e_image_edit(golden, mesh_device, hf_pipe):
     cfg = _config()
+    run_cfg = _config(_run_batch(cfg.batch))  # the padded batch the mesh runs (== cfg when already a multiple)
 
-    pipe = P.build_pipeline(mesh_device, model=hf_pipe, cfg=cfg)
-    enc = pipe.encode(cfg)
+    pipe = P.build_pipeline(mesh_device, model=hf_pipe, cfg=run_cfg)
+    enc = pipe.encode(run_cfg)
     p = pipe.prepare(enc)
-    B = p.B  # the batch this test actually drives, read from the pipeline
-    assert B == cfg.batch == golden["image"].shape[0]
+    B = cfg.batch  # the samples this test gates: the first B of the p.B the pipeline drives
+    assert p.B == run_cfg.batch and B == golden["image"].shape[0]
+    assert enc.prompts[:B] == golden["prompts"] and list(enc.seeds[:B]) == list(golden["seeds"])
     print(batch_report_line(B), flush=True)
     print(f"[e2e] batch={B} steps={p.num_steps} size={enc.width}x{enc.height} cfg_scale={p.cfg_scale}", flush=True)
 
@@ -119,8 +131,8 @@ def test_e2e_image_edit(golden, mesh_device, hf_pipe):
         print(f"[e2e] scheduler step {i + 1}/{p.num_steps} done", flush=True)
 
     verdict, out = pipe.host_op_selftest(p, on_step=_report_step)
-    image = P.to_host(out).to(torch.float32)
-    latents = P.to_host(pipe.last_latents).to(torch.float32)
+    image = P.to_host(out).to(torch.float32)[:B]
+    latents = P.to_host(pipe.last_latents).to(torch.float32)[:B]
     ref = golden["image"].to(torch.float32)
 
     # ---- horizon: the whole schedule ran (no cap) ------------------------------------------------------

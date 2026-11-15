@@ -43,14 +43,18 @@ PERF_AREA = int(os.environ.get("TT_PERF_AREA", "256"))  # demo --area default
 PERF_CFG_SCALE = float(os.environ.get("TT_PERF_CFG_SCALE", "4.0"))
 PERF_NEGATIVE_PROMPT = " "
 
-from models.experimental.perf_automation.agent.perf_adapter import resolve_batch, resolve_mesh_shape  # noqa: E402
+from models.experimental.perf_automation.agent.perf_adapter import (  # noqa: E402
+    resolve_batch,
+    resolve_mesh_shape,
+    resolve_trace_region,
+)
 
 # the demo's open_mesh() opens the Galaxy as an 8x4 mesh (mesh.MESH_SHAPE)
 _MESH_SHAPE = resolve_mesh_shape(default_rows=MESH_SHAPE[0], default_cols=MESH_SHAPE[1])
 
 _PERF_TRACE = os.environ.get("TT_PERF_TRACE", "1") == "1"
 # the source sizes its trace region from the largest stage trace (denoise); keep that unless overridden
-_TRACE_REGION = int(os.environ.get("TT_PERF_TRACE_REGION") or DEVICE_PARAMS["trace_region_size"])
+_TRACE_REGION = resolve_trace_region(DEVICE_PARAMS["trace_region_size"])
 
 
 def _open_perf_mesh():

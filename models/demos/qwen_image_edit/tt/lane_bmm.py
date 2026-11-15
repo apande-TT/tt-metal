@@ -46,6 +46,25 @@ def _tile_of(unit, chunks, csize, n_t):
     return (unit // chunks) * n_t + (unit % chunks) * csize
 
 
+# split each output row block's N tiles into as many column chunks as keeps the per-core unit count even
+# (108 row blocks on 72 cores left half the cores with 2 units and half with 1)
+BALANCED_CHUNKS = True
+
+
+def _balanced_chunks(rows, n_t, cores_n, n_copies):
+    """Column chunks per row block minimising the busiest core's work: ceil(units / cores) units of csize
+    output tiles (each ~1.5 * n_copies tile products: 3 limb terms x 8 lanes x Kt) plus the unit's n_copies
+    lane copies."""
+    best, best_cost = 1, None
+    for ch in range(1, n_t + 1):
+        csize = -(-n_t // ch)
+        ch_eff = -(-n_t // csize)
+        cost = -(-(rows * ch_eff) // cores_n) * (3 * csize + 2) * n_copies
+        if best_cost is None or cost < best_cost:
+            best, best_cost = ch_eff, cost
+    return best
+
+
 def fused_lane_bmm(pa, pb, lanes, transpose_b, mem):
     """pa, pb: (hi, lo) bf16 TILE limbs of a [..., M, K] and b [..., K, N] ([..., N, K] if transpose_b),
     same batch dims; lanes: lane id of each of a's K entries. -> float32 [..., M, N] in `mem`.
@@ -81,7 +100,7 @@ def lane_program(pa, pb, transpose_b, mem, diag_fn, n_diag, n_copies, compute_ke
     grid = device.compute_with_storage_grid_size()
     cores_n = grid.x * grid.y
     rows = batch * m_t
-    chunks = min(n_t, max(1, -(-cores_n // rows)))
+    chunks = _balanced_chunks(rows, n_t, cores_n, n_copies) if BALANCED_CHUNKS else min(n_t, max(1, -(-cores_n // rows)))
     csize = -(-n_t // chunks)
     chunks = -(-n_t // csize)
     units = rows * chunks
