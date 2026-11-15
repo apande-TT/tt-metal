@@ -91,6 +91,12 @@ ROW_MOS_MARGIN = 1.25
 ROW_LENGTH_RATIO = 1.5  # a row may run at most this much longer than the golden's row ...
 ROW_LENGTH_SLACK = 8  # ... plus this many frames (0.64 s), so a short row is not held to the ratio alone
 
+# Streamed audio is the same codes through the codec over a window of the newest frames instead of the whole row,
+# so it differs from the waveform by the codec's rounding at another length alone. 2026-11-15, on random codes over
+# 256 frames: >= 0.99995 per row at 24 or more frames of context ahead of the audio kept, 0.998 at 8; streaming
+# keeps at least 40.
+STREAM_PCC_FLOOR = 0.9999
+
 # A reference decision is DECIDABLE when its own margin clears this many standard deviations of
 # the error the device's arithmetic puts on it; codes inside that band are ties and are counted,
 # not waved through.
@@ -222,6 +228,7 @@ def evidence(device, hf_model):
         torch.save({"tt": tt, "input_ids": input_ids, "x0": x0, "cfg_alpha": cfg_alpha}, dump)
     return {
         "pipe": pipe,
+        "voice": voice,
         "tt": tt,
         "hf": aligned,
         "free": free,
@@ -672,3 +679,41 @@ def test_gate3_e2e_pcc(evidence):
     assert (
         achieved_pcc >= PCC_TARGET
     ), f"Gate 3 FAILED: waveform PCC {achieved_pcc:.6f} < {PCC_TARGET} on sample {worst}"
+
+
+def test_streamed_audio_is_the_waveform(evidence):
+    """STREAMING (`on_audio`): the pieces handed out while the loop runs, put end to end, are the same call's
+    waveform up to the last piece on every row; each starts where the last stopped, and each row's end frame in
+    it is the one the call returns once that row has ended (-1 before)."""
+    pipe, batch = evidence["pipe"], evidence["batch"]
+    pieces, calls = [], []
+
+    def on_audio(piece, start_frame, end_frame, per_frame):
+        assert start_frame * per_frame == sum(int(p.shape[-1]) for p in pieces), "a piece does not continue the last"
+        pieces.append(piece)
+        calls.append((start_frame + int(piece.shape[-1]) // per_frame, list(end_frame)))
+
+    tt = pipe.run_text_to_speech(
+        input_ids=evidence["input_ids"],
+        x0=evidence["x0"],
+        cfg_alpha=evidence["cfg_alpha"],
+        max_frames=evidence["max_frames"],
+        voice=evidence["voice"],
+        on_audio=on_audio,
+    )
+    assert pieces, f"no piece was streamed over {tt['frames_decoded']} frames"
+    streamed = torch.cat(pieces, dim=-1)
+    whole = tt["waveform"][..., : int(streamed.shape[-1])]
+    assert streamed.shape == whole.shape, f"streamed {tuple(streamed.shape)} runs past the waveform"
+    per_row = [common.pcc(streamed[i], whole[i]) for i in range(batch)]
+    worst = int(torch.tensor(per_row).argmin())
+    windowed = sum(n > pipeline.STREAM_WINDOW_FRAMES for n, _ in calls)
+    print(
+        f"\n{len(pieces)} pieces at frames {[n for n, _ in calls]} of {tt['frames_decoded']} ({windowed} off a "
+        f"{pipeline.STREAM_WINDOW_FRAMES}-frame window); per-row PCC to the waveform min={per_row[worst]:.7f} "
+        f"(row {worst}), max |diff| {float((streamed - whole).abs().max()):.2e}"
+    )
+    assert per_row[worst] >= STREAM_PCC_FLOOR, f"row {worst}: streamed audio PCC {per_row[worst]:.7f}"
+    for n, ends in calls:
+        expect = [e if 0 <= e < n else -1 for e in tt["end_frame"]]
+        assert ends == expect, f"end frames after {n} frames: {ends} streamed, {expect} from the call's result"

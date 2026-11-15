@@ -81,6 +81,16 @@ DEFAULT_VOCODE_CAPACITY = int(os.environ.get("VOXTRAL_TRACE_VOCODE_C", "32"))
 # output differs from the exact length's at bfloat16 rounding, equally close to the reference codec.
 VOCODE_BUCKET = 32
 
+# Streaming (`run_text_to_speech(on_audio=...)`): the codec is causal and looks back a bounded way (past 24 frames
+# of context its output matches a pass over the whole row to rounding), so the newest frames' audio comes off a
+# codec pass over the last STREAM_WINDOW_FRAMES alone, a bucket length warmed already, at the same cost however long
+# the row is. A piece goes out at each of STREAM_POINTS frames, then every STREAM_EVERY_FRAMES: a frame takes ~40 ms
+# for 80 ms of audio, so each piece outlasts the wait for the next and a client playing them as they come never
+# runs dry, and each piece's codec pass (~25 ms at 32 frames, ~50 ms at 64) is spread over more audio as it goes.
+STREAM_POINTS = (4, 8, 14, 24, 36)
+STREAM_EVERY_FRAMES = 24
+STREAM_WINDOW_FRAMES = 2 * VOCODE_BUCKET
+
 # Classifier-free guidance strength. `params.json` sets `p_uncond: 0.0` and ships no sampling
 # alpha, and the reference takes it as a per-batch `[B]` argument rather than reading a config
 # field, so the value is the caller's. 3.0 is this package's default and is applied IDENTICALLY to
@@ -116,6 +126,38 @@ class _FrameRows:
     def __getitem__(self, i):
         _, batch, width = self.shape
         return ttnn.reshape(ttnn.slice(self.block, [i, 0, 0], [i + 1, batch, width]), [batch, width])
+
+
+class _AudioStream:
+    """The frame loop's streaming hook: each call hands `on_audio` every row's waveform for the frames made since
+    the last call, the frame it starts at, and where each row ended (-1: still running).
+
+    The new audio comes off a codec pass over the last STREAM_WINDOW_FRAMES frames, and only it is read back. The
+    pass is queued after the frame's own work, so the readback is the only wait it adds; its tensors are freed
+    before the loop goes on, so no trace replayed later writes over a live one.
+    """
+
+    def __init__(self, pipe, batch, on_audio):
+        self.pipe, self.batch, self.on_audio = pipe, batch, on_audio
+        self.done = 0
+
+    def __call__(self, frames, finished_flag, live_frames):
+        n = len(frames)
+        start = max(0, n - STREAM_WINDOW_FRAMES)
+        framed = [ttnn.reshape(f, [self.batch, self.pipe.n_codebooks, 1]) for f in frames[start:]]
+        codes_all, waveform_tt = self.pipe._vocode_bucketed(framed)
+        per_frame = int(waveform_tt.shape[-1]) // int(codes_all.shape[-1])
+        new_tt = ttnn.slice(
+            waveform_tt, [0, 0, (self.done - start) * per_frame], [self.batch, 1, (n - start) * per_frame]
+        )
+        piece = ttnn.to_torch(new_tt).to(torch.float32)
+        for t in (new_tt, waveform_tt) + ((codes_all,) if len(framed) > 1 else ()):
+            ttnn.deallocate(t)
+        counts = ttnn.to_torch(live_frames).tolist()
+        flags = ttnn.to_torch(finished_flag).tolist()
+        end_frame = [int(round(c[0])) if f[0] > 0.5 else -1 for c, f in zip(counts, flags)]
+        first, self.done = self.done, n
+        self.on_audio(piece, first, end_frame, per_frame)
 
 
 def _buffer_like(like, device):
@@ -397,6 +439,7 @@ class VoxtralTTSPipeline:
         live_rows=None,
         warm_decode=False,
         warm_vocode=False,
+        on_audio=None,
     ):
         """THE REAL TASK: tokenized text -> a 24 kHz waveform, all on device.
 
@@ -416,6 +459,12 @@ class VoxtralTTSPipeline:
         later frames could reach, each kept as a trace when the loop is traced) and once with
         `warm_vocode` (the codec at every bucket length), so no request compiles a program or
         captures a trace; neither changes this call's result.
+
+        `on_audio(piece, start_frame, end_frame, per_frame)` streams the waveform while the loop runs:
+        at each of STREAM_POINTS frames and every STREAM_EVERY_FRAMES after, it gets every row's
+        waveform from `start_frame` (where the last call's stopped) to the newest frame (`[B, 1,
+        samples]` on the host) and each row's end frame (-1 while the row still runs). The result is
+        unchanged; only the codec passes are added.
         """
         if self.text is None or self.acoustic is None or self.vocode is None:
             raise RuntimeError("pipeline was built without the text_to_speech head")
@@ -486,10 +535,13 @@ class VoxtralTTSPipeline:
 
         traced = self.trace_loop and not collect and self._loop_traceable(batch, live_rows)
         filled = self.text.filled
+        stream = None if on_audio is None else _AudioStream(self, batch, on_audio)
         try:
             if traced:
                 self.text.pin_prefix()
-            loop = self._frame_loop(llm_hidden, x0_tt, cfg_tt, prompt_len, max_frames, live_rows, collect, traced)
+            loop = self._frame_loop(
+                llm_hidden, x0_tt, cfg_tt, prompt_len, max_frames, live_rows, collect, traced, stream=stream
+            )
         except Exception as err:  # noqa: BLE001 - the eager loop below is the same computation
             if not traced:
                 raise
@@ -498,7 +550,9 @@ class VoxtralTTSPipeline:
             self.release_traces()
             self.trace_loop = False
             self.text.filled = filled
-            loop = self._frame_loop(llm_hidden, x0_tt, cfg_tt, prompt_len, max_frames, live_rows, collect, False)
+            loop = self._frame_loop(
+                llm_hidden, x0_tt, cfg_tt, prompt_len, max_frames, live_rows, collect, False, stream=stream
+            )
         frames, diagnostics, finished_flag, live_frames, position, stop_reason = loop
 
         if warm_decode:
@@ -665,9 +719,10 @@ class VoxtralTTSPipeline:
 
         return keep
 
-    def _frame_loop(self, llm_hidden, x0_tt, cfg_tt, prompt_len, max_frames, live_rows, collect, traced):
+    def _frame_loop(self, llm_hidden, x0_tt, cfg_tt, prompt_len, max_frames, live_rows, collect, traced, stream=None):
         """The audio frames, from the prefill's hidden state until every row stopped or `max_frames`:
-        `(frames, diagnostics, finished_flag, live_frames, position, stop_reason)`.
+        `(frames, diagnostics, finished_flag, live_frames, position, stop_reason)`. `stream(frames,
+        finished_flag, live_frames)` runs once the frames reach each streaming point.
 
         THE LOOP REPLAYS TRACES when `traced`. Dispatched op by op, a frame costs the host ~65 ms for
         the device's ~37 ms; replayed, it costs the device's. Every tensor one part of a frame hands
@@ -796,6 +851,11 @@ class VoxtralTTSPipeline:
                     break
                 if last:
                     break
+                n = len(frames)
+                if stream is not None and (
+                    n in STREAM_POINTS or (n > STREAM_POINTS[-1] and (n - STREAM_POINTS[-1]) % STREAM_EVERY_FRAMES == 0)
+                ):
+                    stream(frames, finished_flag, live_frames)
                 position += 1
         finally:
             if traced:

@@ -23,8 +23,14 @@ every length before the server answers, and every other prompt layout and the vo
 first requests, after which no request compiles; SIGTERM finishes the running batch, fails the
 queued ones and closes the device.
 
+STREAMING, as vLLM-Omni serves it: `"stream": true` with `"response_format": "pcm"` returns raw 16-bit
+mono PCM at 24 kHz in HTTP chunks while the batch runs (the pipeline's `on_audio`), a request's chunks
+in order, ending as soon as the request's own rows have ended. Without `stream` the response is the
+whole clip, as WAV (the default) or raw PCM.
+
     TT_METAL_HOME=... python -m models.demos.voxtral_4b_tts_2603.serve_tts --port 20000
     curl -s -X POST localhost:20000/v1/audio/speech -d '{"input":"Hello from Tenstorrent."}' -o out.wav
+    curl -sN -X POST localhost:20000/v1/audio/speech -d '{"input":"Hello.","stream":true,"response_format":"pcm"}' -o out.pcm
 """
 
 from __future__ import annotations
@@ -34,6 +40,7 @@ import collections
 import functools
 import io
 import json
+import queue
 import signal
 import threading
 import time
@@ -41,13 +48,13 @@ import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import torch
-import ttnn
 
+import ttnn
 from models.demos.voxtral_4b_tts_2603.tt import common, pipeline
 
-# How `tt serve` starts this server (tt_hw_planner publish-hf packages it as tt-model's http-server kind):
-# the command with {host}/{port} placeholders, the log line printed once it serves, the device mesh it
-# opens (device 0 only) and the packages it needs.
+# How `tt serve` starts this server (the package declares it as tt-model's http-server kind): the command
+# with {host}/{port} placeholders, the log line printed once it serves, the device mesh it opens (device 0
+# only) and the packages it needs.
 SERVING_HTTP_COMMAND = [
     "python",
     "-m",
@@ -69,6 +76,7 @@ WIDTH = 18  # the tuned body width (SPEECH_TEXTS); every chunk is padded to this
 WARMUP_TEXT = "Hello from Tenstorrent."
 WARMUP_FRAMES = 2  # frames a warm-up batch after the first runs: the prefill and one decode step
 GATHER_S = 0.3  # how long an idle device waits for more requests to share a batch
+RESPONSE_FORMATS = ("wav", "pcm")  # a streamed response is always pcm
 
 
 def _init(device_id: int = 0) -> None:
@@ -88,7 +96,9 @@ def _init(device_id: int = 0) -> None:
     tok = common.load_tokenizer(common.HF_MODEL_ID)
     # A filler body for the dummy rows that pad a partial batch up to 32 (its output is discarded).
     filler = tok.encode("Yes.", bos=False)[:WIDTH] or [0]
-    _STATE.update(hf=hf, max_frames=mf, device=dev, tok=tok, filler=filler, pipe=None, sr=None, voices=servable_voices())
+    _STATE.update(
+        hf=hf, max_frames=mf, device=dev, tok=tok, filler=filler, pipe=None, sr=None, voices=servable_voices()
+    )
 
 
 def servable_voices() -> list:
@@ -111,15 +121,19 @@ def _pipe():
     return _STATE["pipe"]
 
 
+def _pcm_bytes(samples) -> bytes:
+    """16-bit little-endian mono PCM."""
+    clipped = torch.clamp(torch.as_tensor(samples).reshape(-1).float(), -1.0, 1.0)
+    return (clipped * 32767.0).to(torch.int16).numpy().tobytes()
+
+
 def _wav_bytes(samples, sr) -> bytes:
-    clipped = torch.clamp(samples.reshape(-1), -1.0, 1.0)
-    pcm = (clipped * 32767.0).to(torch.int16).numpy().tobytes()
     buf = io.BytesIO()
     with wave.open(buf, "wb") as h:
         h.setnchannels(1)
         h.setsampwidth(2)
         h.setframerate(int(sr))
-        h.writeframes(pcm)
+        h.writeframes(_pcm_bytes(samples))
     return buf.getvalue()
 
 
@@ -182,10 +196,11 @@ def _warm_voice_ids():
         pipe.text.warm_voice_ids(pipe.prepare_prompt(input_ids), v)
 
 
-def _run_batch(bodies, voices, max_frames=None, **warm):
+def _run_batch(bodies, voices, max_frames=None, on_audio=None, **warm):
     """ONE batch-32 forward over up to BATCH bodies, `voices[i]` speaking `bodies[i]`; one waveform
     per body, in order. Rows of one voice take the tuned shared-prefix path; mixed voices share the
-    forward too, against the voice bank (`stage_voices`). `warm` passes warm-up flags to the pipeline."""
+    forward too, against the voice bank (`stage_voices`). `on_audio` streams the rows (the pipeline's);
+    `warm` passes warm-up flags to the pipeline."""
     nreal = len(bodies)
     input_ids, pad_mask, v = _stage(bodies, voices)
     result = _pipe().run_text_to_speech(
@@ -194,6 +209,7 @@ def _run_batch(bodies, voices, max_frames=None, **warm):
         voice=v,
         pad_mask=pad_mask,
         live_rows=nreal,
+        on_audio=on_audio,
         **warm,
     )
     _STATE["sr"] = result["sampling_rate"]
@@ -201,14 +217,44 @@ def _run_batch(bodies, voices, max_frames=None, **warm):
 
 
 class _Request:
-    """One /v1/audio/speech request: its chunks, the waveforms filled in as batches finish."""
+    """One /v1/audio/speech request: its chunks, the waveforms filled in as batches finish. A streaming
+    request also queues its PCM (`pieces`) as it is made, its chunks in order, then `None`."""
 
-    def __init__(self, bodies, voice):
+    def __init__(self, bodies, voice, stream=False):
         self.bodies, self.voice = bodies, voice
         self.waves = [None] * len(bodies)
         self.left = len(bodies)
         self.error = None
         self.done = threading.Event()
+        self.pieces = queue.Queue() if stream else None
+        self._heard = [0] * len(bodies)  # each chunk's samples so far
+        self._new = [[] for _ in bodies]  # each chunk's PCM not queued yet (a chunk waits for the ones before it)
+        self._ended = [False] * len(bodies)
+        self._at = 0  # the chunk being streamed
+
+    def audio(self, i, samples, at, ended) -> None:
+        """Chunk `i`'s samples from sample `at` on (to its end once `ended`): queue what is new, in chunk order.
+        Called by the batcher thread only."""
+        if self.pieces is None or self._at >= len(self.bodies):
+            return
+        if at <= self._heard[i] < at + len(samples):
+            self._new[i].append(_pcm_bytes(samples[self._heard[i] - at :]))
+            self._heard[i] = at + len(samples)
+        self._ended[i] = self._ended[i] or ended
+        while self._at < len(self.bodies):
+            for piece in self._new[self._at]:
+                self.pieces.put(piece)
+            self._new[self._at] = []
+            if not self._ended[self._at]:
+                return
+            self._at += 1
+        self.pieces.put(None)
+
+    def finish(self) -> None:
+        """The last chunk is in (or the request failed): end the stream if it is still open."""
+        if self.pieces is not None and self._at < len(self.bodies):
+            self._at = len(self.bodies)
+            self.pieces.put(None)
 
 
 class _Batcher:
@@ -229,8 +275,8 @@ class _Batcher:
             self._closing = True
             self._cv.notify_all()
 
-    def submit(self, bodies, voice) -> _Request:
-        req = _Request(bodies, voice)
+    def submit(self, bodies, voice, stream=False) -> _Request:
+        req = _Request(bodies, voice, stream=stream)
         with self._cv:
             self._queue.extend((req, i) for i in range(len(bodies)))
             self._cv.notify()
@@ -272,6 +318,7 @@ class _Batcher:
                 req.error = req.error or RuntimeError("the server is stopping")
                 req.left -= 1
                 if req.left == 0:
+                    req.finish()
                     req.done.set()
             if _STATE.get("device") is not None:
                 ttnn.close_device(_STATE.pop("device"))
@@ -286,10 +333,17 @@ class _Batcher:
             if not picked:
                 warmups.popleft()()
                 if not warmups:
-                    print(f"[serve_tts] background warm-up done in {time.time() - t0:.1f}s: every voice ready", flush=True)
+                    print(
+                        f"[serve_tts] background warm-up done in {time.time() - t0:.1f}s: every voice ready", flush=True
+                    )
                 continue
+            streamed = any(req.pieces is not None for req, _ in picked)
             try:
-                waves = _run_batch([req.bodies[i] for req, i in picked], [req.voice for req, _ in picked])
+                waves = _run_batch(
+                    [req.bodies[i] for req, i in picked],
+                    [req.voice for req, _ in picked],
+                    on_audio=functools.partial(_stream_rows, picked) if streamed else None,
+                )
             except Exception as e:  # noqa: BLE001
                 import traceback
 
@@ -300,21 +354,38 @@ class _Batcher:
             for (req, i), w in zip(picked, waves):
                 req.waves[i] = w
                 req.error = req.error or error
+                if w is not None:
+                    req.audio(i, w.reshape(-1), 0, ended=True)
                 req.left -= 1
                 if req.left == 0:
+                    req.finish()
                     req.done.set()
 
 
-def _synthesize(text: str, voice: str) -> bytes:
+def _stream_rows(picked, piece, start_frame, end_frame, per_frame) -> None:
+    """The pipeline's `on_audio` for one batch: each streaming request's new rows, a row cut at its own end."""
+    for row, (req, i) in enumerate(picked):
+        if req.pieces is not None:
+            end = end_frame[row]
+            samples = piece[row].reshape(-1)
+            if end >= 0:
+                samples = samples[: max(0, end - start_frame) * per_frame]
+            req.audio(i, samples, start_frame * per_frame, ended=end >= 0)
+
+
+def _synthesize(text: str, voice: str):
+    """The whole clip's samples."""
     req = _STATE["batcher"].submit(_chunk_bodies(text), voice)
     req.done.wait()
     if req.error is not None:
         raise req.error
-    samples = torch.cat([torch.as_tensor(w).reshape(-1).float() for w in req.waves]) if req.waves else torch.zeros(1)
-    return _wav_bytes(samples, _STATE["sr"] or 24000)
+    return torch.cat([torch.as_tensor(w).reshape(-1).float() for w in req.waves]) if req.waves else torch.zeros(1)
 
 
 class _Handler(BaseHTTPRequestHandler):
+    # HTTP/1.1, for the chunked transfer a streamed response is sent with; every other response has a Content-Length.
+    protocol_version = "HTTP/1.1"
+
     def _json(self, code: int, obj) -> None:
         b = json.dumps(obj).encode()
         self.send_response(code)
@@ -333,6 +404,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         if self.path.rstrip("/") != "/v1/audio/speech":
+            self.close_connection = True  # its body is never read
             self._json(404, {"error": "only POST /v1/audio/speech is supported"})
             return
         try:
@@ -340,23 +412,59 @@ class _Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) or b"{}")
             text = (body.get("input") or body.get("text") or "").strip()
             voice = body.get("voice") or common.DEFAULT_VOICE
+            stream = bool(body.get("stream"))
+            fmt = str(body.get("response_format") or ("pcm" if stream else "wav")).lower()
             if not text:
                 self._json(400, {"error": "missing 'input'"})
                 return
             if voice not in _STATE["voices"]:
                 self._json(400, {"error": f"voice {voice!r} is not served; use one of {_STATE['voices']}"})
                 return
-            wav = _synthesize(text, voice)
+            if fmt not in RESPONSE_FORMATS:
+                self._json(
+                    400, {"error": f"response_format {fmt!r} is not served; use one of {list(RESPONSE_FORMATS)}"}
+                )
+                return
+            if stream and (fmt != "pcm" or str(body.get("stream_format") or "audio") != "audio"):
+                self._json(400, {"error": "a streamed response is raw audio: use response_format 'pcm'"})
+                return
+        except Exception as e:  # noqa: BLE001
+            self._json(400, {"error": f"bad request: {e}"})
+            return
+        if stream:
+            self._stream(text, voice)
+            return
+        try:
+            samples = _synthesize(text, voice)
+            data = _wav_bytes(samples, _STATE["sr"] or 24000) if fmt == "wav" else _pcm_bytes(samples)
             self.send_response(200)
-            self.send_header("Content-Type", "audio/wav")
-            self.send_header("Content-Length", str(len(wav)))
+            self.send_header("Content-Type", "audio/wav" if fmt == "wav" else "audio/pcm")
+            self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(wav)
+            self.wfile.write(data)
         except Exception as e:  # noqa: BLE001
             import traceback
 
             traceback.print_exc()
             self._json(500, {"error": str(e)})
+
+    def _stream(self, text: str, voice: str) -> None:
+        """The request's PCM in HTTP chunks as the batch makes it; a failure mid-stream ends it early."""
+        req = _STATE["batcher"].submit(_chunk_bodies(text), voice, stream=True)
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/pcm")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        try:
+            while (piece := req.pieces.get()) is not None:
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece))
+                self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n")
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        if req.error is not None:
+            print(f"[serve_tts] a streamed request failed: {req.error}", flush=True)
+            self.close_connection = True
 
     def log_message(self, *a) -> None:  # quiet
         pass
