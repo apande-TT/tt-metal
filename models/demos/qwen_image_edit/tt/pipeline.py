@@ -507,6 +507,8 @@ class TtQwenImageEditPipeline:
             (_te_attention, "INPUT_LANES4", True),
             # (and the lead limb as ONE plain product, no exact lanes: [lead; lo] stacked, 2 row blocks, not 5 -- as the QK^T)
             (_te_attention, "INPUT_LANES1", True),
+            # (and without the lo limb: the linears' input rounded to bf16, one product per weight)
+            (_te_attention, "INPUT_DROP_LO", True),
             # (formed directly as 4 by one tt-lang pass, not as 8 + their pairwise sums, and without the negation)
             (_te_attention, "LANE_SPLIT", lanes_ttl.lanes4 if self.lane_split else None),
             # (and the 4 lanes + the lo limb stacked along M: one product per weight, its row blocks summed in one pass)

@@ -603,6 +603,8 @@ INPUT_LANES4 = False
 # The unguarded linears' lead limb as ONE plain product, no exact lanes (with INPUT_LANES_MSTACK: [lead; lo] stacked
 # along M, 2 row blocks instead of 5) -- the QK^T's QK_LANES1 for the linears
 INPUT_LANES1 = False
+# ... and without the lo limb's product: the input rounded to bf16 against the weight, ONE product per weight
+INPUT_DROP_LO = False
 # Optional slab sum for the input-side lanes stacked along M with the lo limb: INPUT_LANES_MSTACK(y [n, rows, N], n)
 # -> the left-to-right float32 sum of the n row blocks (the C++ sum_parts), or None (the per-lane products)
 INPUT_LANES_MSTACK = None
@@ -777,6 +779,11 @@ def _guarded_sums(mms, parts, b_norms, lo_mms=None, nn_mms=None, ws=None, bias=N
             st_fused = LANES4_MSTACK(lead, parts[1])
         if lanes1:
             lanes, neg_lead = [lead], None  # (the lead limb itself: owned by parts, never freed here)
+            if INPUT_DROP_LO and ws is not None and all(len(w.shape) == 2 for w in ws):
+                fid = INPUT_LANE_FIDELITY if INPUT_LANE_FIDELITY is not None else DN_FIDELITY
+                exs = [_linear_mm(lead, w, fid)(lead) for w in ws]
+                folded[0] = True  # (lo @ w left out on purpose: not added below either)
+                lanes = []
         else:
             lanes, neg_lead = ([], None) if st_fused is not None else _lead_lanes(lead)
         if INPUT_LANES4 and LINEAR_NO_GUARD:
