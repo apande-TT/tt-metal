@@ -362,8 +362,12 @@ def build(device, torch_module):
         norm_mem = ttnn.DRAM_MEMORY_CONFIG if qk_l1 else None
         q = _lin(h, wq, compute_kernel_config=_COMPUTE, dtype=ttnn.float32, memory_config=qk_mem)
         k = _lin(h, wk, compute_kernel_config=_COMPUTE, dtype=ttnn.float32, memory_config=qk_mem)
-        # shard: a tall float32 v (<= 16 MB) stays in L1 for the band attention.
-        v_mem = ttnn.L1_MEMORY_CONFIG if qkv_mem is None and qk_rows * int(wv.shape[-1]) * 4 <= (16 << 20) else qkv_mem
+        # shard: a tall float32 v (<= 16 MB) stays in L1 for the band attention while q, k and v together stay within
+        # 32 MB; at 224 frames q and k in L1 (14 MB each) and v left the v projection's circular buffers too little room.
+        v_bytes = qk_rows * int(wv.shape[-1]) * 4
+        qk_bytes = qk_rows * (int(wq.shape[-1]) + int(wk.shape[-1])) * 4 if qk_l1 else 0
+        v_l1 = qkv_mem is None and v_bytes <= (16 << 20) and qk_bytes + v_bytes <= (32 << 20)
+        v_mem = ttnn.L1_MEMORY_CONFIG if v_l1 else qkv_mem
         v = _lin(h, wv, compute_kernel_config=_COMPUTE, dtype=ttnn.float32, memory_config=v_mem)
         if qk_norm:
             # shard: with the fused norm q / k stay where the projections put them (L1 while they fit).
