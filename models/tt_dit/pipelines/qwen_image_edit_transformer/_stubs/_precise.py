@@ -277,6 +277,18 @@ def linear(x, w, bias=None, compute_kernel_config=None):
     return y
 
 
+def linear_rounds_input(x, w):
+    """True when linear(x, w) reads x only as bf16(x): the exact path with its input lanes and lo limb both dropped
+    (INPUT_LANES1 + INPUT_DROP_LO, unguarded) and an input too small for the weight-lane path (which keeps lo)."""
+    if EXACT_LINEAR is not True:
+        return False
+    from models.demos.qwen_image_edit_text_encoder._stubs import attention as _te_att
+
+    if not (_te_att.INPUT_LANES1 and _te_att.INPUT_DROP_LO and _te_att.LINEAR_NO_GUARD):
+        return False
+    return _weight_lane_chunk(x, [w]) is None
+
+
 def linears(x, ws, biases):
     """[linear(x, w, bias=b) for w, b in zip(ws, biases)] (the same values), the exact path's input-side work (limbs,
     norms, lanes) done once for all the weights (the text encoder's split_linears)."""
