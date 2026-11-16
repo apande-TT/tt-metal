@@ -415,6 +415,10 @@ def vote_tail(acc, bn, f0, e_neg, tol):
     return y
 
 
+# sum_parts' result L1-interleaved when it is at most this many bytes per chip (0: g's memory config)
+SUM_PARTS_L1_MAX_BYTES = 0
+
+
 def sum_parts(g, n):
     """((g[0] + g[1]) + g[2]) + ... for an interleaved float32 tile tensor g = [n, ...] (the TP all-reduce's
     gathered partials), in one pass: each slab is read at its page offset, with no slice copies, and added
@@ -430,9 +434,10 @@ def sum_parts(g, n):
     for d in ps[1:-2]:
         pages *= d
     pages *= (ps[-2] // TILE) * (ps[-1] // TILE)
-    y = ttnn.empty(
-        s[1:], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=g.device(), memory_config=g.memory_config()
-    )
+    mc = g.memory_config()
+    if SUM_PARTS_L1_MAX_BYTES and pages * _FP32_TILE_BYTES <= SUM_PARTS_L1_MAX_BYTES:
+        mc = ttnn.L1_MEMORY_CONFIG  # (the next op -- bias / residual add -- reads it straight back)
+    y = ttnn.empty(s[1:], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=g.device(), memory_config=mc)
     return ttnn.generic_op([g, y], _sum_blk_program(g, y, n, pages))
 
 

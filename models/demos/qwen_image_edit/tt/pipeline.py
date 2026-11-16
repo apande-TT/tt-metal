@@ -26,6 +26,7 @@ import torch
 
 import ttnn
 from models.demos.qwen_image_edit.tt import inputs as I
+from models.demos.qwen_image_edit.tt import guard_kernel as _guard_kernel
 from models.demos.qwen_image_edit.tt import lanes_ttl, qk_ttl, round_ttl, square_ttl
 from models.demos.qwen_image_edit.tt.guard_kernel import (
     _col_masks,
@@ -417,6 +418,11 @@ class TtQwenImageEditPipeline:
             "QK_LANES4",
             True,
         ), self._hook(
+            # (the all_to_all reduces' slice sums written to L1 when small: the residual add reads them back)
+            _guard_kernel,
+            "SUM_PARTS_L1_MAX_BYTES",
+            8 * 1024 * 1024,
+        ), self._hook(
             # (and the vision linears' lead limb as ONE plain product, as the LM's and the denoiser's -- in place of
             # their weight-side lanes too; with the tower's 3 limbs, lead, mid and lo as three dense products) ...
             _te_attention,
@@ -442,6 +448,11 @@ class TtQwenImageEditPipeline:
         with self._hook(
             _te_attention, "BMM_KERNEL", self.bmm_kernel
         ), self._fused_tail(), self._encoder_extras(), self._hook(
+            # (the all_to_all reduces' slice sums written to L1 when small, as the vision tower's)
+            _guard_kernel,
+            "SUM_PARTS_L1_MAX_BYTES",
+            8 * 1024 * 1024,
+        ), self._hook(
             _te_layer, "DOWN_LANE_FIDELITY", ttnn.MathFidelity.HiFi3
         ), self._hook(
             # (and the LM linears' lead limb as ONE plain product, as the denoiser's: [lead; lo], 2 row blocks, not 5)
@@ -571,6 +582,8 @@ class TtQwenImageEditPipeline:
             (_dit_precise, "QK_ROW_MAX", qk_ttl.take_row_max if self.lane_split else None),
             # (the out-projection's gathered input in L1 when small: the traced 512-row case)
             (_dit_ccl, "GATHER_L1_MAX_BYTES", 4 * 1024 * 1024),
+            # (and the all_to_all reduces' slice sums written to L1 when small, as the vision tower's)
+            (_guard_kernel, "SUM_PARTS_L1_MAX_BYTES", 8 * 1024 * 1024),
         )
         with contextlib.ExitStack() as stack:
             for module, name, fn in hooks:
