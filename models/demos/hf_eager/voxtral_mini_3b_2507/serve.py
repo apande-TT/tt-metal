@@ -18,7 +18,8 @@ order: the model decodes a single sequence. A transcript may run to 12.5 tokens 
 answer to `max_tokens` (default 512). The audio, the prompt and the output share the 32,768-token context:
 a prompt longer than it, or a transcript that does not fit in it, is answered with HTTP 400 (which limits
 a transcription to about 30 minutes of audio and a question to about 40). Warm-up requests compile the
-common prompt sizes before the server answers.
+common prompt sizes before the server answers; in a package, whose `kernels.zip` holds every program
+compiled (`tt/kernel_pack.py`), nothing is compiled.
 SIGTERM or Ctrl-C finishes the running request, fails the queued ones and closes the device (a
 second Ctrl-C stops at once).
 
@@ -39,9 +40,8 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import numpy as np
-
 import ttnn
+from models.demos.hf_eager.voxtral_mini_3b_2507.tt.kernel_pack import KernelPack
 from models.demos.hf_eager.voxtral_mini_3b_2507.tt.voxtral_mini import (
     L1_SMALL_SIZE,
     MAX_CONTEXT,
@@ -78,7 +78,6 @@ SERVING_HTTP_PACKAGES = [
 ]
 
 MODEL_ID = "mistralai/Voxtral-Mini-3B-2507"
-WARMUP_SECONDS = 2.0
 
 
 class _BadRequest(ValueError):
@@ -98,8 +97,9 @@ class _Worker:
     because tt-metal's chip lock is released at exit by whichever thread exits, and only the thread
     that took it (the one that opened the device) may release it."""
 
-    def __init__(self, device_id: int):
+    def __init__(self, device_id: int, kernels: KernelPack):
         self._device_id = device_id
+        self._kernels = kernels
         self._jobs = queue.Queue()
         self._closing = threading.Event()
 
@@ -126,17 +126,12 @@ class _Worker:
         model = None
         try:
             start = time.time()
-            model = VoxtralMini(device)
+            model = VoxtralMini(device, kernels=self._kernels)
             print(f"[voxtral-mini] model built in {time.time() - start:.1f}s", flush=True)
             if self._closing.is_set():
                 return
             start = time.time()
-            # The prefill compiles once per prompt bucket: warm the buckets of a transcription of up to
-            # 30 s, of a question about up to 30 s of audio, and of a short text chat.
-            silence = np.zeros(int(WARMUP_SECONDS * SAMPLE_RATE), dtype=np.float32)
-            model.transcribe(silence, "en", 4)
-            model.answer(silence, "What is the main message of this speech?", 2)
-            model.chat([{"role": "user", "content": [{"type": "text", "text": "Hello"}]}], 2)
+            model.warm_up()
             print(f"[voxtral-mini] warm-up done in {time.time() - start:.1f}s", flush=True)
             if self._closing.is_set():
                 return
@@ -341,8 +336,13 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--device-id", type=int, default=0)
     args = ap.parse_args(argv)
+    kernels = KernelPack()
+    if kernels:
+        start = time.time()
+        added = kernels.seed("base")
+        print(f"[voxtral-mini] unpacked {added} compiled programs in {time.time() - start:.1f}s", flush=True)
     print("[voxtral-mini] loading the model and opening the device (the first start converts the weights)", flush=True)
-    worker = _WORKER = _Worker(args.device_id)
+    worker = _WORKER = _Worker(args.device_id, kernels)
     # `tt model stop` / `docker stop` send SIGTERM, which the container's PID 1 would otherwise ignore
     # until it is killed, leaving the chip to be reset.
     signal.signal(signal.SIGTERM, lambda signum, frame: worker.stop())

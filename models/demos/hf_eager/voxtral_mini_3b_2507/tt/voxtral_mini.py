@@ -10,7 +10,8 @@ embeddings into the prompt at the audio placeholder tokens, runs the whole promp
 into a preallocated KV cache and decodes greedily, one token per step against the cache, until end of
 sequence. The decode step is captured as a trace on its first run and replayed for every later token.
 Prompts are padded to a multiple of PREFILL_BUCKET tokens, so the prefill's programs are compiled once
-per bucket rather than once per prompt length.
+per bucket rather than once per prompt length; a package ships them compiled for every bucket
+(`kernel_pack`).
 
 The same chain as `pipeline.VoxtralTTPipeline.run` (the components the PCC and e2e tests check), minus
 that pipeline's per-call weight upload and its in-line reference checks.
@@ -35,6 +36,7 @@ TRACE_REGION_SIZE = 64 << 20  # the captured decode step
 MAX_CONTEXT = 32768  # the model's context; the resident KV cache holds this many positions (3.8 GB)
 ANSWER_TOKENS = 512  # the default token limit of an answer (transcripts scale with the audio instead)
 PREFILL_BUCKET = 128  # divides MAX_CONTEXT, so a padded prompt still fits the cache
+WARMUP_SECONDS = 2.0  # the silence `warm_up` sends
 
 
 def load_audio(source) -> np.ndarray:
@@ -88,8 +90,11 @@ class Generation:
 
 
 class VoxtralMini:
-    def __init__(self, device, model=None, processor=None, max_context: int = MAX_CONTEXT):
+    def __init__(self, device, model=None, processor=None, max_context: int = MAX_CONTEXT, kernels=None):
+        """`kernels`: a `kernel_pack.KernelPack`, whose programs for a prompt size are unpacked before the
+        first prompt of that size."""
         self.device = device
+        self.kernels = kernels
         self.model = model if model is not None else P.load_hf_model()
         self.processor = processor if processor is not None else P.load_processor()
         self._pending = []
@@ -135,6 +140,15 @@ class VoxtralMini:
             return stub.build(self.device, module)
 
     # ---- requests ---- #
+    def warm_up(self):
+        """Run a transcription, a question and a chat on silence: compiles the programs of the prompt
+        buckets they fill (a transcription of up to 30 s, a question about it, a short chat) and captures
+        the decode trace."""
+        silence = np.zeros(int(WARMUP_SECONDS * SAMPLE_RATE), dtype=np.float32)
+        self.transcribe(silence, "en", 4)
+        self.answer(silence, "What is the main message of this speech?", 2)
+        self.chat([{"role": "user", "content": [{"type": "text", "text": "Hello"}]}], 2)
+
     def transcribe(
         self, audio: np.ndarray, language: str | None = "en", max_new_tokens: int | None = None
     ) -> Generation:
@@ -337,6 +351,8 @@ class VoxtralMini:
                 f"the prompt ({prompt} tokens, 375 per 30 s of audio) plus {max_new_tokens} new tokens "
                 f"exceeds the {self.max_context}-token context"
             )
+        if self.kernels:
+            self.kernels.seed(-(-prompt // PREFILL_BUCKET) * PREFILL_BUCKET)
         logits = self._prefill(self._prompt_embeds(input_ids, input_features), prompt)
         token = int(P._tt_to_torch(P.VoxtralTTPipeline._next_token_on_device(self.lm, logits)).reshape(-1)[0])
         del logits

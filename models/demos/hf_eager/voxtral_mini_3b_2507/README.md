@@ -24,8 +24,10 @@ transcript's language; `--repeat N` runs the request N times in one process. On 
 uses chip 0 alone.
 
 The first run downloads the checkpoint (9.4 GB), converts the weights to the device format and compiles the
-kernels. The converted weights are saved (5.6 GB, under `$TT_METAL_CACHE`, else `~/.cache/tt-metal-cache`), so
-later runs build the model in a few seconds.
+kernels; a prompt in a 128-token range not run before compiles that range's kernels (4 to 6 s). The converted
+weights (5.6 GB) and the kernels are saved under `$TT_METAL_CACHE`, else `~/.cache/tt-metal-cache`, so later
+runs build the model in a few seconds. A package ships the kernels of every range compiled: `tt/kernel_pack.py`
+builds its `kernels.zip`.
 
 ### Server
 
@@ -57,6 +59,7 @@ pytest models/demos/hf_eager/voxtral_mini_3b_2507/tests/pcc models/demos/hf_eage
 | --- | --- |
 | `tt/voxtral_mini.py` | The resident model: builds the components once, runs requests |
 | `tt/weight_cache.py` | On-disk cache of the converted weights |
+| `tt/kernel_pack.py` | Every program the server runs, compiled for a package (`kernels.zip`) |
 | `tt/pipeline.py` | The component chain the e2e test runs; model and processor loaders |
 | `_stubs/` | The TTNN implementation of each component |
 | `serve.py` | The OpenAI-compatible server |
