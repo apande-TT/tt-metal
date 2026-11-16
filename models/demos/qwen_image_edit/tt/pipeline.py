@@ -31,6 +31,7 @@ from models.demos.qwen_image_edit.tt import lanes_ttl, qk_ttl, round_ttl, square
 from models.demos.qwen_image_edit.tt.guard_kernel import (
     _col_masks,
     batched_matmul,
+    bias_resid_add,
     exp_split,
     guard_tail,
     guard_tail_norms,
@@ -54,6 +55,7 @@ from models.demos.qwen_image_edit.tt.text_encoder import TtQwenTextEncoder
 from models.demos.qwen_image_edit.tt.transformer import TtQwenImageTransformer
 from models.demos.qwen_image_edit.tt.vae import TtQwenVAE
 from models.demos.qwen_image_edit_text_encoder._stubs import attention as _te_attention
+from models.demos.qwen_image_edit_text_encoder._stubs import encoder_stack as _te_stack
 from models.demos.qwen_image_edit_text_encoder._stubs import layer as _te_layer
 from models.demos.qwen_image_edit_text_encoder._stubs import vision_transformer_pretrained_model as _vision_tower
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _ccl as _dit_ccl
@@ -422,6 +424,11 @@ class TtQwenImageEditPipeline:
             _guard_kernel,
             "SUM_PARTS_L1_MAX_BYTES",
             8 * 1024 * 1024,
+        ), self._hook(
+            # (and the MLP's bias + residual adds on that slice as one C++ pass, the bias row blocks kept in L1)
+            _te_stack,
+            "BIAS_RESID_ADD",
+            bias_resid_add if self.linear_kernel else None,
         ), self._hook(
             # (and the vision linears' lead limb as ONE plain product, as the LM's and the denoiser's -- in place of
             # their weight-side lanes too; with the tower's 3 limbs, lead, mid and lo as three dense products) ...

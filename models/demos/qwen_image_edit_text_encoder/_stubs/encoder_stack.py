@@ -59,6 +59,12 @@ def _fp32(t):
     return t if t.dtype == ttnn.float32 else ttnn.typecast(t, ttnn.float32)
 
 
+# Optional fused kernel for the scattered MLP's ((part + bias) + residual): BIAS_RESID_ADD(part, b_s, r_s, key) -> y_s
+# or None; b_s is None once the kernel has cached that key's bias
+BIAS_RESID_ADD = None
+_BIAS_SEEN = set()
+
+
 class TtRMSNorm:
     def __init__(self, device, torch_module, pair=None):
         """pair: a second norm module whose weight goes on mesh row 1 (row-staged layers)."""
@@ -195,17 +201,33 @@ class TtVisionMLP:
         if part is None:
             return None
         dim = len(shape) - 1
-        if self.b_down is not None:
-            b_s = ttnn.mesh_partition(ttnn.typecast(self.b_down, ttnn.float32), len(self.b_down.shape) - 1, 1)
-            t = ttnn.add(part, b_s)
-            ttnn.deallocate(part)
-            ttnn.deallocate(b_s)
-        else:
-            t = part
         r_s = ttnn.mesh_partition(resid, dim, 1)
-        y_s = ttnn.add(r_s, t)
-        ttnn.deallocate(r_s)
-        ttnn.deallocate(t)
+        y_s = None
+        if self.b_down is not None and BIAS_RESID_ADD is not None:  # ((part + bias) + residual) in one pass
+            b_s = (
+                None
+                if id(self) in _BIAS_SEEN
+                else ttnn.mesh_partition(ttnn.typecast(self.b_down, ttnn.float32), len(self.b_down.shape) - 1, 1)
+            )
+            y_s = BIAS_RESID_ADD(part, b_s, r_s, ("vision_mlp_down", id(self)))
+            if b_s is not None:
+                if y_s is not None:
+                    _BIAS_SEEN.add(id(self))
+                ttnn.deallocate(b_s)
+            if y_s is not None:
+                ttnn.deallocate(part)
+                ttnn.deallocate(r_s)
+        if y_s is None:
+            if self.b_down is not None:
+                b_s = ttnn.mesh_partition(ttnn.typecast(self.b_down, ttnn.float32), len(self.b_down.shape) - 1, 1)
+                t = ttnn.add(part, b_s)
+                ttnn.deallocate(part)
+                ttnn.deallocate(b_s)
+            else:
+                t = part
+            y_s = ttnn.add(r_s, t)
+            ttnn.deallocate(r_s)
+            ttnn.deallocate(t)
         y = ttnn.all_gather(y_s, dim=dim, cluster_axis=1, num_links=1, topology=ttnn.Topology.Linear)
         ttnn.deallocate(y_s)
         return y

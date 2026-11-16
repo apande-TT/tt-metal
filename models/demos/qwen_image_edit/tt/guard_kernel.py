@@ -525,6 +525,37 @@ def sum_list(ts):
     return y
 
 
+_BIAS_RB = {}
+
+
+def bias_resid_add(part, b_s, r_s, key):
+    """(part + bias) + r_s in one pass, bit-identical to ttnn.add(r_s, ttnn.add(part, b_s)): part, r_s same-shape
+    float32 tiles [.., M, C], b_s the float32 [1, C] bias slice. The bias as a [32, C] row block (every row the bias),
+    read at page i % (C / 32); built once per key and kept in L1 (no DRAM allocation after build). None if it does
+    not take the shapes (inputs left as they are, nothing consumed)."""
+    s = list(part.shape)
+    if len(s) < 2 or not _plain(part, s) or not _plain(r_s, s) or s[-1] % TILE or s[-2] % TILE:
+        return None
+    ct = s[-1] // TILE
+    rb = _BIAS_RB.get(key)
+    if rb is None:
+        b2 = ttnn.reshape(b_s, [1, s[-1]])
+        if b2.dtype != ttnn.float32:
+            b2 = ttnn.typecast(b2, ttnn.float32)
+        rb = ttnn.to_memory_config(ttnn.repeat(b2, (TILE, 1)), ttnn.L1_MEMORY_CONFIG)
+        _BIAS_RB[key] = rb
+    ps = list(part.padded_shape)
+    pages = 1
+    for d in ps[:-2]:
+        pages *= d
+    pages *= (ps[-2] // TILE) * ct
+    y = ttnn.empty(s, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=part.device())
+    ttnn.generic_op(
+        [part, rb, r_s, y], _program([part, rb, r_s], y, pages, compute=_SUM_COMPUTE, mods=[0, ct, 0], compute_args=[3])
+    )
+    return y
+
+
 _LC_READER = f"{_DIR}/lane_cols_reader.cpp"
 _LC_COMPUTE = f"{_DIR}/lane_cols_compute.cpp"
 
