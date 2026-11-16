@@ -88,10 +88,7 @@ class Generation:
 
 
 class VoxtralMini:
-    def __init__(self, device, model=None, processor=None, max_context: int = MAX_CONTEXT, defer_weights: bool = False):
-        """`defer_weights`: return before the weights that a first build packs in the background are on the
-        device, so that a warm-up can compile meanwhile; the model computes garbage until
-        `wait_for_weights()`."""
+    def __init__(self, device, model=None, processor=None, max_context: int = MAX_CONTEXT):
         self.device = device
         self.model = model if model is not None else P.load_hf_model()
         self.processor = processor if processor is not None else P.load_processor()
@@ -128,18 +125,14 @@ class VoxtralMini:
         self.eos_ids = set(eos) if isinstance(eos, (list, tuple)) else ({eos} if eos is not None else set())
         self.audio_token_id = cfg.audio_token_id
         self.audio_group = cfg.audio_config.intermediate_size  # 4 encoder frames per audio token
-        if not defer_weights:
-            self.wait_for_weights()
+        # Before any run, even a discarded warm-up: what a run leaves on the device (the decode trace, and
+        # the tensors allocated after it, which share its scratch space) depends on the tokens it generates.
+        fill(self._pending)
 
     def _build(self, name, module):
         stub = P._load_stub(name)
         with cached_weights(cache_dir(self.model, stub), self._pending):
             return stub.build(self.device, module)
-
-    def wait_for_weights(self):
-        """Write the weights that a first build packs in the background to the device; returns at once
-        when there are none."""
-        fill(self._pending)
 
     # ---- requests ---- #
     def transcribe(
