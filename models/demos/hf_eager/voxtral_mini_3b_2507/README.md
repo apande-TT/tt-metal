@@ -98,5 +98,7 @@ First token covers the encoder, the projector and the prompt; decode slows as th
 ## Limitations
 
 - One request at a time, greedy decoding; `temperature` and `top_p` are ignored and streaming is not supported.
-- Up to 32768 tokens of prompt and output: about 40 minutes of audio (375 tokens per 30 seconds).
+- The audio (375 tokens per 30 seconds), the prompt and the output share the 32768-token context: a transcription
+  takes up to about 30 minutes of audio and a question up to about 40. The server answers a request that does not
+  fit, or a transcript that fills the context, with HTTP 400.
 - Validated on Blackhole (p150) only.

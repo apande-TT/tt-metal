@@ -15,8 +15,10 @@ audio-input model answers:
 
 Decoding is greedy (temperature and top_p are ignored) and one request runs at a time, in arrival
 order: the model decodes a single sequence. A transcript may run to 12.5 tokens per second of audio; an
-answer to `max_tokens` (default 512). Warm-up requests compile the common prompt sizes before the
-server answers.
+answer to `max_tokens` (default 512). The audio, the prompt and the output share the 32,768-token context:
+a prompt longer than it, or a transcript that does not fit in it, is answered with HTTP 400 (which limits
+a transcription to about 30 minutes of audio and a question to about 40). Warm-up requests compile the
+common prompt sizes before the server answers.
 SIGTERM or Ctrl-C finishes the running request, fails the queued ones and closes the device (a
 second Ctrl-C stops at once).
 
@@ -42,6 +44,7 @@ import numpy as np
 import ttnn
 from models.demos.hf_eager.voxtral_mini_3b_2507.tt.voxtral_mini import (
     L1_SMALL_SIZE,
+    MAX_CONTEXT,
     SAMPLE_RATE,
     TRACE_REGION_SIZE,
     VoxtralMini,
@@ -145,9 +148,10 @@ class _Worker:
                 try:
                     job.value = job.fn(model)
                 except Exception as e:  # noqa: BLE001
-                    import traceback
+                    if not isinstance(e, ValueError):  # ValueError: a prompt longer than the context, answered 400
+                        import traceback
 
-                    traceback.print_exc()
+                        traceback.print_exc()
                     job.error = e
                 job.done.set()
         finally:
@@ -274,6 +278,11 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001
             raise _BadRequest(f"could not decode the audio file: {e}") from e
         out = _WORKER.submit(lambda m: m.transcribe(audio, language))
+        if not out.finished and out.prompt_tokens + len(out.tokens) >= MAX_CONTEXT:
+            raise _BadRequest(
+                f"the transcript did not fit in the {MAX_CONTEXT}-token context, which also holds the audio "
+                f"(375 tokens per 30 s): transcribe up to about 30 minutes of audio per request"
+            )
         if fmt == "text":
             self._send(200, out.text.encode(), "text/plain; charset=utf-8")
         else:
