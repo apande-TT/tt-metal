@@ -589,6 +589,8 @@ class TtQwenImageEditPipeline:
             (_dit_precise, "QK_ROW_MAX", qk_ttl.take_row_max if self.lane_split else None),
             # (the out-projection's gathered input in L1 when small: the traced 512-row case)
             (_dit_ccl, "GATHER_L1_MAX_BYTES", 4 * 1024 * 1024),
+            # (and the other gathers -- the all_reduce's final gather of the updated residual -- when <= 8 MB)
+            (_dit_ccl, "GATHER_ALL_L1_MAX_BYTES", 8 * 1024 * 1024),
             # (and the all_to_all reduces' slice sums written to L1 when small, as the vision tower's)
             (_guard_kernel, "SUM_PARTS_L1_MAX_BYTES", 8 * 1024 * 1024),
         )
