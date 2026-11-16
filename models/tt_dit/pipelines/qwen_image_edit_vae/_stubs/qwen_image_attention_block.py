@@ -28,6 +28,12 @@ _H_AXIS = 0
 _W_AXIS = 1
 
 
+# The QK^T's three bf16 limb terms (q hi.k hi + q hi.k lo + q lo.k hi) as ONE product over the K-concatenated limbs
+# ([q hi | q hi | q lo] @ [k hi | k lo | k hi]^T, summed in the float32 DST): one float32 score write per row chunk
+# instead of three plus two float32 adds, and k's limbs split once per attention instead of once per chunk
+QK_KCAT = True
+
+
 def _mesh_shape(device):
     try:
         shape = tuple(device.shape)
@@ -88,8 +94,26 @@ class TtQwenImageAttentionBlock(ResidentPort):
         # LATENT grid, and this block all-gathers it whatever the spatial partition is). A softmax row only
         # needs its own scores, so the attention runs in row chunks that hold _precise.CHUNK_ROWS_BYTES of
         # them, which at the gate's own area is one chunk: the single pass this block has always run.
+        kcat = None
+        if QK_KCAT:  # k's side of the three limb terms, [k hi | k lo | k hi], formed once for every row chunk
+            kh, kl = _precise.split_bf16(k)
+            kcat = ttnn.concat([kh, kl, kh], dim=-1)
+            ttnn.deallocate(kh)
+            ttnn.deallocate(kl)
+
+        def qk(qc):
+            if kcat is None:
+                return _precise.matmul_bt(qc, k)
+            qh, ql = _precise.split_bf16(qc)
+            qcat = ttnn.concat([qh, qh, ql], dim=-1)
+            ttnn.deallocate(qh)
+            ttnn.deallocate(ql)
+            s_ = ttnn.matmul(qcat, kcat, transpose_b=True, compute_kernel_config=self._cfg32, dtype=ttnn.float32)
+            ttnn.deallocate(qcat)
+            return s_
+
         def attend(qc):
-            sc = ttnn.multiply(_precise.matmul_bt(qc, k), 1.0 / float(C) ** 0.5)
+            sc = ttnn.multiply(qk(qc), 1.0 / float(C) ** 0.5)
             e = ttnn.exp(ttnn.subtract(sc, ttnn.max(sc, dim=-1, keepdim=True)))
             ttnn.deallocate(sc)
             prob = ttnn.divide(e, ttnn.sum(e, dim=-1, keepdim=True, compute_kernel_config=self._cfg32))
@@ -99,6 +123,8 @@ class TtQwenImageAttentionBlock(ResidentPort):
             return pv
 
         out = _precise.linear(_precise._row_chunked(attend, q, _precise.score_rows(n), dim=-2), w_proj, bias=b_proj)
+        if kcat is not None:
+            ttnn.deallocate(kcat)
         out = ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT)
         if padded_h > logical_h or (logical_w > 0 and padded_w > logical_w):
             o4 = ttnn.reshape(out, (B * T, H, W, C))

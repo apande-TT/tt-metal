@@ -61,6 +61,7 @@ from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import attention
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import encoder_stack as _dit_stack
 from models.tt_dit.pipelines.qwen_image_edit_vae._stubs import _batch_split as _vae_batch_split
 from models.tt_dit.pipelines.qwen_image_edit_vae._stubs import _resident as _vae_resident
+from models.tt_dit.pipelines.qwen_image_edit_vae._stubs import qwen_image_attention_block as _vae_attention
 
 # Stages from the HF reference (model_index.json): the Qwen2.5-VL text_encoder is a vision tower + an
 # LM, the vae encodes the condition image and decodes the result, and the transformer is the step the
@@ -415,6 +416,21 @@ class TtQwenImageEditPipeline:
             _te_attention,
             "QK_LANES4",
             True,
+        ), self._hook(
+            # (and the vision linears' lead limb as ONE plain product, as the LM's and the denoiser's -- in place of
+            # their weight-side lanes too; with the tower's 3 limbs, lead, mid and lo as three dense products) ...
+            _te_attention,
+            "INPUT_LANES1",
+            True,
+        ), self._hook(
+            _te_attention,
+            "PLAIN_OVER_WEIGHT_LANES",
+            True,
+        ), self._hook(
+            # (... except in the ill-conditioned blocks, which keep their lanes: the whole tower plain was PCC .989882)
+            _vision_tower,
+            "PLAIN_EXCLUDE_BLOCKS",
+            frozenset(),
         ):
             return self.text_encoder.encode_vision(up.te)
 
@@ -453,6 +469,11 @@ class TtQwenImageEditPipeline:
             _vae_resident, "ROUND_BF16", self.round_bf16
         ), self._hook(_vae_resident, "EXACT_NO_VOTE", True), self._hook(
             _te_attention, "LINEAR_KERNEL", self.linear_kernel
+        ), self._hook(
+            # (the mid-block attention's QK^T limb terms as one K-concatenated product; the stub's default too)
+            _vae_attention,
+            "QK_KCAT",
+            True,
         ), self._fused_tail(
             exact_only=True
         ):
@@ -640,6 +661,10 @@ class TtQwenImageEditPipeline:
             # (the decoded image's spatial mesh gathers with one image row per CCL page, not one 3-channel pixel)
             _vae_batch_split,
             "SPATIAL_WIDE_GATHER",
+            True,
+        ), self._hook(
+            _vae_attention,
+            "QK_KCAT",
             True,
         ), self._fused_tail(
             exact_only=True

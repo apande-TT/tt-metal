@@ -608,6 +608,8 @@ INPUT_LANES4 = False
 INPUT_LANES1 = False
 # ... and without the lo limb's product: the input rounded to bf16 against the weight, ONE product per weight
 INPUT_DROP_LO = False
+# With INPUT_LANES1: the plain product even where the weight-side lanes would apply (inputs >= 2x the weights' N)
+PLAIN_OVER_WEIGHT_LANES = False
 # Optional slab sum for the input-side lanes stacked along M with the lo limb: INPUT_LANES_MSTACK(y [n, rows, N], n)
 # -> the left-to-right float32 sum of the n row blocks (the C++ sum_parts), or None (the per-lane products)
 INPUT_LANES_MSTACK = None
@@ -640,6 +642,8 @@ def linear_reads_lead_only(x, ws):
     the lo limb in)."""
     if not (EXACT_MODE == "guarded" and INPUT_LANES1 and INPUT_DROP_LO and LINEAR_NO_GUARD):
         return False
+    if PLAIN_OVER_WEIGHT_LANES:
+        return True
     rows = 1
     for d in list(x.padded_shape)[:-1]:
         rows *= d
@@ -770,7 +774,8 @@ def _guarded_sums(mms, parts, b_norms, lo_mms=None, nn_mms=None, ws=None, bias=N
     folded = [False, False]
     fold_lo = LANE_MASKED_LO and LINEAR_NO_GUARD and len(parts) == 2
     fold_b = bias if (fold_lo and LANE_MASKED_BIAS and bias_folded is not None) else None
-    exs = _weight_lane_sums(lead, ws, parts[1] if fold_lo else None, folded, fold_b)
+    plain = PLAIN_OVER_WEIGHT_LANES and INPUT_LANES1 and LINEAR_NO_GUARD and len(parts) >= 2
+    exs = None if plain else _weight_lane_sums(lead, ws, parts[1] if fold_lo else None, folded, fold_b)
     if bias_folded is not None:
         bias_folded[0] = folded[1]
     neg_lead = None
@@ -780,7 +785,9 @@ def _guarded_sums(mms, parts, b_norms, lo_mms=None, nn_mms=None, ws=None, bias=N
         if INPUT_LANE_FIDELITY is not None and ws is not None and all(len(w.shape) == 2 for w in ws):
             lane_mms = [_linear_mm(lead, w, INPUT_LANE_FIDELITY) for w in ws]
         st_fused = None
-        lanes1 = INPUT_LANES1 and LINEAR_NO_GUARD and len(parts) == 2
+        # (with 3 limbs -- the vision tower's -- the lead's plain product goes through the lane loop below and the
+        # trailing limbs' products are added after it, as for lanes)
+        lanes1 = INPUT_LANES1 and LINEAR_NO_GUARD and len(parts) >= 2
         if (
             not lanes1
             and LANES4_MSTACK is not None
