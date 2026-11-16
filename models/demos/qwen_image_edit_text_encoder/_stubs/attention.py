@@ -411,6 +411,11 @@ QK_NO_GUARD_HIFI4 = False
 QK_LANES4 = False
 # With it: the lead term as ONE plain product (no exact lanes): [a0 | rest a] @ [b0 | rest b]^T, K = 128 + the rest
 QK_LANES1 = False
+# With it: drop this index of its trailing limb terms (2 limbs: 0 = a0 x b1, 1 = a1 x b0; None: keep all)
+QK1_DROP_REST = None
+# Optional kernel for _unguarded_qk1's product: QK_TTL(a [.., M, K], b [.., N, K], make_bt) -> float32 a @ b^T, or None
+# (ttnn); make_bt() gives b^T (formed once per attention), called only for a shape the kernel takes
+QK_TTL = None
 # the 3-limb transposed product's (QK^T's) limb terms (i, j) to leave out, e.g. ((1, 1),): one of the three order-2
 # terms (~2^-16 of the logits each), one 128-wide block less of the K-stacked product's K
 QK_DROP_TERMS = ()
@@ -598,6 +603,13 @@ LINEAR_NO_GUARD = False
 # With LINEAR_NO_GUARD: the input-side exact lanes of a linear as 4 (8 nonzero K terms per 32-group, the masked-lane
 # kernel's count) -- the 8 lanes' disjoint pairs summed -- so half the lane products run
 INPUT_LANES4 = False
+# The unguarded linears' lead limb as ONE plain product, no exact lanes (with INPUT_LANES_MSTACK: [lead; lo] stacked
+# along M, 2 row blocks instead of 5) -- the QK^T's QK_LANES1 for the linears
+INPUT_LANES1 = False
+# ... and without the lo limb's product: the input rounded to bf16 against the weight, ONE product per weight
+INPUT_DROP_LO = False
+# With INPUT_LANES1: the plain product even where the weight-side lanes would apply (inputs >= 2x the weights' N)
+PLAIN_OVER_WEIGHT_LANES = False
 # Optional slab sum for the input-side lanes stacked along M with the lo limb: INPUT_LANES_MSTACK(y [n, rows, N], n)
 # -> the left-to-right float32 sum of the n row blocks (the C++ sum_parts), or None (the per-lane products)
 INPUT_LANES_MSTACK = None
@@ -622,6 +634,20 @@ def _row_lane_masks(device, k, dtype):
             masks.append(ttnn.typecast(m, dtype))
         _ROW_LANE_MASKS[key] = masks
     return _ROW_LANE_MASKS[key]
+
+
+def linear_reads_lead_only(x, ws):
+    """True when the exact (guarded-mode) linears of x by ws read x only through its bf16 lead limb: lanes and lo
+    limb both dropped (INPUT_LANES1 + INPUT_DROP_LO, unguarded) and x too small for the weight-lane path (which folds
+    the lo limb in)."""
+    if not (EXACT_MODE == "guarded" and INPUT_LANES1 and INPUT_DROP_LO and LINEAR_NO_GUARD):
+        return False
+    if PLAIN_OVER_WEIGHT_LANES:
+        return True
+    rows = 1
+    for d in list(x.padded_shape)[:-1]:
+        rows *= d
+    return not (WEIGHT_LANES and 2 * sum(w.shape[-1] for w in ws) <= rows)
 
 
 def _weight_lane_sums(lead, ws, lo=None, folded=None, bias=None):
@@ -748,7 +774,8 @@ def _guarded_sums(mms, parts, b_norms, lo_mms=None, nn_mms=None, ws=None, bias=N
     folded = [False, False]
     fold_lo = LANE_MASKED_LO and LINEAR_NO_GUARD and len(parts) == 2
     fold_b = bias if (fold_lo and LANE_MASKED_BIAS and bias_folded is not None) else None
-    exs = _weight_lane_sums(lead, ws, parts[1] if fold_lo else None, folded, fold_b)
+    plain = PLAIN_OVER_WEIGHT_LANES and INPUT_LANES1 and LINEAR_NO_GUARD and len(parts) >= 2
+    exs = None if plain else _weight_lane_sums(lead, ws, parts[1] if fold_lo else None, folded, fold_b)
     if bias_folded is not None:
         bias_folded[0] = folded[1]
     neg_lead = None
@@ -758,8 +785,12 @@ def _guarded_sums(mms, parts, b_norms, lo_mms=None, nn_mms=None, ws=None, bias=N
         if INPUT_LANE_FIDELITY is not None and ws is not None and all(len(w.shape) == 2 for w in ws):
             lane_mms = [_linear_mm(lead, w, INPUT_LANE_FIDELITY) for w in ws]
         st_fused = None
+        # (with 3 limbs -- the vision tower's -- the lead's plain product goes through the lane loop below and the
+        # trailing limbs' products are added after it, as for lanes)
+        lanes1 = INPUT_LANES1 and LINEAR_NO_GUARD and len(parts) >= 2
         if (
-            LANES4_MSTACK is not None
+            not lanes1
+            and LANES4_MSTACK is not None
             and INPUT_LANES_MSTACK is not None
             and INPUT_LANES4
             and LINEAR_NO_GUARD
@@ -768,7 +799,15 @@ def _guarded_sums(mms, parts, b_norms, lo_mms=None, nn_mms=None, ws=None, bias=N
             and all(len(w.shape) == 2 for w in ws)
         ):
             st_fused = LANES4_MSTACK(lead, parts[1])
-        lanes, neg_lead = ([], None) if st_fused is not None else _lead_lanes(lead)
+        if lanes1:
+            lanes, neg_lead = [lead], None  # (the lead limb itself: owned by parts, never freed here)
+            if INPUT_DROP_LO and ws is not None and all(len(w.shape) == 2 for w in ws):
+                fid = INPUT_LANE_FIDELITY if INPUT_LANE_FIDELITY is not None else DN_FIDELITY
+                exs = [_linear_mm(lead, w, fid)(lead) for w in ws]
+                folded[0] = True  # (lo @ w left out on purpose: not added below either)
+                lanes = []
+        else:
+            lanes, neg_lead = ([], None) if st_fused is not None else _lead_lanes(lead)
         if INPUT_LANES4 and LINEAR_NO_GUARD:
             # 4 lanes (j % 4 == r) as the 8 lanes' disjoint pairs r, r + 4 summed (exact): half the lane products
             l8 = list(lanes)
@@ -802,7 +841,8 @@ def _guarded_sums(mms, parts, b_norms, lo_mms=None, nn_mms=None, ws=None, bias=N
                 n_blk = len(lanes) + 1
                 st = ttnn.concat([ttnn.reshape(t, (rows, k)) for t in lanes + [parts[1]]], dim=0)
                 for t in lanes:
-                    ttnn.deallocate(t)
+                    if t is not lead:
+                        ttnn.deallocate(t)
             exs = []
             for i, w in enumerate(ws):
                 # (the product configured for the stacked input's own shape, at the lanes' fidelity)
@@ -817,7 +857,8 @@ def _guarded_sums(mms, parts, b_norms, lo_mms=None, nn_mms=None, ws=None, bias=N
         for lane in lanes:
             for i, mm in enumerate(lane_mms):
                 accs[i].push(mm(lane))
-            ttnn.deallocate(lane)
+            if lane is not lead:
+                ttnn.deallocate(lane)
         if not folded[0] or exs is None:
             exs = [acc.value() for acc in accs]
     if LINEAR_NO_GUARD:
@@ -908,6 +949,28 @@ def _small_linear_config(mt, kt, nt, grid):
     return _LINEAR_CONFIGS[key]
 
 
+# Round a prime / odd per-core tile count up to a nearby one with small factors when the grid rows / columns used
+# stay the same (the LM's 245 row tiles: per_core_M 31 -> 32; gate/up's 296 column tiles: 37 -> 40). A prime per-core
+# M forces out_block_h 1 and 1-row subblocks: every core then re-streams its weight block once per output tile row.
+LINEAR_SMOOTH_PER_CORE = True
+
+
+def _smooth_per_core(base, tiles):
+    """For an odd base: the smallest c in [base, base + base // 4 + 1] that splits `tiles` over as many cores as base does, preferring
+    a multiple of 8, then 4, then 2 (base itself when none does better)."""
+    if base <= 2 or base % 2 == 0:  # (an even count already admits 2-row / 2-wide subblocks)
+        return base
+    used = -(-tiles // base)
+    best, best_rank = base, (0 if base % 2 else 1) + (base % 4 == 0) + (base % 8 == 0)
+    for c in range(base + 1, base + base // 4 + 2):
+        if -(-tiles // c) != used:
+            continue
+        rank = (0 if c % 2 else 1) + (c % 4 == 0) + (c % 8 == 0)
+        if rank > best_rank:
+            best, best_rank = c, rank
+    return best
+
+
 def linear_program_config(x, w):
     """2D-multicast config for a batched float32-output linear x [..., M, K] @ w [K, N], or None (auto).
 
@@ -934,6 +997,8 @@ def linear_program_config(x, w):
         gx, gy = grid.x, grid.y
         pcm = -(-mt // gy)
         pcn = -(-nt // gx)
+        if LINEAR_SMOOTH_PER_CORE:
+            pcm, pcn = _smooth_per_core(pcm, mt), _smooth_per_core(pcn, nt)
         even = pcn + (pcn % 2 if pcn > 1 else 0)  # an even width admits 2-wide subblocks
         # ... unless rounding it up leaves grid columns idle (the VAE's 384 -> 1152: 36 tiles on 6 of 8 columns)
         pcn = even if -(-nt // even) >= -(-nt // pcn) else pcn
@@ -1320,9 +1385,28 @@ def _unguarded_qk(stacked, pa0, pb0, rest, keep):
 
 def _unguarded_qk1(pa0, pb0, rest, keep):
     """_unguarded_qk with NO exact lanes: [a's lead | rest a limbs] @ [b's lead | rest b]^T as one product."""
+    if QK1_DROP_REST is not None and len(rest) > 1:  # (one trailing limb term dropped: K one D narrower)
+        rest = [t for i, t in enumerate(rest) if i != QK1_DROP_REST]
     rest_b = [pb for _, pb in rest]
     kr2, kr2_kept = _b_side(keep, "kr_fold1", [pb0] + rest_b, lambda: ttnn.concat([pb0] + rest_b, dim=-1))
     xs2 = ttnn.concat([pa0] + [pa for pa, _ in rest], dim=-1)
+    if QK_TTL is not None:  # the product as one tt-lang pass against the keys' side transposed (once per attention)
+        held = []
+
+        def _krt():
+            krt, krt_kept = _b_side(keep, "kr_fold1_t", [kr2], lambda: ttnn.transpose(kr2, -2, -1))
+            if not krt_kept:
+                held.append(krt)
+            return krt
+
+        y = QK_TTL(xs2, kr2, _krt)
+        for t in held:
+            ttnn.deallocate(t)
+        if y is not None:
+            ttnn.deallocate(xs2)
+            if not kr2_kept:
+                ttnn.deallocate(kr2)
+            return y
     pc = None if BMM_CONFIG is None else BMM_CONFIG(xs2, kr2, True)
     y = ttnn.matmul(
         xs2,

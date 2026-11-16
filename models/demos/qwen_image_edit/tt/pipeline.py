@@ -26,7 +26,7 @@ import torch
 
 import ttnn
 from models.demos.qwen_image_edit.tt import inputs as I
-from models.demos.qwen_image_edit.tt import lanes_ttl, round_ttl, square_ttl
+from models.demos.qwen_image_edit.tt import lanes_ttl, qk_ttl, round_ttl, square_ttl
 from models.demos.qwen_image_edit.tt.guard_kernel import (
     _col_masks,
     batched_matmul,
@@ -61,6 +61,7 @@ from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import attention
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import encoder_stack as _dit_stack
 from models.tt_dit.pipelines.qwen_image_edit_vae._stubs import _batch_split as _vae_batch_split
 from models.tt_dit.pipelines.qwen_image_edit_vae._stubs import _resident as _vae_resident
+from models.tt_dit.pipelines.qwen_image_edit_vae._stubs import qwen_image_attention_block as _vae_attention
 
 # Stages from the HF reference (model_index.json): the Qwen2.5-VL text_encoder is a vision tower + an
 # LM, the vae encodes the condition image and decodes the result, and the transformer is the step the
@@ -383,6 +384,12 @@ class TtQwenImageEditPipeline:
             _te_attention,
             "B_REP_FOLD",
             True,
+        ), self._hook(
+            # (and the hand 2D linear configs' odd per-core tile counts rounded to even ones: the LM's 245 row tiles
+            # as 32 per core, not 31 -- a prime per_core_M forced 1-row output blocks that re-streamed the weight)
+            _te_attention,
+            "LINEAR_SMOOTH_PER_CORE",
+            True,
         ):
             yield
 
@@ -409,6 +416,21 @@ class TtQwenImageEditPipeline:
             _te_attention,
             "QK_LANES4",
             True,
+        ), self._hook(
+            # (and the vision linears' lead limb as ONE plain product, as the LM's and the denoiser's -- in place of
+            # their weight-side lanes too; with the tower's 3 limbs, lead, mid and lo as three dense products) ...
+            _te_attention,
+            "INPUT_LANES1",
+            True,
+        ), self._hook(
+            _te_attention,
+            "PLAIN_OVER_WEIGHT_LANES",
+            True,
+        ), self._hook(
+            # (... except in the ill-conditioned blocks, which keep their lanes: the whole tower plain was PCC .989882)
+            _vision_tower,
+            "PLAIN_EXCLUDE_BLOCKS",
+            frozenset(),
         ):
             return self.text_encoder.encode_vision(up.te)
 
@@ -421,6 +443,21 @@ class TtQwenImageEditPipeline:
             _te_attention, "BMM_KERNEL", self.bmm_kernel
         ), self._fused_tail(), self._encoder_extras(), self._hook(
             _te_layer, "DOWN_LANE_FIDELITY", ttnn.MathFidelity.HiFi3
+        ), self._hook(
+            # (and the LM linears' lead limb as ONE plain product, as the denoiser's: [lead; lo], 2 row blocks, not 5)
+            _te_attention,
+            "INPUT_LANES1",
+            True,
+        ), self._hook(
+            # (and without the lo limb, as the denoiser's: the input rounded to bf16, one product per weight)
+            _te_attention,
+            "INPUT_DROP_LO",
+            True,
+        ), self._hook(
+            # (so o_proj's input is gathered as its lead limb alone: half the gather bytes)
+            _te_layer,
+            "LEAD_ONLY_GATHER",
+            True,
         ):
             return self.text_encoder.encode_text(up.te, image_embeds)
 
@@ -432,6 +469,11 @@ class TtQwenImageEditPipeline:
             _vae_resident, "ROUND_BF16", self.round_bf16
         ), self._hook(_vae_resident, "EXACT_NO_VOTE", True), self._hook(
             _te_attention, "LINEAR_KERNEL", self.linear_kernel
+        ), self._hook(
+            # (the mid-block attention's QK^T limb terms as one K-concatenated product; the stub's default too)
+            _vae_attention,
+            "QK_KCAT",
+            True,
         ), self._fused_tail(
             exact_only=True
         ):
@@ -484,6 +526,8 @@ class TtQwenImageEditPipeline:
             (_te_attention, "QK_LANES4", True),
             # (and its lead term as one plain product, no exact lanes: K 768 -> 384)
             (_te_attention, "QK_LANES1", True),
+            # (and without its a1 x b0 limb term: q rounded to bf16 against the 2-limb k, K 384 -> 256)
+            (_te_attention, "QK1_DROP_REST", 1),
             # (and as a 2-limb split: without its three ~2^-16 order-2 limb terms a1 x b1, a0 x b2, a2 x b0 -- K 1152 ->
             # 768 -- and without forming q's and k's third limbs. a1 x b1 alone was -15 ms/step for 0.0002 PCC; the
             # other two -3 ms/step for 0.0023: restore them (QK_DROP_TERMS ((1, 1),) at 3 limbs) to buy PCC back)
@@ -492,6 +536,12 @@ class TtQwenImageEditPipeline:
             (_te_attention, "LINEAR_NO_GUARD", True),
             # (and their input-side lanes as 4, the masked-lane kernel's count: half the lane products)
             (_te_attention, "INPUT_LANES4", True),
+            # (and the lead limb as ONE plain product, no exact lanes: [lead; lo] stacked, 2 row blocks, not 5 -- as the QK^T)
+            (_te_attention, "INPUT_LANES1", True),
+            # (and without the lo limb: the linears' input rounded to bf16, one product per weight)
+            (_te_attention, "INPUT_DROP_LO", True),
+            # (so the out-projection's input is gathered as bf16: the same values, half the link bytes)
+            (_dit_attention, "OUT_GATHER_BF16", True),
             # (formed directly as 4 by one tt-lang pass, not as 8 + their pairwise sums, and without the negation)
             (_te_attention, "LANE_SPLIT", lanes_ttl.lanes4 if self.lane_split else None),
             # (and the 4 lanes + the lo limb stacked along M: one product per weight, its row blocks summed in one pass)
@@ -513,6 +563,14 @@ class TtQwenImageEditPipeline:
             # (the exact all-reduces' 4-device axis as all_to_all + 1/4-sized sum + all_gather: half the link bytes)
             # (and the 2-device axis reduced on that 1/4 slice before the one all_gather back)
             (_dit_ccl, "A2A_REDUCE", bool(self.sum_parts)),
+            # (the lanes-free K-stacked QK^T as one tt-lang pass at long key counts: full-K (7 x 3)-tile blocks, no float32
+            # partial spill)
+            (_te_attention, "QK_TTL", qk_ttl.qk if self.lane_split else None),
+            # (and its row maxima formed by that kernel as it writes the scores: the softmax's max reads no scores back)
+            (qk_ttl, "ROW_MAX", bool(self.lane_split)),
+            (_dit_precise, "QK_ROW_MAX", qk_ttl.take_row_max if self.lane_split else None),
+            # (the out-projection's gathered input in L1 when small: the traced 512-row case)
+            (_dit_ccl, "GATHER_L1_MAX_BYTES", 4 * 1024 * 1024),
         )
         with contextlib.ExitStack() as stack:
             for module, name, fn in hooks:
@@ -543,11 +601,13 @@ class TtQwenImageEditPipeline:
         # (and the guard's dense lead-limb product, which only checks the exact-lane sum and breaks a glitch's tie, at
         # HiFi3, the exact lane products' fidelity: HiFi2 trips the guard's 2^-12 slack and takes PCC to 0.898)
         # (and 128 MB score chunks: 1024-row x 3-head QK^T / softmax / P@V chunks, ~10 per layer instead of 21 at
-        # 96 MB; 192 MB was slower -- its larger float32 transients cost more than the dispatches saved)
+        # 96 MB; 192 MB was slower then -- its larger float32 transients cost more than the dispatches saved; with the
+        # QK^T at K=384 (QK_LANES1) 210 MB / 1792-row chunks -- 6 per head group, not 7 at 1536 -- are faster eager
+        # and trace-neutral)
         with self._hook(_dit_ccl, "SUM_PARTS", self.sum_parts), self._hook(
             _te_attention, "DN_FIDELITY", ttnn.MathFidelity.HiFi3 if self.weight_lane_split else ttnn.MathFidelity.HiFi4
         ), self._hook(_dit_precise, "LANE_REUSE", bool(self.weight_lane_split)), self._hook(
-            _dit_precise, "CHUNK_ROWS_BYTES", 128 * 1024 * 1024
+            _dit_precise, "CHUNK_ROWS_BYTES", 210 * 1024 * 1024
         ), self._hook(
             _te_attention, "NORM_BF16_SQUARE", True
         ), self._hook(
@@ -606,6 +666,10 @@ class TtQwenImageEditPipeline:
             # (the decoded image's spatial mesh gathers with one image row per CCL page, not one 3-channel pixel)
             _vae_batch_split,
             "SPATIAL_WIDE_GATHER",
+            True,
+        ), self._hook(
+            _vae_attention,
+            "QK_KCAT",
             True,
         ), self._fused_tail(
             exact_only=True

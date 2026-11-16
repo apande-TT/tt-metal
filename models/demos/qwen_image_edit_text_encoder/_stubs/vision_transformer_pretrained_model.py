@@ -42,6 +42,22 @@ from models.demos.qwen_image_edit_text_encoder._stubs.vision_patch_embed import 
 ROW_GATHER = None
 
 
+# PCC-bounded partial: the blocks whose exact linears keep their lanes (INPUT_LANES1 / PLAIN_OVER_WEIGHT_LANES off)
+# while the rest of the tower takes the plain lead-limb product -- the ill-conditioned blocks (massive activations)
+PLAIN_EXCLUDE_BLOCKS = frozenset()
+
+
+def _with_lanes(blk, *args):
+    from models.demos.qwen_image_edit_text_encoder._stubs import attention as _att
+
+    prev = (_att.INPUT_LANES1, _att.PLAIN_OVER_WEIGHT_LANES)
+    _att.INPUT_LANES1, _att.PLAIN_OVER_WEIGHT_LANES = False, False
+    try:
+        return blk.forward_padded(*args)
+    finally:
+        _att.INPUT_LANES1, _att.PLAIN_OVER_WEIGHT_LANES = prev
+
+
 class VisionConsts:
     """Per-grid device constants shared by every image of that grid."""
 
@@ -140,7 +156,11 @@ class TtVisionTransformer:
             if not c.pixels_in_window_order:
                 x = ttnn.matmul(c.perm, x, compute_kernel_config=cfg, dtype=ttnn.float32)
         for i, blk in enumerate(self.blocks):
-            x = blk.forward_padded(x, c.cos, c.sin, c.mask_full if i in self.fullatt else c.mask_win)
+            mask = c.mask_full if i in self.fullatt else c.mask_win
+            if i in PLAIN_EXCLUDE_BLOCKS:
+                x = _with_lanes(blk, x, c.cos, c.sin, mask)
+            else:
+                x = blk.forward_padded(x, c.cos, c.sin, mask)
 
         merged = self.merger.forward_padded(_fp32(x) if self.precise else _bf16(x))  # [N, 1, s_pad // unit, out]
         m_rows = merged.shape[-2]

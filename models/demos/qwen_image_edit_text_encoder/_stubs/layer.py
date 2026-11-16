@@ -29,6 +29,7 @@ from models.demos.qwen_image_edit_text_encoder._stubs.attention import (
     MASK_NEG,
     exact_all_reduce,
     hifi4_config,
+    linear_reads_lead_only,
     mesh_shape,
     pad_to_tile,
     rotate_half,
@@ -88,6 +89,10 @@ def text_attention_mask(attention_mask, b, s, s_pad, rep):
         add = np.broadcast_to(add, (b, 1, s, s)).astype(np.float32)
         mask[:, :, :s, :s] = np.maximum(mask[:, :, :s, :s] + add, MASK_NEG)
     return np.tile(mask, (1, 1, rep, 1))
+
+
+# o_proj's input gathered as its lead limb alone when the linear reads nothing else (linear_reads_lead_only)
+LEAD_ONLY_GATHER = False
 
 
 def _gather_cols(t, tp):
@@ -261,7 +266,14 @@ class TtTextAttention:
         o = ttnn.experimental.nlp_concat_heads(ttnn.reshape(o, (b, hl, s_pad, D)))  # [B, 1, S, hl * D]
         # split into bf16 limbs on this chip, then gathered: the same bytes as the float32 heads, the split on a
         # quarter of the data
-        parts = [_gather_cols(p, self.tp) for p in split_bf16(o, 2)]
+        if ex and LEAD_ONLY_GATHER and linear_reads_lead_only(o, [self.wo]):
+            # (o_proj reads only the lead limb: gather it alone, not the lo limb it never uses -- half the bytes; the
+            # unused lo slot is left empty)
+            lead, lo = split_bf16(o, 2)
+            ttnn.deallocate(lo)
+            parts = [_gather_cols(lead, self.tp), None]
+        else:
+            parts = [_gather_cols(p, self.tp) for p in split_bf16(o, 2)]
         out = split_linear(parts[0], self.wo, compute_kernel_config=cfg, exact=ex, parts=parts)
         if resid is not None and LM_ATTN_RESID and self.tp > 1 and out.dtype == ttnn.float32:
             # (the residual add on this chip's o_proj columns, the updated residual gathered: same gather bytes)

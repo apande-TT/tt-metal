@@ -60,6 +60,8 @@ def _replicated(t, device, dtype=ttnn.float32):
 OUT_GATHER_COL_MAJOR = True
 # The column-parallel out-projections' bias + gated residual update on the chip's output columns before the gather.
 ATTN_SCATTER_RESID = True
+# The column-parallel out-projection's input gathered as bf16 when its linear rounds the input to bf16 anyway
+OUT_GATHER_BF16 = False
 
 
 def _sharded(t, device, dim, dtype=ttnn.bfloat16):
@@ -330,7 +332,11 @@ class TtQwenJointAttention:
             s = ttnn.add(s, mask_add)
         # Explicit softmax: the fused ttnn.softmax loses ~0.2 abs on these ~1e4 logits when the key
         # length is not tile-aligned; max/exp/sum/divide on float32 stays within ~2e-3.
-        mx = ttnn.max(s, dim=-1, keepdim=True)
+        mx = None
+        if _precise.ENABLED and _precise.QK_ROW_MAX is not None and mask_add is None:
+            mx = _precise.QK_ROW_MAX(s)  # (the QK^T kernel's own row maxima)
+        if mx is None:
+            mx = ttnn.max(s, dim=-1, keepdim=True)
         if (
             _precise.ENABLED
             and _precise.EXP_SPLIT is not None
@@ -392,6 +398,10 @@ class TtQwenJointAttention:
         if self.out_cols:
             col_major = self.out_order is not None
             gather = _ccl.all_gather_col_major if col_major else _ccl.all_gather
+            if OUT_GATHER_BF16 and _precise.linear_rounds_input(x, w):
+                # (the out-projection reads its input rounded to bf16 anyway: round before the gather, not after --
+                # the same values, half the link bytes)
+                x = ttnn.typecast(x, ttnn.bfloat16)
             y = _precise.linear(gather(x, self.device, dim=-1), w)
             if resid is not None and ATTN_SCATTER_RESID:
                 b_s = _ccl.partition(b, self.device, col_major)

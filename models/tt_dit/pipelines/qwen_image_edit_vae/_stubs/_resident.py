@@ -291,6 +291,14 @@ def precise_affine(run, x, mode, device, extra=None, out=None, bias=None, prepad
         return ttnn.typecast(ttnn.typecast(t, ttnn.bfloat16), ttnn.float32) if y is None else y
 
     hi, lo = f32, lambda t: ttnn.subtract(t, f32(t))
+    if mode == "hi":
+        # the split's hi run alone: the input rounded to bf16 (exact bf16 x bf16 products), its lo limb's run left out
+        ops = [to3(x)] + ([] if extra is None else [to3(extra)])
+        his = [hi(t) for t in ops]
+        y = run(back(his[0], x), None if extra is None else back(his[1], extra))
+        for h in his:
+            ttnn.deallocate(h)
+        return y
     if mode == "split":
         # the exact-product split alone, op(x_hi) + op(x_lo) - b: two runs, no plain run and no vote
         ops = [to3(x)] + ([] if extra is None else [to3(extra)])
