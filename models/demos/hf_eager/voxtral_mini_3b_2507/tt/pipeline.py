@@ -33,7 +33,6 @@ import numpy as np
 import torch
 
 import ttnn
-from models.common.utility_functions import comp_pcc
 
 HF_MODEL_ID = "mistralai/Voxtral-Mini-3B-2507"
 _STUB_PKG = "models.demos.hf_eager.voxtral_mini_3b_2507._stubs"
@@ -52,6 +51,13 @@ GRADUATED_STUBS = [
 
 def _load_stub(name):
     return importlib.import_module(f"{_STUB_PKG}.{name}")
+
+
+def _pcc(ref, out) -> float:
+    # utility_functions imports pytest, which the server image does not install.
+    from models.common.utility_functions import comp_pcc
+
+    return comp_pcc(ref, out, 0.0)[1]
 
 
 def _resolve(obj, dotted):
@@ -188,7 +194,7 @@ class VoxtralTTPipeline:
             el_ref = model.audio_tower.layers[0](
                 layer0_in.to(torch.bfloat16), attention_mask=None, layer_head_mask=None
             )[0].to(torch.float32)
-        _, p = comp_pcc(el_ref, _tt_to_torch(el_out_tt), 0.0)
+        p = _pcc(el_ref, _tt_to_torch(el_out_tt))
         self.verify_pcc["voxtral_encoder_layer"] = float(p)
         del el
 
@@ -202,7 +208,7 @@ class VoxtralTTPipeline:
         self.invoked.add("avg_pool1d")
         with torch.no_grad():
             ap_ref = model.audio_tower.avg_pooler(pool_in.to(torch.bfloat16)).to(torch.float32)
-        _, p = comp_pcc(ap_ref, _tt_to_torch(ap_out_tt), 0.0)
+        p = _pcc(ap_ref, _tt_to_torch(ap_out_tt))
         self.verify_pcc["avg_pool1d"] = float(p)
         del ap
 
@@ -382,7 +388,7 @@ class VoxtralTTPipeline:
                 position_embeddings=(cos.to(torch.bfloat16), sin.to(torch.bfloat16)),
             )
             ref = (ref[0] if isinstance(ref, tuple) else ref).to(torch.float32)
-        _, p = comp_pcc(ref, _tt_to_torch(dl_out_tt), 0.0)
+        p = _pcc(ref, _tt_to_torch(dl_out_tt))
         self.verify_pcc["llama_decoder_layer"] = float(p)
         del dl
         gc.collect()
@@ -396,7 +402,7 @@ class VoxtralTTPipeline:
             lm_ref = model.language_model.model(inputs_embeds=prefill_merged.to(torch.bfloat16)).last_hidden_state.to(
                 torch.float32
             )
-        _, p = comp_pcc(lm_ref, _tt_to_torch(lm_out_tt), 0.0)
+        p = _pcc(lm_ref, _tt_to_torch(lm_out_tt))
         self.verify_pcc["llama_model"] = float(p)
         del lm
         gc.collect()
