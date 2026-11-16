@@ -35,6 +35,10 @@ void kernel_main() {
     constexpr uint32_t transpose_b = get_compile_time_arg_val(5);
     constexpr uint32_t lanes = get_compile_time_arg_val(6);  // 8: exact tile dots; fewer: K regrouped (lane % lanes)
     constexpr uint32_t products = 3 * lanes;
+    // a's row blocks per unit (reader_lane_bmm.cpp R): only the one-lane path takes more than one
+    constexpr uint32_t R = get_compile_time_arg_val(7);
+    static_assert(lanes == 1 || R == 1, "row groups only on the one-lane path");
+    static_assert(R <= 8, "one float32 DEST tile per row");
     // float32 DEST tiles beside the sum: 7 with the full-sync DEST (lane_program sets dst_full_sync_en)
     constexpr uint32_t group = 7;
 
@@ -56,6 +60,39 @@ void kernel_main() {
         const uint32_t c = u % chunks;
         const uint32_t nt0 = c * csize;
         const uint32_t nt1 = nt0 + csize < Nt ? nt0 + csize : Nt;
+
+        if constexpr (lanes == 1) {
+            // one lane: its copy is a itself, so each row's three limb products (hi.hi, hi.lo, lo.hi over all K
+            // tiles) accumulate straight from the a limbs into that row's float32 DEST tile, every b column shared
+            // by the unit's R rows -- no copies, fill or SFPU adds, one matmul init per unit
+            a.wait_front(R * 2 * Kt);
+            pack_reconfig_data_format(cb_out);
+            matmul_init(cb_a, cb_b, transpose_b);
+            for (uint32_t nt = nt0; nt < nt1; ++nt) {
+                b.wait_front(2 * Kt);
+                out.reserve_back(R);
+                tile_regs_acquire();
+                for (uint32_t r = 0; r < R; ++r) {
+                    for (uint32_t s = 0; s < 3; ++s) {
+                        const uint32_t i = s == 2 ? 1 : 0;
+                        const uint32_t j = s == 1 ? 1 : 0;
+                        for (uint32_t kt = 0; kt < Kt; ++kt) {
+                            matmul_tiles(cb_a, cb_b, (r * 2 + i) * Kt + kt, j * Kt + kt, r);
+                        }
+                    }
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t r = 0; r < R; ++r) {
+                    pack_tile(r, cb_out);
+                }
+                tile_regs_release();
+                out.push_back(R);
+                b.pop_front(2 * Kt);
+            }
+            a.pop_front(R * 2 * Kt);
+            continue;
+        }
 
         // lane copies of both limbs of the row block: m[(i * 8 + r) * Kt + kt] = a_i[kt] @ D_r[kt]
         a.wait_front(2 * Kt);

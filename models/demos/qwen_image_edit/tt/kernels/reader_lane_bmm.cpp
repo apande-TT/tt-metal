@@ -30,7 +30,10 @@ void kernel_main() {
     constexpr uint32_t csize = get_compile_time_arg_val(4);
     constexpr uint32_t transpose_b = get_compile_time_arg_val(5);
     constexpr uint32_t n_diag = get_compile_time_arg_val(6);
-    constexpr auto a0_args = TensorAccessorArgs<7>();
+    // R: a's row blocks per unit (unit u = rows [(u / chunks) * R, + R), all in one batch item since R | Mt); each b
+    // column read is shared by the R rows (lane_bmm.cpp's one-lane path; 1 everywhere else)
+    constexpr uint32_t R = get_compile_time_arg_val(7);
+    constexpr auto a0_args = TensorAccessorArgs<8>();
     constexpr auto a1_args = TensorAccessorArgs<a0_args.next_compile_time_args_offset()>();
     constexpr auto b0_args = TensorAccessorArgs<a1_args.next_compile_time_args_offset()>();
     constexpr auto b1_args = TensorAccessorArgs<b0_args.next_compile_time_args_offset()>();
@@ -59,21 +62,23 @@ void kernel_main() {
     dd.push_back(n_diag);
 
     for (uint32_t u = start_unit; u < start_unit + num_units; ++u) {
-        const uint32_t rb = u / chunks;
+        const uint32_t rb = (u / chunks) * R;
         const uint32_t c = u % chunks;
         const uint32_t bt = rb / Mt;
-        const uint32_t mt = rb % Mt;
         const uint32_t nt0 = c * csize;
         const uint32_t nt1 = nt0 + csize < Nt ? nt0 + csize : Nt;
 
-        da.reserve_back(2 * Kt);
-        const uint32_t a_base = (bt * Mt + mt) * Kt;
-        for (uint32_t kt = 0; kt < Kt; ++kt) {
-            noc.async_read(a0, da, page, {.page_id = a_base + kt}, {.offset_bytes = kt * page});
-            noc.async_read(a1, da, page, {.page_id = a_base + kt}, {.offset_bytes = (Kt + kt) * page});
+        // row r of the unit: both limbs at (r * 2 + i) * Kt + kt
+        da.reserve_back(R * 2 * Kt);
+        for (uint32_t r = 0; r < R; ++r) {
+            const uint32_t a_base = (rb + r) * Kt;
+            for (uint32_t kt = 0; kt < Kt; ++kt) {
+                noc.async_read(a0, da, page, {.page_id = a_base + kt}, {.offset_bytes = (r * 2 * Kt + kt) * page});
+                noc.async_read(a1, da, page, {.page_id = a_base + kt}, {.offset_bytes = (r * 2 * Kt + Kt + kt) * page});
+            }
         }
         noc.async_read_barrier();
-        da.push_back(2 * Kt);
+        da.push_back(R * 2 * Kt);
 
         for (uint32_t nt = nt0; nt < nt1; ++nt) {
             db.reserve_back(2 * Kt);

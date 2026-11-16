@@ -49,6 +49,13 @@ def _tile_of(unit, chunks, csize, n_t):
 # split each output row block's N tiles into as many column chunks as keeps the per-core unit count even
 # (108 row blocks on 72 cores left half the cores with 2 units and half with 1)
 BALANCED_CHUNKS = True
+# the one-lane product's row blocks per work unit (each b column read once for all of them; a divisor of M / 32 up to
+# this, 1 for the lane paths)
+ROW_GROUP = 4
+
+
+def _row_group(m_t, n_lanes):
+    return max(d for d in range(1, min(ROW_GROUP, m_t) + 1) if m_t % d == 0) if n_lanes == 1 else 1
 
 
 def _balanced_chunks(rows, n_t, cores_n, n_copies):
@@ -76,15 +83,30 @@ def fused_lane_bmm(pa, pb, lanes, transpose_b, mem, fidelity=None, n_lanes=_LANE
         return None
     lanes = [r % n_lanes for r in lanes]
     diag = lambda device: _diag_tiles(device, lanes, k_t, n_lanes)  # noqa: E731
+    m_t = int(pa[0].padded_shape[-2]) // _TILE if len(pa) == 2 else 1
     return lane_program(
-        pa, pb, transpose_b, mem, diag, n_lanes * k_t, 2 * n_lanes * k_t, "lane_bmm.cpp", fidelity, n_lanes
+        pa,
+        pb,
+        transpose_b,
+        mem,
+        diag,
+        n_lanes * k_t,
+        2 * n_lanes * k_t,
+        "lane_bmm.cpp",
+        fidelity,
+        n_lanes,
+        _row_group(m_t, n_lanes),
     )
 
 
-def lane_program(pa, pb, transpose_b, mem, diag_fn, n_diag, n_copies, compute_kernel, fidelity=None, n_lanes=_LANES):
+def lane_program(
+    pa, pb, transpose_b, mem, diag_fn, n_diag, n_copies, compute_kernel, fidelity=None, n_lanes=_LANES, row_group=1
+):
     """One exact-lane product program over two-limb operands (reader_lane_bmm.cpp + compute_kernel + the
     stock tile writer): diag_fn(device) -> the n_diag diagonal lane tiles, n_copies lane-copy tiles per row
-    block in cb 3. -> float32 [..., M, N] in `mem`, or None when the operands do not fit the kernel."""
+    block in cb 3. -> float32 [..., M, N] in `mem`, or None when the operands do not fit the kernel.
+    row_group R > 1 (lane_bmm.cpp's one-lane path; R | M / 32): a work unit is R row blocks sharing every b column
+    read, written by writer_lane_bmm.cpp."""
     if len(pa) != 2 or len(pb) != 2:
         return None
     a_s, b_s = [int(v) for v in pa[0].padded_shape], [int(v) for v in pb[0].padded_shape]
@@ -95,7 +117,8 @@ def lane_program(pa, pb, transpose_b, mem, diag_fn, n_diag, n_copies, compute_ke
     if k_t != (b_s[-1] if transpose_b else b_s[-2]) // _TILE:
         return None
     # cb tiles per core: a and b blocks (2 limbs, double-buffered b), the lane tiles, the lane copies
-    if (2 * k_t + 4 * k_t + n_diag + n_copies) * 2048 + 2 * 4096 > 900 * 1024:
+    R = row_group
+    if (2 * k_t * R + 4 * k_t + n_diag + n_copies) * 2048 + 2 * R * 4096 > 900 * 1024 or m_t % R:
         return None
     device = pa[0].device()
     batch = math.prod(a_s[:-2])
@@ -106,7 +129,7 @@ def lane_program(pa, pb, transpose_b, mem, diag_fn, n_diag, n_copies, compute_ke
 
     grid = device.compute_with_storage_grid_size()
     cores_n = grid.x * grid.y
-    rows = batch * m_t
+    rows = batch * m_t // R  # row groups of R row blocks
     chunks = _balanced_chunks(rows, n_t, cores_n, n_copies) if BALANCED_CHUNKS else min(n_t, max(1, -(-cores_n // rows)))
     csize = -(-n_t // chunks)
     chunks = -(-n_t // csize)
@@ -122,11 +145,11 @@ def lane_program(pa, pb, transpose_b, mem, diag_fn, n_diag, n_copies, compute_ke
         )
 
     cbs = [
-        _cb(0, ttnn.bfloat16, 2048, 2 * k_t),
+        _cb(0, ttnn.bfloat16, 2048, 2 * k_t * R),
         _cb(1, ttnn.bfloat16, 2048, 4 * k_t),
         _cb(2, ttnn.bfloat16, 2048, n_diag),
         _cb(3, ttnn.bfloat16, 2048, n_copies),
-        _cb(16, ttnn.float32, 4096, 2),
+        _cb(16, ttnn.float32, 4096, 2 * R),
     ]
     rd_rt, wr_rt, cp_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     start = 0
@@ -138,7 +161,9 @@ def lane_program(pa, pb, transpose_b, mem, diag_fn, n_diag, n_copies, compute_ke
                     # this core's units cover output tiles [first, last) contiguously (row-major (b, mt, nt))
                     first, last = _tile_of(start, chunks, csize, n_t), _tile_of(start + per, chunks, csize, n_t)
                     rd_rt[cx][cy] = addrs + [diag.buffer_address(), start, per]
-                    wr_rt[cx][cy] = [out.buffer_address(), last - first, first]
+                    wr_rt[cx][cy] = (
+                        [out.buffer_address(), start, per] if R > 1 else [out.buffer_address(), last - first, first]
+                    )
                     cp_rt[cx][cy] = [start, per]
                     start += per
     ct = [m_t, k_t, n_t, chunks, csize, 1 if transpose_b else 0]
@@ -155,18 +180,21 @@ def lane_program(pa, pb, transpose_b, mem, diag_fn, n_diag, n_copies, compute_ke
             kernel_source=os.path.join(_KERNELS, "reader_lane_bmm.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=ct + [n_diag] + acc,
+            compile_time_args=ct + [n_diag, R] + acc,
             runtime_args=rd_rt,
             config=ttnn.ReaderConfigDescriptor(),
         ),
         ttnn.KernelDescriptor(
-            kernel_source=os.path.join(
+            kernel_source=os.path.join(_KERNELS, "writer_lane_bmm.cpp")
+            if R > 1
+            else os.path.join(
                 _TT_METAL,
                 "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/writer_unary_interleaved_start_id.cpp",
             ),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[16] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args()),
+            compile_time_args=([n_t, chunks, csize, R] if R > 1 else [16])
+            + list(ttnn.TensorAccessorArgs(out).get_compile_time_args()),
             runtime_args=wr_rt,
             config=ttnn.WriterConfigDescriptor(),
         ),
@@ -174,7 +202,7 @@ def lane_program(pa, pb, transpose_b, mem, diag_fn, n_diag, n_copies, compute_ke
             kernel_source=os.path.join(_KERNELS, compute_kernel),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=ct + [n_lanes],
+            compile_time_args=ct + [n_lanes, R],
             runtime_args=cp_rt,
             config=cfg,
         ),
