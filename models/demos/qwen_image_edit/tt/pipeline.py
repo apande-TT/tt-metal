@@ -182,6 +182,67 @@ def _exact_qk(pa, pb, lanes_per_pattern):
     return fused_exact_qk(pa, pb, lanes_per_pattern)
 
 
+# where fused_limb_bmm declines (its K does not fit one core's buffers: the 1024 x 1024 P @ V, K = 300 / 303 tiles),
+# the three limb products as stock batched matmuls on ttnn's 2-D multicast layout with a wide K block (_mcast_limb_bmm)
+# instead of the default config's in0_block_w = 1 (one multicast round per K tile)
+MCAST_LIMB_BMM = True
+
+
+def _divisors(n):
+    return [d for d in range(1, n + 1) if n % d == 0]
+
+
+def _mcast_limb_bmm(ah, al, bh, bl):
+    """(ah @ bh + ah @ bl) + al @ bh in float32 as three stock batched matmuls on a hand-written
+    MatmulMultiCoreReuseMultiCastProgramConfig: M over the grid rows, N over the columns (as ttnn's default picks for
+    these shapes), each multicast round carrying up to 12 K tiles. None when the shapes do not fit it."""
+    a_s, b_s = [int(v) for v in ah.padded_shape], [int(v) for v in bh.padded_shape]
+    if len(a_s) < 3 or a_s[:-2] != b_s[:-2] or a_s[-1] != b_s[-2]:
+        return None
+    m_t, k_t, n_t = a_s[-2] // 32, a_s[-1] // 32, b_s[-1] // 32
+    grid = ah.device().compute_with_storage_grid_size()
+    pm = -(-m_t // grid.y)
+    pn = -(-n_t // grid.x)
+    if m_t % pm or n_t % pn:
+        return None
+    # in0 / in1 double-buffered bf16 blocks + the float32 output / partials
+    ibw = max(d for d in _divisors(k_t) if d <= 12 and (2 * pm * d + 2 * d * pn) * 2048 + 2 * pm * pn * 4096 <= 256 * 1024)
+    sw = max(d for d in _divisors(pn) if d <= 4)
+    sh = max(d for d in _divisors(pm) if d * sw <= 4)
+    pc = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(grid.x, grid.y),
+        in0_block_w=ibw,
+        out_subblock_h=sh,
+        out_subblock_w=sw,
+        out_block_h=pm,
+        out_block_w=pn,
+        per_core_M=pm,
+        per_core_N=pn,
+        transpose_mcast=False,
+        fused_activation=None,
+        fuse_batch=False,
+    )
+    from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _precise as _tr_precise
+
+    cfg = _tr_precise.precise_config()
+    mm = lambda p, q: ttnn.matmul(p, q, program_config=pc, compute_kernel_config=cfg, dtype=ttnn.float32)  # noqa: E731
+    hh, hl = mm(ah, bh), mm(ah, bl)
+    s = ttnn.add(hh, hl)
+    _free(hh, hl)
+    lh = mm(al, bh)
+    y = ttnn.add(s, lh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    _free(s, lh)
+    return y
+
+
+def _limb_matmul(ah, al, bh, bl):
+    """_precise.MATMUL_FN: fused_limb_bmm, else (MCAST_LIMB_BMM) _mcast_limb_bmm, else None (the stub's ttnn ops)."""
+    y = fused_limb_bmm(ah, al, bh, bl, ttnn.DRAM_MEMORY_CONFIG)
+    if y is None and MCAST_LIMB_BMM:
+        y = _mcast_limb_bmm(ah, al, bh, bl)
+    return y
+
+
 def _dp_sharded(device, t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT):
     """Host input -> device, dim 0 (the batch) split over the DP mesh axis, replicated over the TP axis."""
     dims = [None, None]
@@ -389,7 +450,7 @@ class QwenImageEditTT:
         _tr_precise.MATMUL_PRODUCTS_L1 = True  # the attention P @ V limb products and their partial sum in L1
         _tr_precise.MATMUL_A_L1 = True  # and P's bf16 limbs split straight into L1 for them
         # and the three limb products + two adds as one kernel over the full grid (P's rows read once per row block)
-        _tr_precise.MATMUL_FN = lambda ah, al, bh, bl: fused_limb_bmm(ah, al, bh, bl, ttnn.DRAM_MEMORY_CONFIG)
+        _tr_precise.MATMUL_FN = _limb_matmul
         from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import encoder_stack as _tr_stack
 
         _tr_stack.SKIP_SAME_CAST = True  # no float32 -> float32 copy of the modulated activations
