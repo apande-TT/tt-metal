@@ -14,288 +14,192 @@ order and fill any op-NEW gaps inline.
 
 Pre-bound deterministic helpers (op palette):
 #   self._apply_embed_positions(indices) -> ttnn.embedding  (n=1500, dim=1280)
-#   self._apply_layers_0_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_0_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_0_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_0_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_0_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_0_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_0_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_0_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_0_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_1_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_1_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_1_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_1_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_1_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_1_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_1_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_1_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_1_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_2_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_2_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_2_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_2_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_2_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_2_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_2_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_2_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_2_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_3_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_3_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_3_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_3_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_3_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_3_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_3_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_3_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_3_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_4_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_4_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_4_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_4_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_4_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_4_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_4_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_4_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_4_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_5_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_5_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_5_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_5_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_5_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_5_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_5_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_5_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_5_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_6_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_6_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_6_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_6_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_6_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_6_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_6_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_6_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_6_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_7_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_7_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_7_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_7_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_7_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_7_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_7_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_7_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_7_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_8_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_8_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_8_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_8_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_8_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_8_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_8_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_8_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_8_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_9_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_9_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_9_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_9_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_9_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_9_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_9_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_9_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_9_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_10_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_10_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_10_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_10_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_10_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_10_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_10_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_10_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_10_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_11_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_11_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_11_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_11_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_11_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_11_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_11_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_11_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_11_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_12_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_12_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_12_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_12_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_12_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_12_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_12_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_12_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_12_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_13_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_13_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_13_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_13_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_13_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_13_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_13_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_13_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_13_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_14_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_14_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_14_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_14_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_14_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_14_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_14_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_14_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_14_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_15_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_15_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_15_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_15_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_15_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_15_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_15_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_15_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_15_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_16_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_16_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_16_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_16_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_16_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_16_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_16_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_16_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_16_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_17_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_17_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_17_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_17_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_17_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_17_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_17_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_17_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_17_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_18_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_18_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_18_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_18_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_18_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_18_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_18_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_18_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_18_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_19_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_19_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_19_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_19_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_19_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_19_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_19_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_19_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_19_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_20_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_20_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_20_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_20_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_20_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_20_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_20_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_20_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_20_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_21_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_21_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_21_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_21_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_21_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_21_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_21_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_21_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_21_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_22_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_22_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_22_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_22_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_22_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_22_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_22_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_22_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_22_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_23_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_23_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_23_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_23_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_23_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_23_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_23_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_23_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_23_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_24_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_24_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_24_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_24_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_24_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_24_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_24_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_24_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_24_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_25_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_25_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_25_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_25_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_25_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_25_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_25_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_25_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_25_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_26_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_26_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_26_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_26_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_26_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_26_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_26_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_26_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_26_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_27_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_27_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_27_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_27_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_27_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_27_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_27_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_27_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_27_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_28_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_28_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_28_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_28_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_28_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_28_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_28_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_28_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_28_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_29_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_29_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_29_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_29_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_29_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_29_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_29_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_29_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_29_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_30_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_30_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_30_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_30_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_30_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_30_activation_fn(x) -> ttnn.gelu
 #   self._apply_layers_30_fc1(x) -> ttnn.linear  (in=1280, out=5120, bias=True)
 #   self._apply_layers_30_fc2(x) -> ttnn.linear  (in=5120, out=1280, bias=True)
 #   self._apply_layers_30_final_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
-#   self._apply_layers_31_self_attn_k_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=False)
-#   self._apply_layers_31_self_attn_v_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
-#   self._apply_layers_31_self_attn_q_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_31_self_attn_out_proj(x) -> ttnn.linear  (in=1280, out=1280, bias=True)
 #   self._apply_layers_31_self_attn_layer_norm(x) -> ttnn.layer_norm  (shape=[1280], eps=1e-05)
 #   self._apply_layers_31_activation_fn(x) -> ttnn.gelu
@@ -413,42 +317,6 @@ class VoxtralEncoder:
             sd["embed_positions.weight"], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
         )
 
-        # op-REUSE: layers.0.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_0_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.0.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.0.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_0_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.0.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_0_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.0.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.0.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_0_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.0.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_0_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.0.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
         # op-REUSE: layers.0.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_0_self_attn_out_proj_weight = ttnn.from_torch(
             sd["layers.0.self_attn.out_proj.weight"].T.contiguous(),
@@ -475,17 +343,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.0.activation_fn  (GELU)
 
         # op-REUSE: layers.0.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_0_fc1_weight = ttnn.from_torch(
-            sd["layers.0.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_0_fc1_bias = ttnn.from_torch(
             sd["layers.0.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.0.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_0_fc2_weight = ttnn.from_torch(
-            sd["layers.0.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_0_fc2_bias = ttnn.from_torch(
             sd["layers.0.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -498,42 +360,6 @@ class VoxtralEncoder:
             sd["layers.0.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_0_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.1.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_1_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.1.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.1.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_1_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.1.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_1_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.1.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.1.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_1_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.1.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_1_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.1.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.1.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_1_self_attn_out_proj_weight = ttnn.from_torch(
@@ -561,17 +387,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.1.activation_fn  (GELU)
 
         # op-REUSE: layers.1.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_1_fc1_weight = ttnn.from_torch(
-            sd["layers.1.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_1_fc1_bias = ttnn.from_torch(
             sd["layers.1.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.1.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_1_fc2_weight = ttnn.from_torch(
-            sd["layers.1.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_1_fc2_bias = ttnn.from_torch(
             sd["layers.1.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -584,42 +404,6 @@ class VoxtralEncoder:
             sd["layers.1.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_1_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.2.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_2_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.2.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.2.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_2_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.2.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_2_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.2.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.2.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_2_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.2.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_2_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.2.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.2.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_2_self_attn_out_proj_weight = ttnn.from_torch(
@@ -647,17 +431,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.2.activation_fn  (GELU)
 
         # op-REUSE: layers.2.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_2_fc1_weight = ttnn.from_torch(
-            sd["layers.2.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_2_fc1_bias = ttnn.from_torch(
             sd["layers.2.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.2.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_2_fc2_weight = ttnn.from_torch(
-            sd["layers.2.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_2_fc2_bias = ttnn.from_torch(
             sd["layers.2.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -670,42 +448,6 @@ class VoxtralEncoder:
             sd["layers.2.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_2_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.3.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_3_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.3.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.3.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_3_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.3.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_3_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.3.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.3.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_3_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.3.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_3_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.3.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.3.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_3_self_attn_out_proj_weight = ttnn.from_torch(
@@ -733,17 +475,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.3.activation_fn  (GELU)
 
         # op-REUSE: layers.3.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_3_fc1_weight = ttnn.from_torch(
-            sd["layers.3.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_3_fc1_bias = ttnn.from_torch(
             sd["layers.3.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.3.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_3_fc2_weight = ttnn.from_torch(
-            sd["layers.3.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_3_fc2_bias = ttnn.from_torch(
             sd["layers.3.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -756,42 +492,6 @@ class VoxtralEncoder:
             sd["layers.3.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_3_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.4.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_4_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.4.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.4.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_4_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.4.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_4_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.4.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.4.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_4_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.4.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_4_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.4.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.4.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_4_self_attn_out_proj_weight = ttnn.from_torch(
@@ -819,17 +519,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.4.activation_fn  (GELU)
 
         # op-REUSE: layers.4.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_4_fc1_weight = ttnn.from_torch(
-            sd["layers.4.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_4_fc1_bias = ttnn.from_torch(
             sd["layers.4.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.4.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_4_fc2_weight = ttnn.from_torch(
-            sd["layers.4.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_4_fc2_bias = ttnn.from_torch(
             sd["layers.4.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -842,42 +536,6 @@ class VoxtralEncoder:
             sd["layers.4.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_4_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.5.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_5_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.5.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.5.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_5_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.5.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_5_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.5.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.5.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_5_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.5.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_5_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.5.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.5.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_5_self_attn_out_proj_weight = ttnn.from_torch(
@@ -905,17 +563,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.5.activation_fn  (GELU)
 
         # op-REUSE: layers.5.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_5_fc1_weight = ttnn.from_torch(
-            sd["layers.5.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_5_fc1_bias = ttnn.from_torch(
             sd["layers.5.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.5.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_5_fc2_weight = ttnn.from_torch(
-            sd["layers.5.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_5_fc2_bias = ttnn.from_torch(
             sd["layers.5.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -928,42 +580,6 @@ class VoxtralEncoder:
             sd["layers.5.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_5_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.6.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_6_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.6.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.6.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_6_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.6.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_6_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.6.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.6.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_6_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.6.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_6_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.6.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.6.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_6_self_attn_out_proj_weight = ttnn.from_torch(
@@ -991,17 +607,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.6.activation_fn  (GELU)
 
         # op-REUSE: layers.6.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_6_fc1_weight = ttnn.from_torch(
-            sd["layers.6.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_6_fc1_bias = ttnn.from_torch(
             sd["layers.6.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.6.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_6_fc2_weight = ttnn.from_torch(
-            sd["layers.6.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_6_fc2_bias = ttnn.from_torch(
             sd["layers.6.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -1014,42 +624,6 @@ class VoxtralEncoder:
             sd["layers.6.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_6_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.7.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_7_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.7.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.7.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_7_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.7.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_7_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.7.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.7.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_7_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.7.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_7_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.7.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.7.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_7_self_attn_out_proj_weight = ttnn.from_torch(
@@ -1077,17 +651,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.7.activation_fn  (GELU)
 
         # op-REUSE: layers.7.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_7_fc1_weight = ttnn.from_torch(
-            sd["layers.7.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_7_fc1_bias = ttnn.from_torch(
             sd["layers.7.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.7.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_7_fc2_weight = ttnn.from_torch(
-            sd["layers.7.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_7_fc2_bias = ttnn.from_torch(
             sd["layers.7.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -1100,42 +668,6 @@ class VoxtralEncoder:
             sd["layers.7.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_7_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.8.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_8_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.8.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.8.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_8_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.8.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_8_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.8.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.8.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_8_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.8.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_8_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.8.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.8.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_8_self_attn_out_proj_weight = ttnn.from_torch(
@@ -1163,17 +695,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.8.activation_fn  (GELU)
 
         # op-REUSE: layers.8.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_8_fc1_weight = ttnn.from_torch(
-            sd["layers.8.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_8_fc1_bias = ttnn.from_torch(
             sd["layers.8.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.8.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_8_fc2_weight = ttnn.from_torch(
-            sd["layers.8.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_8_fc2_bias = ttnn.from_torch(
             sd["layers.8.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -1186,42 +712,6 @@ class VoxtralEncoder:
             sd["layers.8.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_8_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.9.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_9_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.9.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.9.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_9_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.9.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_9_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.9.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.9.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_9_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.9.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_9_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.9.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.9.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_9_self_attn_out_proj_weight = ttnn.from_torch(
@@ -1249,17 +739,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.9.activation_fn  (GELU)
 
         # op-REUSE: layers.9.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_9_fc1_weight = ttnn.from_torch(
-            sd["layers.9.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_9_fc1_bias = ttnn.from_torch(
             sd["layers.9.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.9.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_9_fc2_weight = ttnn.from_torch(
-            sd["layers.9.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_9_fc2_bias = ttnn.from_torch(
             sd["layers.9.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -1272,42 +756,6 @@ class VoxtralEncoder:
             sd["layers.9.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_9_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.10.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_10_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.10.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.10.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_10_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.10.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_10_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.10.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.10.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_10_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.10.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_10_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.10.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.10.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_10_self_attn_out_proj_weight = ttnn.from_torch(
@@ -1335,17 +783,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.10.activation_fn  (GELU)
 
         # op-REUSE: layers.10.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_10_fc1_weight = ttnn.from_torch(
-            sd["layers.10.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_10_fc1_bias = ttnn.from_torch(
             sd["layers.10.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.10.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_10_fc2_weight = ttnn.from_torch(
-            sd["layers.10.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_10_fc2_bias = ttnn.from_torch(
             sd["layers.10.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -1358,42 +800,6 @@ class VoxtralEncoder:
             sd["layers.10.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_10_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.11.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_11_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.11.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.11.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_11_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.11.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_11_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.11.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.11.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_11_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.11.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_11_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.11.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.11.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_11_self_attn_out_proj_weight = ttnn.from_torch(
@@ -1421,17 +827,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.11.activation_fn  (GELU)
 
         # op-REUSE: layers.11.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_11_fc1_weight = ttnn.from_torch(
-            sd["layers.11.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_11_fc1_bias = ttnn.from_torch(
             sd["layers.11.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.11.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_11_fc2_weight = ttnn.from_torch(
-            sd["layers.11.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_11_fc2_bias = ttnn.from_torch(
             sd["layers.11.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -1444,42 +844,6 @@ class VoxtralEncoder:
             sd["layers.11.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_11_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.12.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_12_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.12.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.12.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_12_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.12.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_12_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.12.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.12.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_12_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.12.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_12_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.12.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.12.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_12_self_attn_out_proj_weight = ttnn.from_torch(
@@ -1507,17 +871,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.12.activation_fn  (GELU)
 
         # op-REUSE: layers.12.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_12_fc1_weight = ttnn.from_torch(
-            sd["layers.12.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_12_fc1_bias = ttnn.from_torch(
             sd["layers.12.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.12.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_12_fc2_weight = ttnn.from_torch(
-            sd["layers.12.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_12_fc2_bias = ttnn.from_torch(
             sd["layers.12.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -1530,42 +888,6 @@ class VoxtralEncoder:
             sd["layers.12.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_12_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.13.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_13_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.13.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.13.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_13_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.13.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_13_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.13.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.13.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_13_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.13.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_13_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.13.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.13.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_13_self_attn_out_proj_weight = ttnn.from_torch(
@@ -1593,17 +915,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.13.activation_fn  (GELU)
 
         # op-REUSE: layers.13.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_13_fc1_weight = ttnn.from_torch(
-            sd["layers.13.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_13_fc1_bias = ttnn.from_torch(
             sd["layers.13.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.13.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_13_fc2_weight = ttnn.from_torch(
-            sd["layers.13.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_13_fc2_bias = ttnn.from_torch(
             sd["layers.13.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -1616,42 +932,6 @@ class VoxtralEncoder:
             sd["layers.13.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_13_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.14.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_14_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.14.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.14.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_14_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.14.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_14_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.14.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.14.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_14_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.14.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_14_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.14.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.14.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_14_self_attn_out_proj_weight = ttnn.from_torch(
@@ -1679,17 +959,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.14.activation_fn  (GELU)
 
         # op-REUSE: layers.14.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_14_fc1_weight = ttnn.from_torch(
-            sd["layers.14.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_14_fc1_bias = ttnn.from_torch(
             sd["layers.14.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.14.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_14_fc2_weight = ttnn.from_torch(
-            sd["layers.14.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_14_fc2_bias = ttnn.from_torch(
             sd["layers.14.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -1702,42 +976,6 @@ class VoxtralEncoder:
             sd["layers.14.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_14_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.15.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_15_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.15.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.15.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_15_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.15.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_15_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.15.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.15.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_15_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.15.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_15_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.15.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.15.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_15_self_attn_out_proj_weight = ttnn.from_torch(
@@ -1765,17 +1003,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.15.activation_fn  (GELU)
 
         # op-REUSE: layers.15.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_15_fc1_weight = ttnn.from_torch(
-            sd["layers.15.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_15_fc1_bias = ttnn.from_torch(
             sd["layers.15.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.15.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_15_fc2_weight = ttnn.from_torch(
-            sd["layers.15.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_15_fc2_bias = ttnn.from_torch(
             sd["layers.15.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -1788,42 +1020,6 @@ class VoxtralEncoder:
             sd["layers.15.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_15_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.16.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_16_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.16.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.16.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_16_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.16.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_16_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.16.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.16.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_16_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.16.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_16_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.16.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.16.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_16_self_attn_out_proj_weight = ttnn.from_torch(
@@ -1851,17 +1047,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.16.activation_fn  (GELU)
 
         # op-REUSE: layers.16.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_16_fc1_weight = ttnn.from_torch(
-            sd["layers.16.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_16_fc1_bias = ttnn.from_torch(
             sd["layers.16.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.16.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_16_fc2_weight = ttnn.from_torch(
-            sd["layers.16.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_16_fc2_bias = ttnn.from_torch(
             sd["layers.16.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -1874,42 +1064,6 @@ class VoxtralEncoder:
             sd["layers.16.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_16_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.17.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_17_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.17.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.17.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_17_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.17.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_17_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.17.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.17.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_17_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.17.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_17_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.17.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.17.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_17_self_attn_out_proj_weight = ttnn.from_torch(
@@ -1937,17 +1091,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.17.activation_fn  (GELU)
 
         # op-REUSE: layers.17.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_17_fc1_weight = ttnn.from_torch(
-            sd["layers.17.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_17_fc1_bias = ttnn.from_torch(
             sd["layers.17.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.17.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_17_fc2_weight = ttnn.from_torch(
-            sd["layers.17.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_17_fc2_bias = ttnn.from_torch(
             sd["layers.17.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -1960,42 +1108,6 @@ class VoxtralEncoder:
             sd["layers.17.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_17_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.18.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_18_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.18.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.18.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_18_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.18.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_18_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.18.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.18.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_18_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.18.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_18_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.18.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.18.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_18_self_attn_out_proj_weight = ttnn.from_torch(
@@ -2023,17 +1135,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.18.activation_fn  (GELU)
 
         # op-REUSE: layers.18.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_18_fc1_weight = ttnn.from_torch(
-            sd["layers.18.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_18_fc1_bias = ttnn.from_torch(
             sd["layers.18.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.18.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_18_fc2_weight = ttnn.from_torch(
-            sd["layers.18.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_18_fc2_bias = ttnn.from_torch(
             sd["layers.18.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -2046,42 +1152,6 @@ class VoxtralEncoder:
             sd["layers.18.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_18_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.19.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_19_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.19.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.19.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_19_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.19.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_19_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.19.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.19.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_19_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.19.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_19_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.19.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.19.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_19_self_attn_out_proj_weight = ttnn.from_torch(
@@ -2109,17 +1179,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.19.activation_fn  (GELU)
 
         # op-REUSE: layers.19.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_19_fc1_weight = ttnn.from_torch(
-            sd["layers.19.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_19_fc1_bias = ttnn.from_torch(
             sd["layers.19.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.19.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_19_fc2_weight = ttnn.from_torch(
-            sd["layers.19.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_19_fc2_bias = ttnn.from_torch(
             sd["layers.19.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -2132,42 +1196,6 @@ class VoxtralEncoder:
             sd["layers.19.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_19_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.20.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_20_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.20.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.20.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_20_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.20.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_20_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.20.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.20.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_20_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.20.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_20_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.20.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.20.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_20_self_attn_out_proj_weight = ttnn.from_torch(
@@ -2195,17 +1223,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.20.activation_fn  (GELU)
 
         # op-REUSE: layers.20.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_20_fc1_weight = ttnn.from_torch(
-            sd["layers.20.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_20_fc1_bias = ttnn.from_torch(
             sd["layers.20.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.20.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_20_fc2_weight = ttnn.from_torch(
-            sd["layers.20.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_20_fc2_bias = ttnn.from_torch(
             sd["layers.20.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -2218,42 +1240,6 @@ class VoxtralEncoder:
             sd["layers.20.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_20_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.21.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_21_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.21.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.21.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_21_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.21.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_21_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.21.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.21.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_21_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.21.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_21_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.21.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.21.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_21_self_attn_out_proj_weight = ttnn.from_torch(
@@ -2281,17 +1267,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.21.activation_fn  (GELU)
 
         # op-REUSE: layers.21.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_21_fc1_weight = ttnn.from_torch(
-            sd["layers.21.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_21_fc1_bias = ttnn.from_torch(
             sd["layers.21.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.21.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_21_fc2_weight = ttnn.from_torch(
-            sd["layers.21.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_21_fc2_bias = ttnn.from_torch(
             sd["layers.21.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -2304,42 +1284,6 @@ class VoxtralEncoder:
             sd["layers.21.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_21_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.22.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_22_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.22.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.22.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_22_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.22.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_22_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.22.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.22.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_22_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.22.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_22_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.22.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.22.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_22_self_attn_out_proj_weight = ttnn.from_torch(
@@ -2367,17 +1311,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.22.activation_fn  (GELU)
 
         # op-REUSE: layers.22.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_22_fc1_weight = ttnn.from_torch(
-            sd["layers.22.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_22_fc1_bias = ttnn.from_torch(
             sd["layers.22.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.22.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_22_fc2_weight = ttnn.from_torch(
-            sd["layers.22.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_22_fc2_bias = ttnn.from_torch(
             sd["layers.22.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -2390,42 +1328,6 @@ class VoxtralEncoder:
             sd["layers.22.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_22_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.23.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_23_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.23.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.23.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_23_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.23.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_23_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.23.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.23.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_23_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.23.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_23_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.23.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.23.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_23_self_attn_out_proj_weight = ttnn.from_torch(
@@ -2453,17 +1355,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.23.activation_fn  (GELU)
 
         # op-REUSE: layers.23.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_23_fc1_weight = ttnn.from_torch(
-            sd["layers.23.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_23_fc1_bias = ttnn.from_torch(
             sd["layers.23.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.23.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_23_fc2_weight = ttnn.from_torch(
-            sd["layers.23.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_23_fc2_bias = ttnn.from_torch(
             sd["layers.23.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -2476,42 +1372,6 @@ class VoxtralEncoder:
             sd["layers.23.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_23_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.24.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_24_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.24.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.24.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_24_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.24.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_24_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.24.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.24.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_24_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.24.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_24_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.24.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.24.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_24_self_attn_out_proj_weight = ttnn.from_torch(
@@ -2539,17 +1399,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.24.activation_fn  (GELU)
 
         # op-REUSE: layers.24.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_24_fc1_weight = ttnn.from_torch(
-            sd["layers.24.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_24_fc1_bias = ttnn.from_torch(
             sd["layers.24.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.24.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_24_fc2_weight = ttnn.from_torch(
-            sd["layers.24.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_24_fc2_bias = ttnn.from_torch(
             sd["layers.24.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -2562,42 +1416,6 @@ class VoxtralEncoder:
             sd["layers.24.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_24_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.25.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_25_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.25.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.25.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_25_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.25.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_25_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.25.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.25.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_25_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.25.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_25_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.25.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.25.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_25_self_attn_out_proj_weight = ttnn.from_torch(
@@ -2625,17 +1443,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.25.activation_fn  (GELU)
 
         # op-REUSE: layers.25.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_25_fc1_weight = ttnn.from_torch(
-            sd["layers.25.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_25_fc1_bias = ttnn.from_torch(
             sd["layers.25.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.25.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_25_fc2_weight = ttnn.from_torch(
-            sd["layers.25.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_25_fc2_bias = ttnn.from_torch(
             sd["layers.25.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -2648,42 +1460,6 @@ class VoxtralEncoder:
             sd["layers.25.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_25_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.26.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_26_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.26.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.26.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_26_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.26.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_26_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.26.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.26.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_26_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.26.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_26_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.26.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.26.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_26_self_attn_out_proj_weight = ttnn.from_torch(
@@ -2711,17 +1487,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.26.activation_fn  (GELU)
 
         # op-REUSE: layers.26.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_26_fc1_weight = ttnn.from_torch(
-            sd["layers.26.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_26_fc1_bias = ttnn.from_torch(
             sd["layers.26.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.26.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_26_fc2_weight = ttnn.from_torch(
-            sd["layers.26.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_26_fc2_bias = ttnn.from_torch(
             sd["layers.26.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -2734,42 +1504,6 @@ class VoxtralEncoder:
             sd["layers.26.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_26_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.27.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_27_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.27.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.27.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_27_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.27.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_27_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.27.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.27.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_27_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.27.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_27_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.27.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.27.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_27_self_attn_out_proj_weight = ttnn.from_torch(
@@ -2797,17 +1531,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.27.activation_fn  (GELU)
 
         # op-REUSE: layers.27.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_27_fc1_weight = ttnn.from_torch(
-            sd["layers.27.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_27_fc1_bias = ttnn.from_torch(
             sd["layers.27.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.27.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_27_fc2_weight = ttnn.from_torch(
-            sd["layers.27.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_27_fc2_bias = ttnn.from_torch(
             sd["layers.27.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -2820,42 +1548,6 @@ class VoxtralEncoder:
             sd["layers.27.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_27_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.28.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_28_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.28.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.28.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_28_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.28.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_28_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.28.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.28.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_28_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.28.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_28_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.28.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.28.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_28_self_attn_out_proj_weight = ttnn.from_torch(
@@ -2883,17 +1575,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.28.activation_fn  (GELU)
 
         # op-REUSE: layers.28.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_28_fc1_weight = ttnn.from_torch(
-            sd["layers.28.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_28_fc1_bias = ttnn.from_torch(
             sd["layers.28.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.28.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_28_fc2_weight = ttnn.from_torch(
-            sd["layers.28.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_28_fc2_bias = ttnn.from_torch(
             sd["layers.28.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -2906,42 +1592,6 @@ class VoxtralEncoder:
             sd["layers.28.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_28_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.29.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_29_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.29.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.29.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_29_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.29.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_29_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.29.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.29.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_29_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.29.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_29_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.29.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.29.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_29_self_attn_out_proj_weight = ttnn.from_torch(
@@ -2969,17 +1619,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.29.activation_fn  (GELU)
 
         # op-REUSE: layers.29.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_29_fc1_weight = ttnn.from_torch(
-            sd["layers.29.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_29_fc1_bias = ttnn.from_torch(
             sd["layers.29.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.29.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_29_fc2_weight = ttnn.from_torch(
-            sd["layers.29.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_29_fc2_bias = ttnn.from_torch(
             sd["layers.29.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -2992,42 +1636,6 @@ class VoxtralEncoder:
             sd["layers.29.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_29_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.30.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_30_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.30.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.30.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_30_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.30.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_30_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.30.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.30.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_30_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.30.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_30_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.30.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.30.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_30_self_attn_out_proj_weight = ttnn.from_torch(
@@ -3055,17 +1663,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.30.activation_fn  (GELU)
 
         # op-REUSE: layers.30.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_30_fc1_weight = ttnn.from_torch(
-            sd["layers.30.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_30_fc1_bias = ttnn.from_torch(
             sd["layers.30.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.30.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_30_fc2_weight = ttnn.from_torch(
-            sd["layers.30.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_30_fc2_bias = ttnn.from_torch(
             sd["layers.30.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -3078,42 +1680,6 @@ class VoxtralEncoder:
             sd["layers.30.final_layer_norm.bias"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         self._eps_layers_30_final_layer_norm = 1e-05
-
-        # op-REUSE: layers.31.self_attn.k_proj  (Linear 1280 -> 1280, bias=False)
-        self.w_layers_31_self_attn_k_proj_weight = ttnn.from_torch(
-            sd["layers.31.self_attn.k_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.31.self_attn.v_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_31_self_attn_v_proj_weight = ttnn.from_torch(
-            sd["layers.31.self_attn.v_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_31_self_attn_v_proj_bias = ttnn.from_torch(
-            sd["layers.31.self_attn.v_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-
-        # op-REUSE: layers.31.self_attn.q_proj  (Linear 1280 -> 1280, bias=True)
-        self.w_layers_31_self_attn_q_proj_weight = ttnn.from_torch(
-            sd["layers.31.self_attn.q_proj.weight"].T.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
-        self.w_layers_31_self_attn_q_proj_bias = ttnn.from_torch(
-            sd["layers.31.self_attn.q_proj.bias"].reshape(1, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-        )
 
         # op-REUSE: layers.31.self_attn.out_proj  (Linear 1280 -> 1280, bias=True)
         self.w_layers_31_self_attn_out_proj_weight = ttnn.from_torch(
@@ -3141,17 +1707,11 @@ class VoxtralEncoder:
         # op-REUSE: layers.31.activation_fn  (GELU)
 
         # op-REUSE: layers.31.fc1  (Linear 1280 -> 5120, bias=True)
-        self.w_layers_31_fc1_weight = ttnn.from_torch(
-            sd["layers.31.fc1.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_31_fc1_bias = ttnn.from_torch(
             sd["layers.31.fc1.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
         # op-REUSE: layers.31.fc2  (Linear 5120 -> 1280, bias=True)
-        self.w_layers_31_fc2_weight = ttnn.from_torch(
-            sd["layers.31.fc2.weight"].T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-        )
         self.w_layers_31_fc2_bias = ttnn.from_torch(
             sd["layers.31.fc2.bias"].reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
@@ -3349,15 +1909,6 @@ class VoxtralEncoder:
     def _apply_embed_positions(self, indices):
         return ttnn.embedding(indices, self.w_embed_positions_weight)
 
-    def _apply_layers_0_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_0_self_attn_k_proj_weight)
-
-    def _apply_layers_0_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_0_self_attn_v_proj_weight, bias=self.w_layers_0_self_attn_v_proj_bias)
-
-    def _apply_layers_0_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_0_self_attn_q_proj_weight, bias=self.w_layers_0_self_attn_q_proj_bias)
-
     def _apply_layers_0_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_0_self_attn_out_proj_weight, bias=self.w_layers_0_self_attn_out_proj_bias)
 
@@ -3385,15 +1936,6 @@ class VoxtralEncoder:
             weight=self.w_layers_0_final_layer_norm_weight,
             bias=self.w_layers_0_final_layer_norm_bias,
         )
-
-    def _apply_layers_1_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_1_self_attn_k_proj_weight)
-
-    def _apply_layers_1_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_1_self_attn_v_proj_weight, bias=self.w_layers_1_self_attn_v_proj_bias)
-
-    def _apply_layers_1_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_1_self_attn_q_proj_weight, bias=self.w_layers_1_self_attn_q_proj_bias)
 
     def _apply_layers_1_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_1_self_attn_out_proj_weight, bias=self.w_layers_1_self_attn_out_proj_bias)
@@ -3423,15 +1965,6 @@ class VoxtralEncoder:
             bias=self.w_layers_1_final_layer_norm_bias,
         )
 
-    def _apply_layers_2_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_2_self_attn_k_proj_weight)
-
-    def _apply_layers_2_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_2_self_attn_v_proj_weight, bias=self.w_layers_2_self_attn_v_proj_bias)
-
-    def _apply_layers_2_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_2_self_attn_q_proj_weight, bias=self.w_layers_2_self_attn_q_proj_bias)
-
     def _apply_layers_2_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_2_self_attn_out_proj_weight, bias=self.w_layers_2_self_attn_out_proj_bias)
 
@@ -3459,15 +1992,6 @@ class VoxtralEncoder:
             weight=self.w_layers_2_final_layer_norm_weight,
             bias=self.w_layers_2_final_layer_norm_bias,
         )
-
-    def _apply_layers_3_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_3_self_attn_k_proj_weight)
-
-    def _apply_layers_3_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_3_self_attn_v_proj_weight, bias=self.w_layers_3_self_attn_v_proj_bias)
-
-    def _apply_layers_3_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_3_self_attn_q_proj_weight, bias=self.w_layers_3_self_attn_q_proj_bias)
 
     def _apply_layers_3_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_3_self_attn_out_proj_weight, bias=self.w_layers_3_self_attn_out_proj_bias)
@@ -3497,15 +2021,6 @@ class VoxtralEncoder:
             bias=self.w_layers_3_final_layer_norm_bias,
         )
 
-    def _apply_layers_4_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_4_self_attn_k_proj_weight)
-
-    def _apply_layers_4_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_4_self_attn_v_proj_weight, bias=self.w_layers_4_self_attn_v_proj_bias)
-
-    def _apply_layers_4_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_4_self_attn_q_proj_weight, bias=self.w_layers_4_self_attn_q_proj_bias)
-
     def _apply_layers_4_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_4_self_attn_out_proj_weight, bias=self.w_layers_4_self_attn_out_proj_bias)
 
@@ -3533,15 +2048,6 @@ class VoxtralEncoder:
             weight=self.w_layers_4_final_layer_norm_weight,
             bias=self.w_layers_4_final_layer_norm_bias,
         )
-
-    def _apply_layers_5_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_5_self_attn_k_proj_weight)
-
-    def _apply_layers_5_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_5_self_attn_v_proj_weight, bias=self.w_layers_5_self_attn_v_proj_bias)
-
-    def _apply_layers_5_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_5_self_attn_q_proj_weight, bias=self.w_layers_5_self_attn_q_proj_bias)
 
     def _apply_layers_5_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_5_self_attn_out_proj_weight, bias=self.w_layers_5_self_attn_out_proj_bias)
@@ -3571,15 +2077,6 @@ class VoxtralEncoder:
             bias=self.w_layers_5_final_layer_norm_bias,
         )
 
-    def _apply_layers_6_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_6_self_attn_k_proj_weight)
-
-    def _apply_layers_6_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_6_self_attn_v_proj_weight, bias=self.w_layers_6_self_attn_v_proj_bias)
-
-    def _apply_layers_6_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_6_self_attn_q_proj_weight, bias=self.w_layers_6_self_attn_q_proj_bias)
-
     def _apply_layers_6_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_6_self_attn_out_proj_weight, bias=self.w_layers_6_self_attn_out_proj_bias)
 
@@ -3607,15 +2104,6 @@ class VoxtralEncoder:
             weight=self.w_layers_6_final_layer_norm_weight,
             bias=self.w_layers_6_final_layer_norm_bias,
         )
-
-    def _apply_layers_7_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_7_self_attn_k_proj_weight)
-
-    def _apply_layers_7_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_7_self_attn_v_proj_weight, bias=self.w_layers_7_self_attn_v_proj_bias)
-
-    def _apply_layers_7_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_7_self_attn_q_proj_weight, bias=self.w_layers_7_self_attn_q_proj_bias)
 
     def _apply_layers_7_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_7_self_attn_out_proj_weight, bias=self.w_layers_7_self_attn_out_proj_bias)
@@ -3645,15 +2133,6 @@ class VoxtralEncoder:
             bias=self.w_layers_7_final_layer_norm_bias,
         )
 
-    def _apply_layers_8_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_8_self_attn_k_proj_weight)
-
-    def _apply_layers_8_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_8_self_attn_v_proj_weight, bias=self.w_layers_8_self_attn_v_proj_bias)
-
-    def _apply_layers_8_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_8_self_attn_q_proj_weight, bias=self.w_layers_8_self_attn_q_proj_bias)
-
     def _apply_layers_8_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_8_self_attn_out_proj_weight, bias=self.w_layers_8_self_attn_out_proj_bias)
 
@@ -3681,15 +2160,6 @@ class VoxtralEncoder:
             weight=self.w_layers_8_final_layer_norm_weight,
             bias=self.w_layers_8_final_layer_norm_bias,
         )
-
-    def _apply_layers_9_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_9_self_attn_k_proj_weight)
-
-    def _apply_layers_9_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_9_self_attn_v_proj_weight, bias=self.w_layers_9_self_attn_v_proj_bias)
-
-    def _apply_layers_9_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_9_self_attn_q_proj_weight, bias=self.w_layers_9_self_attn_q_proj_bias)
 
     def _apply_layers_9_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_9_self_attn_out_proj_weight, bias=self.w_layers_9_self_attn_out_proj_bias)
@@ -3719,15 +2189,6 @@ class VoxtralEncoder:
             bias=self.w_layers_9_final_layer_norm_bias,
         )
 
-    def _apply_layers_10_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_10_self_attn_k_proj_weight)
-
-    def _apply_layers_10_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_10_self_attn_v_proj_weight, bias=self.w_layers_10_self_attn_v_proj_bias)
-
-    def _apply_layers_10_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_10_self_attn_q_proj_weight, bias=self.w_layers_10_self_attn_q_proj_bias)
-
     def _apply_layers_10_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_10_self_attn_out_proj_weight, bias=self.w_layers_10_self_attn_out_proj_bias)
 
@@ -3755,15 +2216,6 @@ class VoxtralEncoder:
             weight=self.w_layers_10_final_layer_norm_weight,
             bias=self.w_layers_10_final_layer_norm_bias,
         )
-
-    def _apply_layers_11_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_11_self_attn_k_proj_weight)
-
-    def _apply_layers_11_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_11_self_attn_v_proj_weight, bias=self.w_layers_11_self_attn_v_proj_bias)
-
-    def _apply_layers_11_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_11_self_attn_q_proj_weight, bias=self.w_layers_11_self_attn_q_proj_bias)
 
     def _apply_layers_11_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_11_self_attn_out_proj_weight, bias=self.w_layers_11_self_attn_out_proj_bias)
@@ -3793,15 +2245,6 @@ class VoxtralEncoder:
             bias=self.w_layers_11_final_layer_norm_bias,
         )
 
-    def _apply_layers_12_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_12_self_attn_k_proj_weight)
-
-    def _apply_layers_12_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_12_self_attn_v_proj_weight, bias=self.w_layers_12_self_attn_v_proj_bias)
-
-    def _apply_layers_12_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_12_self_attn_q_proj_weight, bias=self.w_layers_12_self_attn_q_proj_bias)
-
     def _apply_layers_12_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_12_self_attn_out_proj_weight, bias=self.w_layers_12_self_attn_out_proj_bias)
 
@@ -3829,15 +2272,6 @@ class VoxtralEncoder:
             weight=self.w_layers_12_final_layer_norm_weight,
             bias=self.w_layers_12_final_layer_norm_bias,
         )
-
-    def _apply_layers_13_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_13_self_attn_k_proj_weight)
-
-    def _apply_layers_13_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_13_self_attn_v_proj_weight, bias=self.w_layers_13_self_attn_v_proj_bias)
-
-    def _apply_layers_13_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_13_self_attn_q_proj_weight, bias=self.w_layers_13_self_attn_q_proj_bias)
 
     def _apply_layers_13_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_13_self_attn_out_proj_weight, bias=self.w_layers_13_self_attn_out_proj_bias)
@@ -3867,15 +2301,6 @@ class VoxtralEncoder:
             bias=self.w_layers_13_final_layer_norm_bias,
         )
 
-    def _apply_layers_14_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_14_self_attn_k_proj_weight)
-
-    def _apply_layers_14_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_14_self_attn_v_proj_weight, bias=self.w_layers_14_self_attn_v_proj_bias)
-
-    def _apply_layers_14_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_14_self_attn_q_proj_weight, bias=self.w_layers_14_self_attn_q_proj_bias)
-
     def _apply_layers_14_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_14_self_attn_out_proj_weight, bias=self.w_layers_14_self_attn_out_proj_bias)
 
@@ -3903,15 +2328,6 @@ class VoxtralEncoder:
             weight=self.w_layers_14_final_layer_norm_weight,
             bias=self.w_layers_14_final_layer_norm_bias,
         )
-
-    def _apply_layers_15_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_15_self_attn_k_proj_weight)
-
-    def _apply_layers_15_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_15_self_attn_v_proj_weight, bias=self.w_layers_15_self_attn_v_proj_bias)
-
-    def _apply_layers_15_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_15_self_attn_q_proj_weight, bias=self.w_layers_15_self_attn_q_proj_bias)
 
     def _apply_layers_15_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_15_self_attn_out_proj_weight, bias=self.w_layers_15_self_attn_out_proj_bias)
@@ -3941,15 +2357,6 @@ class VoxtralEncoder:
             bias=self.w_layers_15_final_layer_norm_bias,
         )
 
-    def _apply_layers_16_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_16_self_attn_k_proj_weight)
-
-    def _apply_layers_16_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_16_self_attn_v_proj_weight, bias=self.w_layers_16_self_attn_v_proj_bias)
-
-    def _apply_layers_16_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_16_self_attn_q_proj_weight, bias=self.w_layers_16_self_attn_q_proj_bias)
-
     def _apply_layers_16_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_16_self_attn_out_proj_weight, bias=self.w_layers_16_self_attn_out_proj_bias)
 
@@ -3977,15 +2384,6 @@ class VoxtralEncoder:
             weight=self.w_layers_16_final_layer_norm_weight,
             bias=self.w_layers_16_final_layer_norm_bias,
         )
-
-    def _apply_layers_17_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_17_self_attn_k_proj_weight)
-
-    def _apply_layers_17_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_17_self_attn_v_proj_weight, bias=self.w_layers_17_self_attn_v_proj_bias)
-
-    def _apply_layers_17_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_17_self_attn_q_proj_weight, bias=self.w_layers_17_self_attn_q_proj_bias)
 
     def _apply_layers_17_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_17_self_attn_out_proj_weight, bias=self.w_layers_17_self_attn_out_proj_bias)
@@ -4015,15 +2413,6 @@ class VoxtralEncoder:
             bias=self.w_layers_17_final_layer_norm_bias,
         )
 
-    def _apply_layers_18_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_18_self_attn_k_proj_weight)
-
-    def _apply_layers_18_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_18_self_attn_v_proj_weight, bias=self.w_layers_18_self_attn_v_proj_bias)
-
-    def _apply_layers_18_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_18_self_attn_q_proj_weight, bias=self.w_layers_18_self_attn_q_proj_bias)
-
     def _apply_layers_18_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_18_self_attn_out_proj_weight, bias=self.w_layers_18_self_attn_out_proj_bias)
 
@@ -4051,15 +2440,6 @@ class VoxtralEncoder:
             weight=self.w_layers_18_final_layer_norm_weight,
             bias=self.w_layers_18_final_layer_norm_bias,
         )
-
-    def _apply_layers_19_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_19_self_attn_k_proj_weight)
-
-    def _apply_layers_19_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_19_self_attn_v_proj_weight, bias=self.w_layers_19_self_attn_v_proj_bias)
-
-    def _apply_layers_19_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_19_self_attn_q_proj_weight, bias=self.w_layers_19_self_attn_q_proj_bias)
 
     def _apply_layers_19_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_19_self_attn_out_proj_weight, bias=self.w_layers_19_self_attn_out_proj_bias)
@@ -4089,15 +2469,6 @@ class VoxtralEncoder:
             bias=self.w_layers_19_final_layer_norm_bias,
         )
 
-    def _apply_layers_20_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_20_self_attn_k_proj_weight)
-
-    def _apply_layers_20_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_20_self_attn_v_proj_weight, bias=self.w_layers_20_self_attn_v_proj_bias)
-
-    def _apply_layers_20_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_20_self_attn_q_proj_weight, bias=self.w_layers_20_self_attn_q_proj_bias)
-
     def _apply_layers_20_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_20_self_attn_out_proj_weight, bias=self.w_layers_20_self_attn_out_proj_bias)
 
@@ -4125,15 +2496,6 @@ class VoxtralEncoder:
             weight=self.w_layers_20_final_layer_norm_weight,
             bias=self.w_layers_20_final_layer_norm_bias,
         )
-
-    def _apply_layers_21_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_21_self_attn_k_proj_weight)
-
-    def _apply_layers_21_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_21_self_attn_v_proj_weight, bias=self.w_layers_21_self_attn_v_proj_bias)
-
-    def _apply_layers_21_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_21_self_attn_q_proj_weight, bias=self.w_layers_21_self_attn_q_proj_bias)
 
     def _apply_layers_21_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_21_self_attn_out_proj_weight, bias=self.w_layers_21_self_attn_out_proj_bias)
@@ -4163,15 +2525,6 @@ class VoxtralEncoder:
             bias=self.w_layers_21_final_layer_norm_bias,
         )
 
-    def _apply_layers_22_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_22_self_attn_k_proj_weight)
-
-    def _apply_layers_22_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_22_self_attn_v_proj_weight, bias=self.w_layers_22_self_attn_v_proj_bias)
-
-    def _apply_layers_22_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_22_self_attn_q_proj_weight, bias=self.w_layers_22_self_attn_q_proj_bias)
-
     def _apply_layers_22_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_22_self_attn_out_proj_weight, bias=self.w_layers_22_self_attn_out_proj_bias)
 
@@ -4199,15 +2552,6 @@ class VoxtralEncoder:
             weight=self.w_layers_22_final_layer_norm_weight,
             bias=self.w_layers_22_final_layer_norm_bias,
         )
-
-    def _apply_layers_23_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_23_self_attn_k_proj_weight)
-
-    def _apply_layers_23_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_23_self_attn_v_proj_weight, bias=self.w_layers_23_self_attn_v_proj_bias)
-
-    def _apply_layers_23_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_23_self_attn_q_proj_weight, bias=self.w_layers_23_self_attn_q_proj_bias)
 
     def _apply_layers_23_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_23_self_attn_out_proj_weight, bias=self.w_layers_23_self_attn_out_proj_bias)
@@ -4237,15 +2581,6 @@ class VoxtralEncoder:
             bias=self.w_layers_23_final_layer_norm_bias,
         )
 
-    def _apply_layers_24_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_24_self_attn_k_proj_weight)
-
-    def _apply_layers_24_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_24_self_attn_v_proj_weight, bias=self.w_layers_24_self_attn_v_proj_bias)
-
-    def _apply_layers_24_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_24_self_attn_q_proj_weight, bias=self.w_layers_24_self_attn_q_proj_bias)
-
     def _apply_layers_24_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_24_self_attn_out_proj_weight, bias=self.w_layers_24_self_attn_out_proj_bias)
 
@@ -4273,15 +2608,6 @@ class VoxtralEncoder:
             weight=self.w_layers_24_final_layer_norm_weight,
             bias=self.w_layers_24_final_layer_norm_bias,
         )
-
-    def _apply_layers_25_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_25_self_attn_k_proj_weight)
-
-    def _apply_layers_25_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_25_self_attn_v_proj_weight, bias=self.w_layers_25_self_attn_v_proj_bias)
-
-    def _apply_layers_25_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_25_self_attn_q_proj_weight, bias=self.w_layers_25_self_attn_q_proj_bias)
 
     def _apply_layers_25_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_25_self_attn_out_proj_weight, bias=self.w_layers_25_self_attn_out_proj_bias)
@@ -4311,15 +2637,6 @@ class VoxtralEncoder:
             bias=self.w_layers_25_final_layer_norm_bias,
         )
 
-    def _apply_layers_26_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_26_self_attn_k_proj_weight)
-
-    def _apply_layers_26_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_26_self_attn_v_proj_weight, bias=self.w_layers_26_self_attn_v_proj_bias)
-
-    def _apply_layers_26_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_26_self_attn_q_proj_weight, bias=self.w_layers_26_self_attn_q_proj_bias)
-
     def _apply_layers_26_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_26_self_attn_out_proj_weight, bias=self.w_layers_26_self_attn_out_proj_bias)
 
@@ -4347,15 +2664,6 @@ class VoxtralEncoder:
             weight=self.w_layers_26_final_layer_norm_weight,
             bias=self.w_layers_26_final_layer_norm_bias,
         )
-
-    def _apply_layers_27_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_27_self_attn_k_proj_weight)
-
-    def _apply_layers_27_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_27_self_attn_v_proj_weight, bias=self.w_layers_27_self_attn_v_proj_bias)
-
-    def _apply_layers_27_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_27_self_attn_q_proj_weight, bias=self.w_layers_27_self_attn_q_proj_bias)
 
     def _apply_layers_27_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_27_self_attn_out_proj_weight, bias=self.w_layers_27_self_attn_out_proj_bias)
@@ -4385,15 +2693,6 @@ class VoxtralEncoder:
             bias=self.w_layers_27_final_layer_norm_bias,
         )
 
-    def _apply_layers_28_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_28_self_attn_k_proj_weight)
-
-    def _apply_layers_28_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_28_self_attn_v_proj_weight, bias=self.w_layers_28_self_attn_v_proj_bias)
-
-    def _apply_layers_28_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_28_self_attn_q_proj_weight, bias=self.w_layers_28_self_attn_q_proj_bias)
-
     def _apply_layers_28_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_28_self_attn_out_proj_weight, bias=self.w_layers_28_self_attn_out_proj_bias)
 
@@ -4421,15 +2720,6 @@ class VoxtralEncoder:
             weight=self.w_layers_28_final_layer_norm_weight,
             bias=self.w_layers_28_final_layer_norm_bias,
         )
-
-    def _apply_layers_29_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_29_self_attn_k_proj_weight)
-
-    def _apply_layers_29_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_29_self_attn_v_proj_weight, bias=self.w_layers_29_self_attn_v_proj_bias)
-
-    def _apply_layers_29_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_29_self_attn_q_proj_weight, bias=self.w_layers_29_self_attn_q_proj_bias)
 
     def _apply_layers_29_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_29_self_attn_out_proj_weight, bias=self.w_layers_29_self_attn_out_proj_bias)
@@ -4459,15 +2749,6 @@ class VoxtralEncoder:
             bias=self.w_layers_29_final_layer_norm_bias,
         )
 
-    def _apply_layers_30_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_30_self_attn_k_proj_weight)
-
-    def _apply_layers_30_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_30_self_attn_v_proj_weight, bias=self.w_layers_30_self_attn_v_proj_bias)
-
-    def _apply_layers_30_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_30_self_attn_q_proj_weight, bias=self.w_layers_30_self_attn_q_proj_bias)
-
     def _apply_layers_30_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_30_self_attn_out_proj_weight, bias=self.w_layers_30_self_attn_out_proj_bias)
 
@@ -4495,15 +2776,6 @@ class VoxtralEncoder:
             weight=self.w_layers_30_final_layer_norm_weight,
             bias=self.w_layers_30_final_layer_norm_bias,
         )
-
-    def _apply_layers_31_self_attn_k_proj(self, x):
-        return ttnn.linear(x, self.w_layers_31_self_attn_k_proj_weight)
-
-    def _apply_layers_31_self_attn_v_proj(self, x):
-        return ttnn.linear(x, self.w_layers_31_self_attn_v_proj_weight, bias=self.w_layers_31_self_attn_v_proj_bias)
-
-    def _apply_layers_31_self_attn_q_proj(self, x):
-        return ttnn.linear(x, self.w_layers_31_self_attn_q_proj_weight, bias=self.w_layers_31_self_attn_q_proj_bias)
 
     def _apply_layers_31_self_attn_out_proj(self, x):
         return ttnn.linear(x, self.w_layers_31_self_attn_out_proj_weight, bias=self.w_layers_31_self_attn_out_proj_bias)

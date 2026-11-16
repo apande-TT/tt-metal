@@ -2269,9 +2269,7 @@ class LlamaModel:
             kw = sd[f"layers.{i}.self_attn.k_proj.weight"]  # (num_kv_heads*head_dim, hidden)
             vw = sd[f"layers.{i}.self_attn.v_proj.weight"]  # (num_kv_heads*head_dim, hidden)
             qkv = torch.cat([qw, kw, vw], dim=0).T.contiguous()  # (hidden, (nh+2*nkv)*hd)
-            self.w_qkv.append(
-                ttnn.from_torch(qkv, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-            )
+            self.w_qkv.append(ttnn.from_torch(qkv, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device))
         self._causal = {}
         # RoPE: harness omits position_ids -> reference uses arange(0,T) (real RoPE).
         rot = torch_module.rotary_emb

@@ -769,6 +769,9 @@ def test_llama_for_causal_l_m(device_params, device):
 
     if isinstance(torch_out, torch.Tensor):
         torch_out = torch_out.to(torch.float32)
+    # The port returns the last position's logits only (all that greedy decoding reads).
+    torch_out = torch_out[:, -1:, :]
+    ttnn_out_torch = ttnn_out_torch.reshape(torch_out.shape)
 
     ok, pcc = comp_pcc(torch_out, ttnn_out_torch, PCC_TARGET)
     print(f"[bringup] achieved PCC={pcc} target={PCC_TARGET} component={COMPONENT_NAME}", flush=True)

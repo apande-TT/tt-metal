@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Shared end-to-end TTNN pipeline for `mistralai/Voxtral-Mini-3B-2507`.
+"""End-to-end TTNN component chain for `mistralai/Voxtral-Mini-3B-2507`.
 
-ONE chained forward pass over the graduated `_stubs/*.py` bodies, imported and
-called by BOTH the demo (`demo/demo_transcribe.py`) and the e2e test
-(`tests/e2e/test_e2e_voxtral.py`), so a green test guarantees a working demo.
+One chained forward pass over the graduated `_stubs/*.py` bodies, run by the
+e2e test (`tests/e2e/test_e2e_voxtral.py`). The demo and the server use
+`tt/voxtral_mini.py`, which builds the same components once and keeps them
+resident; this module also holds the loaders and tensor helpers both share.
 
 Task: audio-conditioned text generation (audio understanding). Golden reference
 is `VoxtralForConditionalGeneration.generate()`.
@@ -184,7 +185,9 @@ class VoxtralTTPipeline:
         el_out_tt = el(_to_tt(layer0_in, dev))
         self.invoked.add("voxtral_encoder_layer")
         with torch.no_grad():
-            el_ref = model.audio_tower.layers[0](layer0_in.to(torch.bfloat16), attention_mask=None, layer_head_mask=None)[0].to(torch.float32)
+            el_ref = model.audio_tower.layers[0](
+                layer0_in.to(torch.bfloat16), attention_mask=None, layer_head_mask=None
+            )[0].to(torch.float32)
         _, p = comp_pcc(el_ref, _tt_to_torch(el_out_tt), 0.0)
         self.verify_pcc["voxtral_encoder_layer"] = float(p)
         del el

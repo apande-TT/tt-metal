@@ -1,85 +1,73 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Runnable demo for `mistralai/Voxtral-Mini-3B-2507` — audio -> text on Tenstorrent.
+"""Transcribe a clip, or answer a question about it, with `mistralai/Voxtral-Mini-3B-2507` on one
+Tenstorrent chip.
 
-Loads real processor input (a 16 kHz waveform + a text prompt), runs the SHARED
-chained TTNN pipeline (`tt/pipeline.py` — the exact code the e2e test asserts on),
-and prints the generated text.
+    python -m models.demos.hf_eager.voxtral_mini_3b_2507.demo.demo_transcribe --audio mlk.flac
+    python -m models.demos.hf_eager.voxtral_mini_3b_2507.demo.demo_transcribe --audio bcn_weather.mp3 --language es
+    python -m models.demos.hf_eager.voxtral_mini_3b_2507.demo.demo_transcribe --audio mlk.flac \
+        --question "What is the main message of this speech?"
 
-Run:
-    cd /home/ttuser/tt-metal
-    TT_METAL_HOME=/home/ttuser/tt-metal \
-    PYTHONPATH=/home/ttuser/tt-metal-pr46283:/home/ttuser/tt-metal \
-    /home/ttuser/tt-metal/python_env/bin/python -m \
-        models.demos.hf_eager.voxtral_mini_3b_2507.demo.demo_transcribe --max-new-tokens 16
+Decoding is greedy. The first run converts the weights to the device format and saves them (see
+`tt/weight_cache.py`) and compiles the kernels; later runs load both from disk. `--repeat N` runs the
+request N times in one process, to show the time of a request once its kernels are loaded.
 """
 from __future__ import annotations
 
 import argparse
-
-import numpy as np
+import time
 
 import ttnn
-from models.demos.hf_eager.voxtral_mini_3b_2507.tt import pipeline as P
-
-
-def _load_audio_16k(path):
-    """Load an audio file (wav/flac/mp3/...) as a 16 kHz mono float32 waveform."""
-    import librosa
-    import soundfile as sf
-
-    wav, sr = sf.read(path)
-    if getattr(wav, "ndim", 1) > 1:
-        wav = wav.mean(axis=1)
-    wav = wav.astype(np.float32)
-    if sr != 16000:
-        wav = librosa.resample(wav, orig_sr=sr, target_sr=16000)
-    return wav
+from models.demos.hf_eager.voxtral_mini_3b_2507.tt.voxtral_mini import (
+    L1_SMALL_SIZE,
+    TRACE_REGION_SIZE,
+    VoxtralMini,
+    load_audio,
+)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Voxtral-Mini-3B audio->text TTNN demo")
-    ap.add_argument("--max-new-tokens", type=int, default=64)
+    ap = argparse.ArgumentParser(description="Voxtral-Mini-3B speech transcription and audio Q&A on Tenstorrent")
+    ap.add_argument("--audio", required=True, help="the clip: a file path or an http(s) URL (wav, flac, mp3, ogg)")
+    ap.add_argument("--language", default="en", help="the transcript's language, e.g. en, es, fr (transcription only)")
+    ap.add_argument("--question", default=None, help="answer this question about the audio instead of transcribing it")
     ap.add_argument(
-        "--audio",
-        type=str,
+        "--max-new-tokens",
+        type=int,
         default=None,
-        help="path to a real audio file (wav/flac/mp3). If omitted, a synthetic tone is used.",
+        help="the token limit (default: 12.5 per second of audio for a transcript, 512 for an answer)",
     )
-    ap.add_argument("--language", type=str, default="en")
-    ap.add_argument("--seconds", type=float, default=2.0, help="synthetic waveform length when --audio is omitted")
+    ap.add_argument("--repeat", type=int, default=1, help="run the request this many times")
     ap.add_argument("--device-id", type=int, default=0)
     args = ap.parse_args()
 
-    device = ttnn.open_device(device_id=args.device_id, l1_small_size=24576)
+    start = time.perf_counter()
+    device = ttnn.open_device(
+        device_id=args.device_id, l1_small_size=L1_SMALL_SIZE, trace_region_size=TRACE_REGION_SIZE
+    )
+    voxtral = None
     try:
-        print("Loading Voxtral model + processor ...", flush=True)
-        model = P.load_hf_model()
-        proc = P.load_processor()
-        audio = _load_audio_16k(args.audio) if args.audio else None
-        input_ids, input_features, n_audio, atid, language = P.build_inputs(
-            proc, model, audio=audio, seconds=args.seconds, language=args.language
-        )
-        print(f"Audio: {args.audio or f'synthetic {args.seconds}s tone'} | language={language}", flush=True)
-        print(
-            f"Input: {input_ids.shape[1]} tokens ({n_audio} audio placeholders), "
-            f"input_features={tuple(input_features.shape)}",
-            flush=True,
-        )
-
-        pipe = P.VoxtralTTPipeline(device, model)
-        # stop_at_eos: emit only the real transcription, not low-confidence filler
-        # past end-of-speech (which diverges from the reference at any precision).
-        out = pipe.run(input_ids, input_features, max_new_tokens=args.max_new_tokens, stop_at_eos=True)
-
-        text = proc.tokenizer.decode(out["tt_tokens"], skip_special_tokens=True)
-        print("\n================ GENERATED (TTNN) ================", flush=True)
-        print(f"tokens: {out['tt_tokens']}", flush=True)
-        print(f"text  : {text!r}", flush=True)
-        print("==================================================", flush=True)
-        print(f"graduated stubs invoked: {sorted(out['invoked'])}", flush=True)
+        voxtral = VoxtralMini(device)
+        print(f"Model ready in {time.perf_counter() - start:.1f} s", flush=True)
+        audio = load_audio(args.audio)
+        for run in range(args.repeat):
+            if args.question:
+                out = voxtral.answer(audio, args.question, args.max_new_tokens)
+            else:
+                out = voxtral.transcribe(audio, args.language, args.max_new_tokens)
+            if run == 0:
+                print(("\nAnswer:\n" if args.question else "\nTranscript:\n") + out.text + "\n", flush=True)
+            print(
+                f"run {run + 1}: audio {out.audio_seconds:.1f} s, prompt {out.prompt_tokens} tokens, "
+                f"{len(out.tokens)} tokens generated{'' if out.finished else ' (token limit)'}; "
+                f"first token {out.first_token_seconds:.2f} s, decode {out.decode_tokens_per_second:.1f} tokens/s, "
+                f"total {out.total_seconds:.2f} s",
+                flush=True,
+            )
     finally:
+        if voxtral is not None:
+            voxtral.close()
         ttnn.close_device(device)
 
 

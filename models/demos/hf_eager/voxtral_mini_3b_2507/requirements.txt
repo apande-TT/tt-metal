@@ -1,6 +1,7 @@
-# Pinned for the Voxtral processor + reference API the port was validated against.
+# The Voxtral processor and reference model this port is validated against.
 transformers==4.56.0
-# Voxtral transcription-request input format (VoxtralProcessor.apply_transcription_request).
-mistral_common
-pydantic_extra_types
-pycountry
+# The processor's transcription-request and chat formats. Newer mistral_common releases need
+# huggingface_hub 1.x, which transformers 4.56.0 does not support.
+mistral_common==1.12.0
+pydantic_extra_types==2.11.1
+pycountry==26.2.16
