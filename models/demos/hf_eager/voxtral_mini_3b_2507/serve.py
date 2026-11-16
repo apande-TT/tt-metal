@@ -72,7 +72,6 @@ SERVING_HTTP_PACKAGES = [
     "pycountry",
     "soundfile",
     "soxr",
-    "librosa",
 ]
 
 MODEL_ID = "mistralai/Voxtral-Mini-3B-2507"

@@ -54,9 +54,10 @@ def load_audio(source) -> np.ndarray:
         wav = wav.mean(axis=1)
     wav = wav.astype(np.float32)
     if sr != SAMPLE_RATE:
-        import librosa
+        # librosa.resample's default, without librosa's import, which compiles numba code for about 7 s.
+        import soxr
 
-        wav = librosa.resample(wav, orig_sr=sr, target_sr=SAMPLE_RATE)
+        wav = soxr.resample(wav, sr, SAMPLE_RATE, quality="HQ")
     return wav
 
 
