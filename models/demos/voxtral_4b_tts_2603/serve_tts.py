@@ -20,8 +20,8 @@ HTTP threads only tokenize, queue their chunks and wait. Each forward takes up t
 from as many requests as are waiting and in whatever voices they asked for (each row carries its
 own), so N concurrent requests cost about one batch wall instead of N. The default voice runs at
 every length before the server answers, and every other prompt layout and the voice mix between the
-first requests, after which no request compiles; SIGTERM finishes the running batch, fails the
-queued ones and closes the device.
+first requests, after which no request compiles; SIGTERM or Ctrl-C finishes the running batch, fails
+the queued ones and closes the device (a second Ctrl-C stops at once).
 
 STREAMING, as vLLM-Omni serves it: `"stream": true` with `"response_format": "pcm"` returns raw 16-bit
 mono PCM at 24 kHz in HTTP chunks while the batch runs (the pipeline's `on_audio`), a request's chunks
@@ -489,6 +489,15 @@ def main(argv=None) -> int:
     # `tt model stop` / `docker stop` send SIGTERM, which the container's PID 1 would otherwise ignore
     # until it is killed, leaving the chip to be reset.
     signal.signal(signal.SIGTERM, lambda signum, frame: batcher.stop())
+
+    def _on_ctrl_c(signum, frame):
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        print("[serve_tts] stopping after the running batch; Ctrl-C again to stop at once", flush=True)
+        batcher.stop()
+
+    # A server started with SIGINT ignored (a background job) keeps ignoring it.
+    if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:
+        signal.signal(signal.SIGINT, _on_ctrl_c)
 
     def _on_ready():
         server = _STATE["server"] = _Server((args.host, args.port), _Handler)
