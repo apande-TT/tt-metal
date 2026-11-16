@@ -168,7 +168,7 @@ def _replicated(device, t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT):
 
 
 # math fidelity of the transformer's one-pattern exact-lane QK^T program (fused_lane_bmm)
-EXACT_QK_FIDELITY = ttnn.MathFidelity.HiFi2
+EXACT_QK_FIDELITY = ttnn.MathFidelity.LoFi
 
 
 def _exact_qk(pa, pb, lanes_per_pattern):
