@@ -15,7 +15,8 @@ audio-input model answers:
 
 Decoding is greedy (temperature and top_p are ignored) and one request runs at a time, in arrival
 order: the model decodes a single sequence. A transcript may run to 12.5 tokens per second of audio; an
-answer to `max_tokens` (default 512). A warm-up transcription runs before the server answers.
+answer to `max_tokens` (default 512). Warm-up requests compile the common prompt sizes before the
+server answers.
 SIGTERM or Ctrl-C finishes the running request, fails the queued ones and closes the device (a
 second Ctrl-C stops at once).
 
@@ -128,7 +129,12 @@ class _Worker:
             if self._closing.is_set():
                 return
             start = time.time()
-            model.transcribe(np.zeros(int(WARMUP_SECONDS * SAMPLE_RATE), dtype=np.float32), "en", 4)
+            # The prefill compiles once per prompt bucket: warm the buckets of a transcription of up to
+            # 30 s, of a question about up to 30 s of audio, and of a short text chat.
+            silence = np.zeros(int(WARMUP_SECONDS * SAMPLE_RATE), dtype=np.float32)
+            model.transcribe(silence, "en", 4)
+            model.answer(silence, "What is the main message of this speech?", 2)
+            model.chat([{"role": "user", "content": [{"type": "text", "text": "Hello"}]}], 2)
             print(f"[voxtral-mini] warm-up done in {time.time() - start:.1f}s", flush=True)
             if self._closing.is_set():
                 return

@@ -66,7 +66,9 @@ pytest models/demos/hf_eager/voxtral_mini_3b_2507/tests/pcc models/demos/hf_eage
 
 The processor turns the audio into 128-bin log-mel windows of 30 seconds. The encoder runs once per window and the
 projector turns every 4 encoder frames into one audio token (375 per window). The audio tokens replace the
-placeholders in the prompt's token embeddings, and the decoder runs the whole prompt once. Its keys and values are
+placeholders in the prompt's token embeddings, and the decoder runs the whole prompt once, padded at the end to a
+multiple of 128 tokens so that its programs are compiled once per 128-token range rather than once per prompt
+length (attention is causal, so the padding does not change the prompt's results). Its keys and values are
 copied into a resident KV cache of 32768 positions (the model's context), and each new token is one decode step
 against that cache. The step reads its position from the device, so it has the same shapes at every position; it is
 captured as a trace on its first run and replayed for every later token.

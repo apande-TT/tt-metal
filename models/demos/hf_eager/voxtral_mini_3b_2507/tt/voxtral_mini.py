@@ -9,6 +9,8 @@ number of requests. A request runs the encoder over each 30 s window of its audi
 embeddings into the prompt at the audio placeholder tokens, runs the whole prompt through the decoder
 into a preallocated KV cache and decodes greedily, one token per step against the cache, until end of
 sequence. The decode step is captured as a trace on its first run and replayed for every later token.
+Prompts are padded to a multiple of PREFILL_BUCKET tokens, so the prefill's programs are compiled once
+per bucket rather than once per prompt length.
 
 The same chain as `pipeline.VoxtralTTPipeline.run` (the components the PCC and e2e tests check), minus
 that pipeline's per-call weight upload and its in-line reference checks.
@@ -32,6 +34,7 @@ L1_SMALL_SIZE = 24576  # the audio encoder's conv scratch
 TRACE_REGION_SIZE = 64 << 20  # the captured decode step
 MAX_CONTEXT = 32768  # the model's context; the resident KV cache holds this many positions (3.8 GB)
 ANSWER_TOKENS = 512  # the default token limit of an answer (transcripts scale with the audio instead)
+PREFILL_BUCKET = 128  # divides MAX_CONTEXT, so a padded prompt still fits the cache
 
 
 def load_audio(source) -> np.ndarray:
@@ -172,7 +175,10 @@ class VoxtralMini:
         return torch.cat(out)
 
     def _prompt_embeds(self, input_ids, input_features):
-        """The prompt's token embeddings with the audio embeddings at the audio placeholders, on device."""
+        """The prompt's token embeddings with the audio embeddings at the audio placeholders, on device,
+        padded at the end to a multiple of PREFILL_BUCKET tokens."""
+        length = int(input_ids.shape[1])
+        input_ids = torch.nn.functional.pad(input_ids, (0, -(-length // PREFILL_BUCKET) * PREFILL_BUCKET - length))
         embeds = P._tt_to_torch(self.lm._apply_model_embed_tokens(P._to_tok_tt(input_ids, self.device)))
         embeds = embeds.reshape(1, input_ids.shape[1], -1)
         if input_features is not None:
@@ -180,16 +186,25 @@ class VoxtralMini:
             embeds.masked_scatter_(mask, self._audio_embeds(input_features).to(embeds.dtype))
         return P._to_tt(embeds, self.device)
 
-    def _prefill(self, embeds):
-        """Run the prompt through the decoder, copy its K/V into the resident cache; last-position logits."""
-        logits = self.lm.prefill(embeds)
-        for i in range(self.lm.num_layers):
-            self._fill(self.k_cache[i], self.lm._kv_k[i])
-            self._fill(self.v_cache[i], self.lm._kv_v[i])
-        self.lm.reset_kv_cache()
+    def _prefill(self, embeds, length: int):
+        """Run the padded prompt through the decoder and copy its K/V into the resident cache; the logits
+        at the prompt's last token, position `length - 1`. The padding cannot change the prompt's rows:
+        attention is causal, and each decode step writes its position's K/V before attending up to it."""
+        lm = self.lm
+        lm.reset_kv_cache()
+        x = ttnn.typecast(embeds, ttnn.float32)
+        cos, sin = lm._rope_cos_sin(int(x.shape[1]))
+        for i in range(lm.num_layers):
+            x = lm._decoder_layer(i, x, None, cos, sin, capture=True)
+        x = ttnn.slice(x, [0, length - 1, 0], [1, length, x.shape[2]])
+        logits = lm._lin(lm._rms_norm(x, lm.w_model_norm), lm.w_lm_head_weight)
+        for i in range(lm.num_layers):
+            self._fill(self.k_cache[i], lm._kv_k[i])
+            self._fill(self.v_cache[i], lm._kv_v[i])
+        lm.reset_kv_cache()
         # Device tensors kept after the decode trace is captured share its scratch space; the per-length
         # RoPE tables the decoder keeps would be overwritten by the next replay.
-        self.lm._rope.clear()
+        lm._rope.clear()
         return logits
 
     def _fill(self, cache, kv):
@@ -317,7 +332,7 @@ class VoxtralMini:
                 f"the prompt ({prompt} tokens, 375 per 30 s of audio) plus {max_new_tokens} new tokens "
                 f"exceeds the {self.max_context}-token context"
             )
-        logits = self._prefill(self._prompt_embeds(input_ids, input_features))
+        logits = self._prefill(self._prompt_embeds(input_ids, input_features), prompt)
         token = int(P._tt_to_torch(P.VoxtralTTPipeline._next_token_on_device(self.lm, logits)).reshape(-1)[0])
         del logits
         first_token = time.perf_counter() - start
