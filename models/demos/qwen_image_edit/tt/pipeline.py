@@ -566,6 +566,9 @@ class TtQwenImageEditPipeline:
             # (the lanes-free K-stacked QK^T as one tt-lang pass at long key counts: full-K (7 x 3)-tile blocks, no float32
             # partial spill)
             (_te_attention, "QK_TTL", qk_ttl.qk if self.lane_split else None),
+            # (and its row maxima formed by that kernel as it writes the scores: the softmax's max reads no scores back)
+            (qk_ttl, "ROW_MAX", bool(self.lane_split)),
+            (_dit_precise, "QK_ROW_MAX", qk_ttl.take_row_max if self.lane_split else None),
         )
         with contextlib.ExitStack() as stack:
             for module, name, fn in hooks:

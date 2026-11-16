@@ -394,6 +394,8 @@ def _matmul3(a, b):
     return ttnn.add(ttnn.add(mm(ah, bh), mm(ah, bl)), mm(al, bh))
 
 
+# Optional: QK_ROW_MAX(s) -> the row max of scores s formed by the QK^T kernel itself (no read-back of s), or None
+QK_ROW_MAX = None
 # Optional fused kernel: EXP_SPLIT(s, m, approx) -> (exp(s - m), bf16 hi, bf16 lo of it) in one pass, or None.
 EXP_SPLIT = None
 # EXP_SPLIT(..., rowsum=True): the kernel returns the row sum's partial sums (per row and column chunk) instead of e,

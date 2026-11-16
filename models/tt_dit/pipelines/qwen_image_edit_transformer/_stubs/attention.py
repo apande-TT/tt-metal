@@ -332,7 +332,11 @@ class TtQwenJointAttention:
             s = ttnn.add(s, mask_add)
         # Explicit softmax: the fused ttnn.softmax loses ~0.2 abs on these ~1e4 logits when the key
         # length is not tile-aligned; max/exp/sum/divide on float32 stays within ~2e-3.
-        mx = ttnn.max(s, dim=-1, keepdim=True)
+        mx = None
+        if _precise.ENABLED and _precise.QK_ROW_MAX is not None and mask_add is None:
+            mx = _precise.QK_ROW_MAX(s)  # (the QK^T kernel's own row maxima)
+        if mx is None:
+            mx = ttnn.max(s, dim=-1, keepdim=True)
         if (
             _precise.ENABLED
             and _precise.EXP_SPLIT is not None
