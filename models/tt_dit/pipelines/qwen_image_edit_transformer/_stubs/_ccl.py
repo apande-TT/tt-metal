@@ -163,12 +163,24 @@ def partition(y, device, col_major=False):
     return out
 
 
+# The column-major gathers' result in L1 when it is at most this many bytes per chip (0: DRAM, the input's config)
+GATHER_L1_MAX_BYTES = 0
+
+
 def all_gather_col_major(y, device, dim=-1):
     """all_gather over the mesh axes in the OTHER order (axis 0 first, on the 1/C-wide shards): device (r, c)'s
     block lands at position c * R + r instead of r * C + c. The callers lay their weights out for that order."""
     dim = dim % len(y.shape)
-    for ax in reversed(mesh_axes(device)):
-        y = ttnn.all_gather(y, dim=dim, cluster_axis=ax, num_links=1, topology=ttnn.Topology.Linear)
+    axes = list(reversed(mesh_axes(device)))
+    for i, ax in enumerate(axes):
+        kw = {}
+        if GATHER_L1_MAX_BYTES and i == len(axes) - 1:
+            vol = 4 if y.dtype == ttnn.float32 else 2
+            for d in y.padded_shape:
+                vol *= d
+            if vol * tuple(device.shape)[ax] <= GATHER_L1_MAX_BYTES:  # (the gathered size per chip)
+                kw["memory_config"] = ttnn.L1_MEMORY_CONFIG
+        y = ttnn.all_gather(y, dim=dim, cluster_axis=ax, num_links=1, topology=ttnn.Topology.Linear, **kw)
     return y
 
 

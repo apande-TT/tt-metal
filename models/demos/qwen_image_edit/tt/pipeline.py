@@ -569,6 +569,8 @@ class TtQwenImageEditPipeline:
             # (and its row maxima formed by that kernel as it writes the scores: the softmax's max reads no scores back)
             (qk_ttl, "ROW_MAX", bool(self.lane_split)),
             (_dit_precise, "QK_ROW_MAX", qk_ttl.take_row_max if self.lane_split else None),
+            # (the out-projection's gathered input in L1 when small: the traced 512-row case)
+            (_dit_ccl, "GATHER_L1_MAX_BYTES", 4 * 1024 * 1024),
         )
         with contextlib.ExitStack() as stack:
             for module, name, fn in hooks:
