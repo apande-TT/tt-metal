@@ -126,17 +126,19 @@ class _Worker:
         model = None
         try:
             start = time.time()
-            model = VoxtralMini(device)
+            model = VoxtralMini(device, defer_weights=True)
             print(f"[voxtral-mini] model built in {time.time() - start:.1f}s", flush=True)
             if self._closing.is_set():
                 return
             start = time.time()
             # The prefill compiles once per prompt bucket: warm the buckets of a transcription of up to
-            # 30 s, of a question about up to 30 s of audio, and of a short text chat.
+            # 30 s, of a question about up to 30 s of audio, and of a short text chat. Its outputs are
+            # discarded, so it runs while a first start is still packing weights.
             silence = np.zeros(int(WARMUP_SECONDS * SAMPLE_RATE), dtype=np.float32)
             model.transcribe(silence, "en", 4)
             model.answer(silence, "What is the main message of this speech?", 2)
             model.chat([{"role": "user", "content": [{"type": "text", "text": "Hello"}]}], 2)
+            model.wait_for_weights()
             print(f"[voxtral-mini] warm-up done in {time.time() - start:.1f}s", flush=True)
             if self._closing.is_set():
                 return

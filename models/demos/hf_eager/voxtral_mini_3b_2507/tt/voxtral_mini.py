@@ -27,7 +27,7 @@ import torch
 
 import ttnn
 from models.demos.hf_eager.voxtral_mini_3b_2507.tt import pipeline as P
-from models.demos.hf_eager.voxtral_mini_3b_2507.tt.weight_cache import cache_dir, cached_weights
+from models.demos.hf_eager.voxtral_mini_3b_2507.tt.weight_cache import cache_dir, cached_weights, fill
 
 SAMPLE_RATE = 16000
 L1_SMALL_SIZE = 24576  # the audio encoder's conv scratch
@@ -88,10 +88,14 @@ class Generation:
 
 
 class VoxtralMini:
-    def __init__(self, device, model=None, processor=None, max_context: int = MAX_CONTEXT):
+    def __init__(self, device, model=None, processor=None, max_context: int = MAX_CONTEXT, defer_weights: bool = False):
+        """`defer_weights`: return before the weights that a first build packs in the background are on the
+        device, so that a warm-up can compile meanwhile; the model computes garbage until
+        `wait_for_weights()`."""
         self.device = device
         self.model = model if model is not None else P.load_hf_model()
         self.processor = processor if processor is not None else P.load_processor()
+        self._pending = []
         self.encoder = self._build("voxtral_encoder", self.model.audio_tower)
         self.projector = self._build("voxtral_multi_modal_projector", self.model.multi_modal_projector)
         self.lm = self._build("llama_for_causal_l_m", self.model.language_model)
@@ -124,11 +128,18 @@ class VoxtralMini:
         self.eos_ids = set(eos) if isinstance(eos, (list, tuple)) else ({eos} if eos is not None else set())
         self.audio_token_id = cfg.audio_token_id
         self.audio_group = cfg.audio_config.intermediate_size  # 4 encoder frames per audio token
+        if not defer_weights:
+            self.wait_for_weights()
 
     def _build(self, name, module):
         stub = P._load_stub(name)
-        with cached_weights(cache_dir(self.model, stub)):
+        with cached_weights(cache_dir(self.model, stub), self._pending):
             return stub.build(self.device, module)
+
+    def wait_for_weights(self):
+        """Write the weights that a first build packs in the background to the device; returns at once
+        when there are none."""
+        fill(self._pending)
 
     # ---- requests ---- #
     def transcribe(
