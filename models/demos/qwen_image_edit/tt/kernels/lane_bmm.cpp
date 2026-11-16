@@ -33,7 +33,7 @@ void kernel_main() {
     constexpr uint32_t chunks = get_compile_time_arg_val(3);
     constexpr uint32_t csize = get_compile_time_arg_val(4);
     constexpr uint32_t transpose_b = get_compile_time_arg_val(5);
-    constexpr uint32_t lanes = 8;
+    constexpr uint32_t lanes = get_compile_time_arg_val(6);  // 8: exact tile dots; fewer: K regrouped (lane % lanes)
     constexpr uint32_t products = 3 * lanes;
     // float32 DEST tiles beside the sum: 7 with the full-sync DEST (lane_program sets dst_full_sync_en)
     constexpr uint32_t group = 7;

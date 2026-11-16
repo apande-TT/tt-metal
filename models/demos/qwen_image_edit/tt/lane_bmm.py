@@ -25,18 +25,18 @@ _LANES = 8
 _DIAG = {}
 
 
-def _diag_tiles(device, lanes, kt):
-    """[8 * kt * 32, 32] bf16 TILE: tile r * kt + t is diag(lane(t * 32 + c) == r) (0 beyond len(lanes))."""
-    key = (id(device), tuple(lanes), kt)
+def _diag_tiles(device, lanes, kt, n_lanes=_LANES):
+    """[n_lanes * kt * 32, 32] bf16 TILE: tile r * kt + t is diag(lane(t * 32 + c) == r) (0 beyond len(lanes))."""
+    key = (id(device), tuple(lanes), kt, n_lanes)
     if key not in _DIAG:
         vals = []
-        for r in range(_LANES):
+        for r in range(n_lanes):
             for t in range(kt):
                 for row in range(_TILE):
                     k = t * _TILE + row
                     on = 1.0 if k < len(lanes) and lanes[k] == r else 0.0
                     vals += [on if col == row else 0.0 for col in range(_TILE)]
-        d = ttnn.Tensor(vals, [_LANES * kt * _TILE, _TILE], ttnn.float32, ttnn.TILE_LAYOUT, device)
+        d = ttnn.Tensor(vals, [n_lanes * kt * _TILE, _TILE], ttnn.float32, ttnn.TILE_LAYOUT, device)
         _DIAG[key] = ttnn.typecast(d, ttnn.bfloat16)
     return _DIAG[key]
 
@@ -65,16 +65,23 @@ def _balanced_chunks(rows, n_t, cores_n, n_copies):
     return best
 
 
-def fused_lane_bmm(pa, pb, lanes, transpose_b, mem, fidelity=None):
+def fused_lane_bmm(pa, pb, lanes, transpose_b, mem, fidelity=None, n_lanes=_LANES):
     """pa, pb: (hi, lo) bf16 TILE limbs of a [..., M, K] and b [..., K, N] ([..., N, K] if transpose_b),
     same batch dims; lanes: lane id of each of a's K entries. -> float32 [..., M, N] in `mem`.
+    n_lanes < 8 (a divisor of 8): the K entries regrouped into n_lanes lanes (lane % n_lanes), 3 * n_lanes lane
+    products per output tile instead of 24 (each tile dot then sums 32 / n_lanes nonzeros, no longer exact).
     None when the operands do not fit the kernel (the caller then runs the stock path)."""
     k_t = int(pa[0].padded_shape[-1]) // _TILE if len(pa) == 2 else 0
-    diag = lambda device: _diag_tiles(device, lanes, k_t)  # noqa: E731
-    return lane_program(pa, pb, transpose_b, mem, diag, _LANES * k_t, 2 * _LANES * k_t, "lane_bmm.cpp", fidelity)
+    if _LANES % n_lanes:
+        return None
+    lanes = [r % n_lanes for r in lanes]
+    diag = lambda device: _diag_tiles(device, lanes, k_t, n_lanes)  # noqa: E731
+    return lane_program(
+        pa, pb, transpose_b, mem, diag, n_lanes * k_t, 2 * n_lanes * k_t, "lane_bmm.cpp", fidelity, n_lanes
+    )
 
 
-def lane_program(pa, pb, transpose_b, mem, diag_fn, n_diag, n_copies, compute_kernel, fidelity=None):
+def lane_program(pa, pb, transpose_b, mem, diag_fn, n_diag, n_copies, compute_kernel, fidelity=None, n_lanes=_LANES):
     """One exact-lane product program over two-limb operands (reader_lane_bmm.cpp + compute_kernel + the
     stock tile writer): diag_fn(device) -> the n_diag diagonal lane tiles, n_copies lane-copy tiles per row
     block in cb 3. -> float32 [..., M, N] in `mem`, or None when the operands do not fit the kernel."""
@@ -167,7 +174,7 @@ def lane_program(pa, pb, transpose_b, mem, diag_fn, n_diag, n_copies, compute_ke
             kernel_source=os.path.join(_KERNELS, compute_kernel),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=ct,
+            compile_time_args=ct + [n_lanes],
             runtime_args=cp_rt,
             config=cfg,
         ),

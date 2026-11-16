@@ -169,12 +169,16 @@ def _replicated(device, t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT):
 
 # math fidelity of the transformer's one-pattern exact-lane QK^T program (fused_lane_bmm)
 EXACT_QK_FIDELITY = ttnn.MathFidelity.LoFi
+# and its lane count (8: exact tile dots; at LoFi the products are rounded anyway, so fewer lanes = fewer products)
+EXACT_QK_LANES = 1
 
 
 def _exact_qk(pa, pb, lanes_per_pattern):
     """The transformer's exact-lane QK^T: three patterns + median as fused_exact_qk, one pattern as fused_lane_bmm."""
     if len(lanes_per_pattern) == 1:
-        return fused_lane_bmm(pa, pb, lanes_per_pattern[0], True, ttnn.DRAM_MEMORY_CONFIG, EXACT_QK_FIDELITY)
+        return fused_lane_bmm(
+            pa, pb, lanes_per_pattern[0], True, ttnn.DRAM_MEMORY_CONFIG, EXACT_QK_FIDELITY, EXACT_QK_LANES
+        )
     return fused_exact_qk(pa, pb, lanes_per_pattern)
 
 
