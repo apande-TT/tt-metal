@@ -394,8 +394,10 @@ class QwenImageEditTT:
         _tr_attention.QK_NORM_L1 = True  # the q / k norm and RoPE intermediates in L1
         _tr_attention.QK_ROPE_L1 = True  # and the normalised q / k and the RoPE products as well
         _tr_attention.SOFTMAX_FN = fused_softmax_rows  # and the whole softmax as one bit-identical C++ kernel
-        # (SOFTMAX_SPLIT, P's bf16 limbs written by the softmax: -6 ms/step and one clean 50-step PCC run, but the
-        # same fused fp32/bf16 limb tail hung the e2e PCC run twice in variants -- left off)
+        # writing P's bf16 limbs for P @ V straight from the softmax (no P round trip): -786 ms per 1024 request and a
+        # clean 50-step PCC run (2026-11-17). Its variants that paired tiles per DEST acquire hung the e2e PCC run, so
+        # the split tail stays unpaired
+        _tr_attention.SOFTMAX_SPLIT = True
         # the transformer's exact fp32 TP reduce gathers, slices and adds each token chunk in L1
         _tr_ccl.L1_GATHER_BYTES = 48 * 1024 * 1024
         _tr_ccl.L1_GATHER_INPUT = True  # and each chunk's own partial is staged in L1 for the gather
