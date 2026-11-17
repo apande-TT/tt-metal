@@ -23,8 +23,8 @@
 // and the broadcasts are exact copies, so the same float32 operands reach the same SFPU ops in the same order.
 // cb_x holds the row's Wt x tiles; the subtract / exp pass pops each x tile and pushes its e tile behind
 // (the buffer is exactly Wt tiles, so e lands in x's place), and the divide pass pops the e tiles.
-// With `split` (compile-time arg 7) the output is p's bf16 limbs, made as kernels/split_bf16.cpp makes them
-// (hi = the packer's bf16 narrowing of p, lo = bf16(p - float32(hi))), instead of p.
+// With `split` (compile-time arg 7) the output is p's bf16 limbs, made as kernels/split_bf16.cpp makes them, in DEST
+// (hi = p rounded as the packer's bf16 narrowing rounds, lo = bf16(p - hi)), instead of p.
 
 #include <cstdint>
 
@@ -39,6 +39,8 @@
 #include "api/compute/eltwise_unary/where.h"
 #include "api/compute/pack.h"
 #include "api/compute/reduce.h"
+#include "api/compute/copy_dest_values.h"
+#include "round_bf16_packer.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
@@ -52,8 +54,6 @@ constexpr uint32_t cb_den = 4;   // row sum (column 0 valid)
 constexpr uint32_t cb_pad = 5;   // padding masks (1.0 in the padding): right, bottom, corner (those present)
 constexpr uint32_t cb_out = 16;  // probabilities (or with `split` their bf16 hi limb), drained by the writer
 constexpr uint32_t cb_lo = 17;   // split: bf16(p - float32(hi))
-constexpr uint32_t cb_tmp = 24;  // split: scratch hi (bf16)
-constexpr uint32_t cb_y = 25;    // split: scratch p (float32)
 
 // The accurate fp32 reduce W of compute_kernel_lib::reduce (REDUCE_ROW, SFPU path, WaitUpfront indexing):
 // DST 0 = tile 0, then DST 1 = tile wt folded into DST 0, then the intra-tile row reduce; packed with the
@@ -268,62 +268,42 @@ void kernel_main() {
             out.push_back(2);
             x.pop_front(2);
         }
+        if constexpr (split) {  // hi and lo are both bf16: one pack format for the whole pass
+            pack_reconfig_data_format(cb_out);
+        }
         for (uint32_t wt = 0; !(!split && Wt % 2 == 0) && wt < Wt; ++wt) {
             out.reserve_back(1);
             tile_regs_acquire();
-            if constexpr (split) {
-                reconfig_data_format(cb_x, cb_x);
-            }
             unary_bcast_init<ckernel::BroadcastType::COL>(cb_den);
             unary_bcast<ckernel::BroadcastType::COL>(cb_den, 0, 1);
             copy_init(cb_x);
             copy_tile(cb_x, 0, 0);
             div_binary_tile_init();
             div_binary_tile(0, 1, 0);
-            tile_regs_commit();
             if constexpr (!split) {
+                tile_regs_commit();
                 tile_regs_wait();
                 pack_tile(0, cb_out);
                 tile_regs_release();
                 out.push_back(1);
             } else {
-                // as split_bf16.cpp: hi = bf16(p) (packer narrowing), lo = bf16(p - float32(hi))
+                // as split_bf16.cpp, all in DEST: DST 2 = p rounded as the packer's bf16 narrowing rounds (hi, exact
+                // in bf16), DST 0 = p - hi (float32 subtract, exact), both packed to bf16 (hi exactly, lo narrowed)
                 CircularBuffer lo(cb_lo);
-                CircularBuffer tmp(cb_tmp);
-                CircularBuffer yb(cb_y);
-                tmp.reserve_back(1);
-                yb.reserve_back(1);
-                tile_regs_wait();
-                pack_reconfig_data_format(cb_out);
-                pack_tile(0, cb_out);
-                pack_tile(0, cb_tmp);
-                pack_reconfig_data_format(cb_y);
-                pack_tile(0, cb_y);
-                tile_regs_release();
-                out.push_back(1);
-                tmp.push_back(1);
-                yb.push_back(1);
-
-                tmp.wait_front(1);
-                yb.wait_front(1);
                 lo.reserve_back(1);
-                tile_regs_acquire();
-                reconfig_data_format_srca(cb_y);
-                copy_init(cb_y);
-                copy_tile(cb_y, 0, 0);
-                reconfig_data_format_srca(cb_tmp);
-                copy_init(cb_tmp);
-                copy_tile(cb_tmp, 0, 1);
+                copy_dest_values_init();
+                copy_dest_values(0, 2);
+                round_bf16_packer_tile_init();
+                round_bf16_packer_tile(2);
                 sub_binary_tile_init();
-                sub_binary_tile<ckernel::DstRoundingMode::NearestEven>(0, 1, 0);
+                sub_binary_tile<ckernel::DstRoundingMode::NearestEven>(0, 2, 0);
                 tile_regs_commit();
                 tile_regs_wait();
-                pack_reconfig_data_format(cb_lo);
+                pack_tile(2, cb_out);
                 pack_tile(0, cb_lo);
                 tile_regs_release();
+                out.push_back(1);
                 lo.push_back(1);
-                tmp.pop_front(1);
-                yb.pop_front(1);
             }
             x.pop_front(1);
         }

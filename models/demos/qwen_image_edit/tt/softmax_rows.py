@@ -54,8 +54,8 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
     page = 4096  # one float32 tile
     pages = [(0, 2 * batch), (2, Wt), (3, 1), (4, 1)]  # s stream, x / e row, max, sum
     pages += (
-        [(17, 2), (24, 2), (25, 2)] if split else [(16, 4)]
-    )  # split: lo, scratch hi, scratch p; else out (two pairs)
+        [(17, 2)] if split else [(16, 4)]
+    )  # split: lo (hi on 16, both bf16 below); else out (two pairs)
     if has_mask:
         pages.append((1, Wt))  # the current batch's mask row
     w_mod, h_mod = Sk % 32, Sq % 32
@@ -81,8 +81,8 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
         )
         for i, n in pages
     ]
-    if split:  # bf16 hi, lo and scratch hi (float32 scratch p above)
-        bf = {16: 2, 17: 2, 24: 2}
+    if split:  # bf16 hi, lo (made in DEST: no scratch CBs)
+        bf = {16: 2, 17: 2}
         cbs = [c for c, (i, _) in zip(cbs, pages) if i not in bf] + [
             ttnn.CBDescriptor(
                 total_size=n * 2048,
