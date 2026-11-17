@@ -8,9 +8,9 @@ contiguous pages, so block-local page u = b * T + t of source device d (its page
 output page d * B * T + u of device e.
 
 Per device: one core per fabric link (kernels/sender_a2a_fabric.cpp + reader_a2a_fabric.cpp) holds that link's
-forward and backward connections, unicasts its share (u = link mod L) of block e to every other device e and
-copies its share of the device's own block locally; a ready / done handshake through two global semaphores on that
-same core of every device keeps the writes inside the destination's run of this op.
+forward and backward connections and unicasts its share (u = link mod L) of block e to every other device e; the
+rest of the grid copies the device's own block (kernels/copy_a2a_local.cpp); a ready / done handshake through two
+global semaphores on that same core of every device keeps the writes inside the destination's run of this op.
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ import ttnn
 _KERNELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 LINKS = 4  # fabric links per direction along the cluster axis
 N_HDR = 8  # pages in flight per sender before a flush
+COPY_BATCH = 8  # pages per read / write round of the own-block copy
 _SEMS = {}
 
 
@@ -66,6 +67,19 @@ def fabric_all_to_all(y4, n, cluster_axis):
     src_ct = list(ttnn.TensorAccessorArgs(y4).get_compile_time_args())
     dst_ct = [N_HDR, cb_pages, hdr_size] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
 
+    # the device's own block (B * T pages) split over every other core of the grid
+    grid = device.compute_with_storage_grid_size()
+    full = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+    copy_cores = full.subtract(cores)
+    copy_list = ttnn.corerange_to_cores(copy_cores, row_wise=True)
+    per, extra = divmod(B * T, len(copy_list))
+    copy_split, u = [], 0
+    for i, c in enumerate(copy_list):
+        k = per + (1 if i < extra else 0)
+        copy_split.append((c, u, u + k))
+        u += k
+    cp_ct = [COPY_BATCH] + src_ct + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+
     def coord(k, other):
         return ttnn.MeshCoordinate(k, other) if cluster_axis == 0 else ttnn.MeshCoordinate(other, k)
 
@@ -84,7 +98,18 @@ def fabric_all_to_all(y4, n, cluster_axis):
                 common = [page, T, me, l, L, B * T, n * T, len(dests) // 3] + dests
                 rd_rt[c.x][c.y] = [y4.buffer_address()] + common
                 wr_rt[c.x][c.y] = [out.buffer_address()] + common + [ready_sem, done_sem]
+            cp_rt = ttnn.RuntimeArgs()
+            for c, u0, u1 in copy_split:
+                cp_rt[c.x][c.y] = [y4.buffer_address(), out.buffer_address(), page, T, n * T, B * T, me, u0, u1]
             kernels = [
+                ttnn.KernelDescriptor(
+                    kernel_source=os.path.join(_KERNELS, "copy_a2a_local.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=copy_cores,
+                    compile_time_args=cp_ct,
+                    runtime_args=cp_rt,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
                 ttnn.KernelDescriptor(
                     kernel_source=os.path.join(_KERNELS, "reader_a2a_fabric.cpp"),
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -109,6 +134,11 @@ def fabric_all_to_all(y4, n, cluster_axis):
                     format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=y4.dtype, page_size=page)],
                 ),
                 ttnn.CBDescriptor(
+                    total_size=COPY_BATCH * page,
+                    core_ranges=copy_cores,
+                    format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=y4.dtype, page_size=page)],
+                ),
+                ttnn.CBDescriptor(
                     total_size=(N_HDR + 1) * hdr_size,
                     core_ranges=cores,
                     format_descriptors=[
@@ -127,6 +157,6 @@ def fabric_all_to_all(y4, n, cluster_axis):
                     if 0 <= nb < n:
                         nb_id = device.get_fabric_node_id(coord(nb, other))
                         conn = [1] + list(ttnn.setup_fabric_connection(src_id, nb_id, l, prog, c))
-                    prog.kernels[1].runtime_args[c.x][c.y].extend(conn)
+                    prog.kernels[2].runtime_args[c.x][c.y].extend(conn)
             mesh_prog[ttnn.MeshCoordinateRange(coord(me, other), coord(me, other))] = prog
     return ttnn.generic_op([y4, out], mesh_prog)

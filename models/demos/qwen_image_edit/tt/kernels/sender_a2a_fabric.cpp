@@ -8,7 +8,7 @@
 // (the output is replicated with one layout on every device).
 //   1. ready: atomic-inc this core's ready semaphore on every other device -- they may now write into this
 //      device's output.
-//   2. copy this core's share (u = link mod L) of the device's own block (pages from cb 0) to output block me.
+//   2. (the device's own block is copied by copy_a2a_local.cpp on the cores that hold no link)
 //   3. wait for a ready from every other device, then unicast this core's share of block e to each destination e
 //      (num_hops = |e - me|, one packet per page, over the connection toward e).
 //   4. done: atomic-inc this core's done semaphore on every destination; wait for a done from every other device
@@ -74,15 +74,6 @@ void kernel_main() {
     // 1. ready
     for (uint32_t i = 0; i < n_dests; ++i) {
         send_inc(i, ready_sem);
-    }
-
-    // 2. own block
-    for (uint32_t u = link; u < BT; u += L) {
-        cb_wait_front(cb_in, 1);
-        noc_async_write_page(me * BT + u, dst, get_read_ptr(cb_in));
-        noc_async_writes_flushed();
-        cb_pop_front(cb_in, 1);
-        ++popped;
     }
 
     // 3. remote blocks
