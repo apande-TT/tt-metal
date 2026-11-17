@@ -64,7 +64,7 @@ MESH_PARAMS = pytest.mark.parametrize(
         {
             "l1_small_size": 24576,
             "trace_region_size": P.DEVICE_PARAMS["trace_region_size"],
-            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
+            "fabric_config": ttnn.FabricConfig.FABRIC_1D_RING,
         }
     ],
     indirect=True,

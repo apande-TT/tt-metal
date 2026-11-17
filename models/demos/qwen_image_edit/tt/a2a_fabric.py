@@ -7,7 +7,8 @@ device e is source device d's rows e * R / n .. (e + 1) * R / n of every item. P
 contiguous pages, so block-local page u = b * T + t of source device d (its page b * n * T + e * T + t) lands at
 output page d * B * T + u of device e.
 
-Per device: one core per fabric link (kernels/sender_a2a_fabric.cpp + reader_a2a_fabric.cpp) holds that link's
+On a ring fabric (FABRIC_1D_RING) each block goes the shorter way round the axis, which halves the busiest link's
+load against a line. Per device: one core per fabric link (kernels/sender_a2a_fabric.cpp + reader_a2a_fabric.cpp) holds that link's
 forward and backward connections and unicasts its share (u = link mod L) of block e to every other device e; the
 rest of the grid copies the device's own block (kernels/copy_a2a_local.cpp); a ready / done handshake through two
 global semaphores on that same core of every device keeps the writes inside the destination's run of this op.
@@ -82,15 +83,27 @@ def fabric_all_to_all(y4, n, cluster_axis):
         u += k
     cp_ct = [COPY_BATCH] + src_ct + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
 
+    ring = n > 2 and ttnn.get_fabric_config() == ttnn.FabricConfig.FABRIC_1D_RING
+
     def coord(k, other):
         return ttnn.MeshCoordinate(k, other) if cluster_axis == 0 else ttnn.MeshCoordinate(other, k)
 
     mesh_prog = ttnn.MeshProgramDescriptor()
     for other in range(cols if cluster_axis == 0 else rows):
         for me in range(n):
-            # destinations nearest first, alternating forward / backward: (e, hops, forward)
+            # destinations nearest first, alternating forward / backward: (e, hops, forward). On a ring each goes the
+            # shorter way round (the antipode alternates by parity), on a line the only way
             dests = []
             for k in range(1, n):
+                if ring:
+                    if k > n - k:
+                        break
+                    tie = k == n - k
+                    if not tie or me % 2 == 0:
+                        dests += [(me + k) % n, k, 1]
+                    if not tie or me % 2 == 1:
+                        dests += [(me - k) % n, k, 0]
+                    continue
                 if me + k < n:
                     dests += [me + k, k, 1]
                 if me - k >= 0:
@@ -154,7 +167,7 @@ def fabric_all_to_all(y4, n, cluster_axis):
             src_id = device.get_fabric_node_id(coord(me, other))
             for l, c in enumerate(link_cores):
                 # FabricConnectionManager layout: has_forward, [forward args], has_backward, [backward args]
-                for nb in (me + 1, me - 1):
+                for nb in ((me + 1) % n, (me - 1) % n) if ring else (me + 1, me - 1):
                     conn = [0]
                     if 0 <= nb < n:
                         nb_id = device.get_fabric_node_id(coord(nb, other))

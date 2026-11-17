@@ -135,7 +135,7 @@ _TRACE_WARMUP_ITERS = max(1, int(os.environ.get("TT_TRACE_WARMUP_ITERS", "1")))
 _PERF_TRACE = os.environ.get("TT_PERF_TRACE", "1") == "1"
 _DEV_PARAMS = {"l1_small_size": 24576, "trace_region_size": _SRC_TRACE_REGION}
 if _MESH_SHAPE[0] * _MESH_SHAPE[1] > 1:
-    _DEV_PARAMS["fabric_config"] = ttnn.FabricConfig.FABRIC_1D  # the source sets it
+    _DEV_PARAMS["fabric_config"] = ttnn.FabricConfig.FABRIC_1D_RING  # the source sets it
 if _PERF_TRACE:
     _DEV_PARAMS["trace_region_size"] = int(
         os.environ.get("TT_PERF_TRACE_REGION", str(max(41943040, _DEV_PARAMS["trace_region_size"])))
