@@ -708,6 +708,12 @@ class TtQwenImageEditPipeline:
             _vae_attention,
             "QK_KCAT_KERNEL",
             kcat_qk_cpp if self.lane_split else None,
+        ), self._hook(
+            # (its attention in 128 MB score chunks: 2048 query rows per pass over k's 512 tiles, 8 passes, not 22 --
+            # the C++ QK^T re-reads k's limbs once per pass and row group, so the passes are its DRAM cost)
+            _dit_precise,
+            "CHUNK_ROWS_BYTES",
+            128 * 1024 * 1024,
         ), self._fused_tail(
             exact_only=True
         ):
