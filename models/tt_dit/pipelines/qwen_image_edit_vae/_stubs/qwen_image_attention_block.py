@@ -32,6 +32,8 @@ _W_AXIS = 1
 # ([q hi | q hi | q lo] @ [k hi | k lo | k hi]^T, summed in the float32 DST): one float32 score write per row chunk
 # instead of three plus two float32 adds, and k's limbs split once per attention instead of once per chunk
 QK_KCAT = True
+# Optional kernel for that product: QK_KCAT_KERNEL(qcat [.., M, 3C], kcat^T [.., 3C, N]) -> float32 scores, or None
+QK_KCAT_KERNEL = None
 
 
 def _mesh_shape(device):
@@ -98,6 +100,10 @@ class TtQwenImageAttentionBlock(ResidentPort):
         if QK_KCAT:  # k's side of the three limb terms, [k hi | k lo | k hi], formed once for every row chunk
             kh, kl = _precise.split_bf16(k)
             kcat = ttnn.concat([kh, kl, kh], dim=-1)
+            if QK_KCAT_KERNEL is not None:  # (the kernel reads k's side transposed: formed once for every row chunk)
+                kct = ttnn.transpose(kcat, -2, -1)
+                ttnn.deallocate(kcat)
+                kcat = kct
             ttnn.deallocate(kh)
             ttnn.deallocate(kl)
 
@@ -108,7 +114,15 @@ class TtQwenImageAttentionBlock(ResidentPort):
             qcat = ttnn.concat([qh, qh, ql], dim=-1)
             ttnn.deallocate(qh)
             ttnn.deallocate(ql)
-            s_ = ttnn.matmul(qcat, kcat, transpose_b=True, compute_kernel_config=self._cfg32, dtype=ttnn.float32)
+            s_ = None if QK_KCAT_KERNEL is None else QK_KCAT_KERNEL(qcat, kcat)
+            if s_ is None:
+                s_ = ttnn.matmul(
+                    qcat,
+                    kcat,
+                    transpose_b=QK_KCAT_KERNEL is None,
+                    compute_kernel_config=self._cfg32,
+                    dtype=ttnn.float32,
+                )
             ttnn.deallocate(qcat)
             return s_
 

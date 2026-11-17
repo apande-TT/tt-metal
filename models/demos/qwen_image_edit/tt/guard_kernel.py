@@ -786,6 +786,215 @@ def masked_lane_linear(x, w, fidelity=ttnn.MathFidelity.HiFi3, lanes=8, x_lo=Non
     return y
 
 
+_P2_READER = f"{_DIR}/plain_mm2d_reader.cpp"
+_P2_COMPUTE = f"{_DIR}/plain_mm2d_compute.cpp"
+_P2_WRITER = f"{_DIR}/plain_mm2d_writer.cpp"
+
+
+def plain_linear_2d(x, w, fidelity=ttnn.MathFidelity.HiFi4, out=None, row_base=0, rows=None, k_base=0, full_k=False):
+    """float32 x @ w for a bf16 interleaved tile input [..., M, K] and bf16 weight [K, N]: masked_lane_linear's kernel
+    with one all-ones lane, its work split over BOTH the row tiles and the column tiles so a short input (the traced
+    denoiser's 16 row tiles) still fills the grid -- each core reads only its column range of the weight, not all of
+    it. None for a shape it does not take. The one-lane mask (_col_masks(device, 1)) must exist before the call.
+    out / row_base / rows / k_base: x's rows row_base .. + rows times w's rows k_base .. + K (tiles) into those rows of
+    out -- one batch entry of a batched product."""
+    s, ws = list(x.shape), list(w.shape)
+    if k_base or rows is not None:  # (a batch entry: w is [B * K, N], x's K is the entry's; N padded to tiles)
+        ws = [s[-1], list(w.padded_shape)[-1]]
+    if len(s) < 2 or len(ws) != 2 or s[-1] != ws[0] or s[-2] % TILE or s[-1] % TILE or ws[1] % TILE:
+        return None
+    if x.dtype != ttnn.bfloat16 or w.dtype != ttnn.bfloat16 or x.layout != ttnn.TILE_LAYOUT or x.is_sharded():
+        return None
+    if w.layout != ttnn.TILE_LAYOUT or w.is_sharded() or list(x.padded_shape) != s:
+        return None
+    if rows is None:
+        rows = 1
+        for d in s[:-1]:
+            rows *= d
+    mt, kt, nt = rows // TILE, s[-1] // TILE, ws[1] // TILE
+    rb, kb0 = row_base // TILE, k_base // TILE
+    dev = x.device()
+    grid = dev.compute_with_storage_grid_size()
+    n_cores = grid.x * grid.y
+    xb, wb = rows * s[-1] * 2, ws[0] * ws[1] * 2
+    page = _FP32_TILE_BYTES // 2
+    kb = 2 if kt % 2 == 0 else 1  # K tiles per reader transfer / matmul block
+    if full_k:  # one K block: the whole dot product summed in the float32 DST, no packer L1 accumulation (which
+        kb = kt  # rounds the partial sums on WH -- the precise products' PCC floor)
+    nbuf = 1 if full_k else 2  # (one K block per chunk: nothing for a second x / w buffer to overlap)
+    l1 = 1100 * 1024  # (WH L1 1464 KB: room beside the kernels for these CBs)
+    best = None
+    for ng in range(1, min(nt, n_cores) + 1):
+        ncols = -(-nt // ng)  # (column ranges of ncols tiles, the last one shorter)
+        if (ng - 1) * ncols >= nt:
+            continue
+        rg = min(mt, n_cores // ng)
+        rmax = -(-mt // rg)
+        # the widest column chunk of this core's range whose x (double), mask, lane, weight (double) and float32 output
+        # blocks fit L1 (each further chunk re-reads this core's x rows)
+        nc = next(
+            (
+                d
+                for d in range(ncols, 0, -1)
+                if (nbuf * rmax * kb + 1 + rmax + nbuf * kb * d) * page + rmax * d * _FP32_TILE_BYTES <= l1
+                # (every column group the same chunk count: the x multicast's handshake runs once per chunk)
+                and -(-(nt - (ng - 1) * ncols) // d) == -(-ncols // d)
+            ),
+            0,
+        )
+        if not nc:
+            continue
+        # DRAM bytes (the weight once per row group, the input once per column chunk) at ~200 GB/s, against the
+        # busiest core's HiFi4 tile products (~64 ns each)
+        # (x multicast along a core row when the row group's column groups fit one: x then read once per row group)
+        mcast = 1 < ng <= grid.x and rg <= (grid.x // ng) * grid.y
+        cost = (rg * wb + (1 if mcast else ng) * -(-ncols // nc) * xb) / 200e9 + rmax * ncols * kt * 64e-9
+        if best is None or cost < best[0]:
+            best = (cost, rg, ng, nc)
+    if best is None:
+        return None
+    _, rg, ng, nc = best
+    ncols = -(-nt // ng)
+    per, extra_rows = divmod(mt, rg)
+    rmax = per + (1 if extra_rows else 0)
+    sbw = 2 if nc % 2 == 0 else 1
+    masks = _col_masks(dev, 1)
+    y = out if out is not None else ttnn.empty(s[:-1] + [ws[1]], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev)
+    # a row group's column groups side by side in one core row, so its first core can multicast the shared x block to
+    # the rest -- only where the receivers' physical NoC coordinates are contiguous (no other core in the rectangle)
+    per_row = grid.x // ng if ng <= grid.x else 0
+    xmc = int(ng > 1 and per_row > 0 and rg <= per_row * grid.y)
+
+    def logical(r, g):
+        if xmc:
+            return ttnn.CoreCoord((r % per_row) * ng + g, r // per_row)
+        i = r * ng + g
+        return ttnn.CoreCoord(i % grid.x, i // grid.x)
+
+    mc = {}
+    if xmc:
+        for r in range(rg):
+            c0, c1, cn = logical(r, 0), logical(r, 1), logical(r, ng - 1)
+            p0, p1, pn = (dev.worker_core_from_logical_core(c) for c in (c0, c1, cn))
+            if p1.y != pn.y or pn.x - p1.x != ng - 2:
+                xmc = 0
+                break
+            mc[r] = [p1.x, p1.y, pn.x, pn.y, ng - 1, p0.x, p0.y]
+    work, start = [], rb
+    for r in range(rg):
+        count = per + (1 if r < extra_rows else 0)
+        for g in range(ng):
+            work.append((logical(r, g), start, count, g * ncols, min((g + 1) * ncols, nt), r, g))
+        start += count
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, *_ in work])
+
+    def cb(index, pages, dtype):
+        size = _FP32_TILE_BYTES if dtype == ttnn.float32 else page
+        return ttnn.CBDescriptor(
+            total_size=pages * size,
+            core_ranges=cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=size)],
+        )
+
+    cbs = [
+        cb(0, nbuf * rmax * kb, ttnn.bfloat16),
+        cb(1, nbuf * kb * nc, ttnn.bfloat16),
+        cb(2, 1, ttnn.bfloat16),
+        cb(3, rmax, ttnn.bfloat16),
+        cb(_OUT_CB, rmax * nc, ttnn.float32),
+    ]
+    reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for c, start, count, n0, n1, r, g in work:
+        reader_rt[c.x][c.y] = [
+            x.buffer_address(),
+            w.buffer_address(),
+            masks.buffer_address(),
+            start,
+            count,
+            x.buffer_address(),
+            x.buffer_address(),
+            n0,
+            n1,
+        ] + ([int(g == 0)] + mc[r] if xmc else [0] * 8) + [kb0]
+        compute_rt[c.x][c.y] = [count, n0, n1]
+        writer_rt[c.x][c.y] = [y.buffer_address(), start, count, n0, n1]
+    compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True)
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=_P2_READER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=ttnn.TensorAccessorArgs(x).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(w).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(masks).get_compile_time_args()
+            + [kt, nt, nc, 1, 0]
+            + ttnn.TensorAccessorArgs(x).get_compile_time_args()
+            + [0]
+            + ttnn.TensorAccessorArgs(x).get_compile_time_args()
+            + [kb, xmc],
+            runtime_args=reader_rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_P2_COMPUTE,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[kt, nt, nc, sbw, rmax, 1, 0, 0, kb],
+            runtime_args=compute_rt,
+            config=compute_cfg,
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_P2_WRITER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=ttnn.TensorAccessorArgs(y).get_compile_time_args() + [nt, nc],
+            runtime_args=writer_rt,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+    ]
+    sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in (0, 1)]
+    ttnn.generic_op([x, w, masks, y], ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
+    return y
+
+
+def kcat_qk_cpp(qcat, kcat_t):
+    """float32 qcat [1, M, K] @ kcat_t [1, K, N] (the VAE's K-concatenated limb QK^T, HiFi4) by plain_linear_2d, or
+    None for shapes it does not take."""
+    sa, sb = list(qcat.shape), list(kcat_t.shape)
+    if len(sa) != 3 or len(sb) != 3 or sa[0] != 1 or sb[0] != 1 or sa[2] != sb[1]:
+        return None
+    a2 = ttnn.view(qcat, (sa[1], sa[2]))
+    b2 = ttnn.view(kcat_t, (sb[1], sb[2]))
+    y = plain_linear_2d(a2, b2, ttnn.MathFidelity.HiFi4, full_k=True)
+    return None if y is None else ttnn.view(y, (1, sa[1], sb[2]))
+
+
+def qk_cpp(a, b, make_bt, min_n_tiles=64):
+    """a @ b^T (float32) for a bf16 [B, M, K], b [B, N, K] with at least min_n_tiles key tiles (make_bt() -> b^T
+    [B, K, N]) by plain_linear_2d, one call per batch entry into one output; or None (the caller keeps its path)."""
+    sa, sb = list(a.shape), list(b.shape)
+    if len(sb) < 2 or -(-sb[-2] // TILE) < min_n_tiles or sa[-1] != sb[-1] or sa[-2] % TILE or sa[-1] % TILE:
+        return None
+    bt = make_bt()
+    lead = sa[:-2]
+    st = list(bt.shape)
+    if len(sa) == 4 and sa[0] == 1:
+        sa, st = sa[1:], st[1:]
+    if len(sa) != 3 or len(st) != 3 or sa[0] != st[0] or sa[2] != st[1]:
+        return None
+    B, M, K = sa
+    N = st[2]
+    a2 = ttnn.view(a, (B * M, K))
+    b2 = ttnn.view(bt, (B * K, N))
+    y = ttnn.empty((B * M, N), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=a.device())
+    for bi in range(B):
+        r = plain_linear_2d(a2, b2, ttnn.MathFidelity.HiFi3, out=y, row_base=bi * M, rows=M, k_base=bi * K)
+        if r is None:
+            ttnn.deallocate(y)
+            return None
+    return ttnn.view(y, tuple(lead) + (M, N))
+
+
 _MM2_READER = f"{_DIR}/masked_mm2_reader.cpp"
 _MM2_WRITER = f"{_DIR}/masked_mm2_writer.cpp"
 

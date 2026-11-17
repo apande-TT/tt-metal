@@ -31,6 +31,7 @@ from models.demos.qwen_image_edit.tt import lanes_ttl, qk_ttl, round_ttl, square
 from models.demos.qwen_image_edit.tt.guard_kernel import (
     _col_masks,
     batched_matmul,
+    kcat_qk_cpp,
     bias_resid_add,
     exp_split,
     guard_tail,
@@ -257,6 +258,7 @@ class TtQwenImageEditPipeline:
                 _te_attention._qk_masks4(device, k, ttnn.bfloat16)
             # (and the 4-lane column masks of the C++ masked products, made here rather than by a stage's first call)
             _col_masks(device, 4)
+            _col_masks(device, 1)  # (the plain C++ linear's one all-ones lane, made at build)
         # likewise the VAE encoder's exact-conv vote tail (~8 float32 passes per conv) while it encodes
         self.vote_tail = vote_tail if precise else None
         # and its hi limbs' bf16 rounding, one pass instead of two typecasts
@@ -492,6 +494,11 @@ class TtQwenImageEditPipeline:
             _vae_attention,
             "QK_KCAT",
             True,
+        ), self._hook(
+            # (that product by the C++ 2-D split linear: cpp rung try)
+            _vae_attention,
+            "QK_KCAT_KERNEL",
+            kcat_qk_cpp if self.lane_split else None,
         ), self._fused_tail(
             exact_only=True
         ):
@@ -693,6 +700,11 @@ class TtQwenImageEditPipeline:
             _vae_attention,
             "QK_KCAT",
             True,
+        ), self._hook(
+            # (that product by the C++ 2-D split linear: cpp rung try)
+            _vae_attention,
+            "QK_KCAT_KERNEL",
+            kcat_qk_cpp if self.lane_split else None,
         ), self._fused_tail(
             exact_only=True
         ):
