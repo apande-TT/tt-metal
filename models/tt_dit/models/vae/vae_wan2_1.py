@@ -32,6 +32,7 @@ from ...utils.conv3d import (
     conv_pad_width,
     count_convs,
     get_conv3d_config,
+    prepare_conv3d_weights_host,
 )
 from ...utils.substate import pop_substate, rename_substate
 from ...utils.tensor import (
@@ -291,6 +292,10 @@ class WanAttentionBlock(Module):
         return ttnn.add(out_BTHWC, residual_BTHWC)
 
 
+# Prepare the conv3d weights on the host (bit-identical layout, no device ops at load); off: the device op
+HOST_WEIGHT_PREP = False
+
+
 class WanCausalConv3d(Module):
     def __init__(
         self,
@@ -374,11 +379,18 @@ class WanCausalConv3d(Module):
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if "weight" in state:
-            weight_tt = ttnn.from_torch(state["weight"], dtype=self.dtype, pad_value=0)
-            prepared = ttnn.experimental.prepare_conv3d_weights(
-                weight_tensor=weight_tt, C_in_block=self.conv_config.C_in_block, device=self.mesh_device
+            host = (
+                prepare_conv3d_weights_host(state["weight"], self.dtype, self.conv_config.C_in_block)
+                if HOST_WEIGHT_PREP
+                else None
             )
-            state["weight"] = local_device_to_torch(prepared)
+            if host is None:
+                weight_tt = ttnn.from_torch(state["weight"], dtype=self.dtype, pad_value=0)
+                prepared = ttnn.experimental.prepare_conv3d_weights(
+                    weight_tensor=weight_tt, C_in_block=self.conv_config.C_in_block, device=self.mesh_device
+                )
+                host = local_device_to_torch(prepared)
+            state["weight"] = host
         if "bias" in state:
             state["bias"] = state["bias"].reshape(1, -1)
 
@@ -835,11 +847,18 @@ class WanConv2d(Module):
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if "weight" in state:
-            weight_tt = ttnn.from_torch(state["weight"].unsqueeze(2), dtype=self.dtype, pad_value=0)
-            prepared = ttnn.experimental.prepare_conv3d_weights(
-                weight_tensor=weight_tt, C_in_block=self.conv_config.C_in_block, device=self.mesh_device
+            host = (
+                prepare_conv3d_weights_host(state["weight"].unsqueeze(2), self.dtype, self.conv_config.C_in_block)
+                if HOST_WEIGHT_PREP
+                else None
             )
-            state["weight"] = local_device_to_torch(prepared)
+            if host is None:
+                weight_tt = ttnn.from_torch(state["weight"].unsqueeze(2), dtype=self.dtype, pad_value=0)
+                prepared = ttnn.experimental.prepare_conv3d_weights(
+                    weight_tensor=weight_tt, C_in_block=self.conv_config.C_in_block, device=self.mesh_device
+                )
+                host = local_device_to_torch(prepared)
+            state["weight"] = host
         if "bias" in state:
             state["bias"] = state["bias"].reshape(1, -1)
 

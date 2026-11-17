@@ -60,6 +60,7 @@ from models.demos.qwen_image_edit_text_encoder._stubs import encoder_stack as _t
 from models.demos.qwen_image_edit_text_encoder._stubs import layer as _te_layer
 from models.demos.qwen_image_edit_text_encoder._stubs import vision_transformer_pretrained_model as _vision_tower
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _ccl as _dit_ccl
+from models.tt_dit.models.vae import vae_wan2_1 as _wan_vae
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _precise as _dit_precise
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import attention as _dit_attention
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import encoder_stack as _dit_stack
@@ -278,7 +279,9 @@ class TtQwenImageEditPipeline:
         )
         # The VAE encoder / decoder are not homogeneous repeats (every level changes channels and
         # resolution), so a depth cap leaves them whole.
-        self.vae = TtQwenVAE(device, self.hf.vae, tracker=tracker, image_hw=image_hw)
+        # (their conv3d weights laid out on the host -- the same bytes as prepare_conv3d_weights, no device ops at load)
+        with self._hook(_wan_vae, "HOST_WEIGHT_PREP", True):
+            self.vae = TtQwenVAE(device, self.hf.vae, tracker=tracker, image_hw=image_hw)
         self._trace = {}
         self._active_stage = None
         self.stage_times = {}
