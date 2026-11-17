@@ -583,6 +583,8 @@ class TtQwenImageEditPipeline:
             (_te_attention, "LANE_MASKED_BIAS", True),
             # (the softmax's exp(s - max) and the P @ V limb split of it in one C++ pass; v's limbs once per attention)
             (_dit_precise, "EXP_SPLIT", exp_split if self.fused_tail else None),
+            # (and the P @ V lo product's B, v's hi limb, staged in L1 per product when <= 3 MB: shard rung try)
+            (_dit_precise, "PV_LO_B_L1_MAX_BYTES", 3 * 1024 * 1024),
             # (and its P @ V's two products of the hi limb as one against [v hi | v lo]: the probabilities read once)
             (_dit_precise, "PV_SHARE", True),
             # (and the softmax's row sum formed inside that pass as per-chunk partial sums: e itself never written)
