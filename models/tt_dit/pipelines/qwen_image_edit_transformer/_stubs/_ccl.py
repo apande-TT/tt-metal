@@ -159,6 +159,9 @@ A2A_SUM_L1 = False  # the all_to_all's per-source slices and their float32 sum i
 # the all_to_all's received partials (the same bytes as its input, read once by the local sum) in L1 when they take at
 # most this many bytes (0: DRAM)
 A2A_RECV_L1_BYTES = 0
+# optional replacement for the all_to_all itself (DRAM-received case): a callable (y4, n, cluster_axis) -> the same
+# [n * lead0, ...] tensor, or None to fall back to ttnn.experimental.all_to_all_async_generic
+A2A_FN = None
 
 
 # optional replacement for the all_to_all reduce's local sum of its n source blocks: a callable
@@ -263,13 +266,18 @@ def _a2a_sum(y, ax, n, bias=None, gated=None):
     for v in shape:
         nbytes *= v
     recv_l1 = 0 < nbytes <= A2A_RECV_L1_BYTES
-    g = ttnn.experimental.all_to_all_async_generic(
-        y4,
-        in_dim=0,
-        out_dim=d,
-        cluster_axis=ax,
-        topology=ttnn.Topology.Linear,
-        **({"memory_config": ttnn.L1_MEMORY_CONFIG} if recv_l1 else {}),
+    g = A2A_FN(y4, n, ax) if A2A_FN is not None and d == 2 and not recv_l1 else None
+    g = (
+        g
+        if g is not None
+        else ttnn.experimental.all_to_all_async_generic(
+            y4,
+            in_dim=0,
+            out_dim=d,
+            cluster_axis=ax,
+            topology=ttnn.Topology.Linear,
+            **({"memory_config": ttnn.L1_MEMORY_CONFIG} if recv_l1 else {}),
+        )
     )
     part = list(g.shape)
     part[0] //= n
