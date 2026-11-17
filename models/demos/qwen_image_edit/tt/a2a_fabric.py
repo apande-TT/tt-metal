@@ -21,6 +21,8 @@ import ttnn
 _KERNELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 LINKS = 4  # fabric links per direction along the cluster axis
 N_HDR = 8  # pages in flight per sender before a flush
+RING_PAGES = 64  # L1 page ring between a link core's DRAM reader and its fabric sender
+READ_BATCH = 8  # pages the reader issues per barrier
 COPY_BATCH = 8  # pages per read / write round of the own-block copy
 _SEMS = {}
 
@@ -63,7 +65,7 @@ def fabric_all_to_all(y4, n, cluster_axis):
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(L - 1, 0))])
     ready_sem, done_sem = _sems(device, cores)
     hdr_size = 128
-    cb_pages = 2 * N_HDR
+    cb_pages = RING_PAGES
     src_ct = list(ttnn.TensorAccessorArgs(y4).get_compile_time_args())
     dst_ct = [N_HDR, cb_pages, hdr_size] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
 
@@ -114,7 +116,7 @@ def fabric_all_to_all(y4, n, cluster_axis):
                     kernel_source=os.path.join(_KERNELS, "reader_a2a_fabric.cpp"),
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=cores,
-                    compile_time_args=src_ct,
+                    compile_time_args=[READ_BATCH, cb_pages] + src_ct,
                     runtime_args=rd_rt,
                     config=ttnn.ReaderConfigDescriptor(),
                 ),

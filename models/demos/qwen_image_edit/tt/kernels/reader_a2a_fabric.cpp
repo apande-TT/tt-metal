@@ -10,7 +10,9 @@
 
 void kernel_main() {
     constexpr uint32_t cb_in = 0;
-    constexpr auto src_args = TensorAccessorArgs<0>();
+    constexpr uint32_t batch = get_compile_time_arg_val(0);  // pages read per barrier
+    constexpr uint32_t cb_pages = get_compile_time_arg_val(1);  // cb 0 capacity in pages
+    constexpr auto src_args = TensorAccessorArgs<2>();
 
     const uint32_t src_addr = get_arg_val<uint32_t>(0);
     const uint32_t page_size = get_arg_val<uint32_t>(1);
@@ -22,14 +24,23 @@ void kernel_main() {
     const uint32_t n_dests = get_arg_val<uint32_t>(8);  // then (e, hops, forward) per destination
 
     const auto src = TensorAccessor(src_args, src_addr, page_size);
+    const uint32_t cb_base = get_write_ptr(cb_in);  // nothing pushed yet: the fifo start
+    uint32_t pushed = 0;
 
     for (uint32_t i = 0; i < n_dests; ++i) {
         const uint32_t e = get_arg_val<uint32_t>(9 + 3 * i);
-        for (uint32_t u = link; u < BT; u += L) {
-            cb_reserve_back(cb_in, 1);
-            noc_async_read_page((u / T) * nT + e * T + u % T, src, get_write_ptr(cb_in));
+        for (uint32_t u0 = link; u0 < BT; u0 += batch * L) {
+            uint32_t k = 0;  // up to `batch` pages, written at the fifo position with wrap, pushed one at a time
+            cb_reserve_back(cb_in, batch);
+            for (uint32_t u = u0; u < BT && k < batch; u += L, ++k) {
+                const uint32_t l1 = cb_base + ((pushed + k) % cb_pages) * page_size;
+                noc_async_read_page((u / T) * nT + e * T + u % T, src, l1);
+            }
             noc_async_read_barrier();
-            cb_push_back(cb_in, 1);
+            for (uint32_t j = 0; j < k; ++j) {
+                cb_push_back(cb_in, 1);
+            }
+            pushed += k;
         }
     }
 }
