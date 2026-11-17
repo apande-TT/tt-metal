@@ -40,6 +40,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/reduce.h"
 #include "api/compute/copy_dest_values.h"
+#include "div_by_recip.h"
 #include "round_bf16_packer.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reg_api.h"
@@ -54,6 +55,7 @@ constexpr uint32_t cb_den = 4;   // row sum (column 0 valid)
 constexpr uint32_t cb_pad = 5;   // padding masks (1.0 in the padding): right, bottom, corner (those present)
 constexpr uint32_t cb_out = 16;  // probabilities (or with `split` their bf16 hi limb), drained by the writer
 constexpr uint32_t cb_lo = 17;   // split: bf16(p - float32(hi))
+constexpr uint32_t cb_rcp = 25;  // 1 / bcast_col(den) of the current row (float32)
 
 // The accurate fp32 reduce W of compute_kernel_lib::reduce (REDUCE_ROW, SFPU path, WaitUpfront indexing):
 // DST 0 = tile 0, then DST 1 = tile wt folded into DST 0, then the intra-tile row reduce; packed with the
@@ -268,18 +270,37 @@ void kernel_main() {
             out.push_back(2);
             x.pop_front(2);
         }
+        constexpr bool single = !(!split && Wt % 2 == 0);  // the one-tile divide loop below runs
+        if constexpr (single) {
+            // r = 1 / bcast_col(den), made once per row as div_binary_tile makes it per tile (div_by_recip.h)
+            CircularBuffer rcp(cb_rcp);
+            rcp.reserve_back(1);
+            tile_regs_acquire();
+            unary_bcast_init<ckernel::BroadcastType::COL>(cb_den);
+            unary_bcast<ckernel::BroadcastType::COL>(cb_den, 0, 0);
+            recip_iter2_tile_init();
+            recip_iter2_tile(0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_rcp);
+            tile_regs_release();
+            rcp.push_back(1);
+            rcp.wait_front(1);
+        }
         if constexpr (split) {  // hi and lo are both bf16: one pack format for the whole pass
             pack_reconfig_data_format(cb_out);
         }
-        for (uint32_t wt = 0; !(!split && Wt % 2 == 0) && wt < Wt; ++wt) {
+        for (uint32_t wt = 0; single && wt < Wt; ++wt) {
             out.reserve_back(1);
             tile_regs_acquire();
             unary_bcast_init<ckernel::BroadcastType::COL>(cb_den);
             unary_bcast<ckernel::BroadcastType::COL>(cb_den, 0, 1);
+            copy_init(cb_rcp);
+            copy_tile(cb_rcp, 0, 2);
             copy_init(cb_x);
             copy_tile(cb_x, 0, 0);
             div_binary_tile_init();
-            div_binary_tile(0, 1, 0);
+            div_by_recip_tile(0, 1, 0);  // = div_binary_tile(0, 1, 0), r from DST 2
             if constexpr (!split) {
                 tile_regs_commit();
                 tile_regs_wait();
@@ -306,6 +327,10 @@ void kernel_main() {
                 lo.push_back(1);
             }
             x.pop_front(1);
+        }
+        if constexpr (single) {
+            CircularBuffer rcp(cb_rcp);
+            rcp.pop_front(1);
         }
         den.pop_front(1);
     }

@@ -52,7 +52,7 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
     batch = next(b for b in (4, 2, 1) if Wt % b == 0)  # logit tiles per reader barrier
     split = split_mem is not None
     page = 4096  # one float32 tile
-    pages = [(0, 2 * batch), (2, Wt), (3, 1), (4, 1)]  # s stream, x / e row, max, sum
+    pages = [(0, 2 * batch), (2, Wt), (3, 1), (4, 1), (25, 1)]  # s stream, x / e row, max, sum, 1 / sum
     pages += (
         [(17, 2)] if split else [(16, 4)]
     )  # split: lo (hi on 16, both bf16 below); else out (two pairs)
