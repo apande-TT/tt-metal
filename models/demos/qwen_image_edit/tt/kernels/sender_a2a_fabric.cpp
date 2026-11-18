@@ -1,18 +1,18 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Sender of the fabric all_to_all (a2a_fabric.py). One core per fabric link on every device of a linear cluster
-// axis, holding that link's forward and backward connections; the same core on every device does the same job,
-// so every semaphore it signals is its own address on the remote chip. Output block d of device e holds source
+// Sender of the fabric all_to_all (a2a_fabric.py). One core per (fabric link, direction) on every device of the
+// cluster axis, each holding that one connection; its ready / done signals go to the PARTNER core (same link, other
+// direction) of the other chips, the core that serves the reverse route. Output block d of device e holds source
 // device d's block e (B items of T pages), so block-local page u lands at output page me * B * T + u on device e
 // (the output is replicated with one layout on every device).
-//   1. ready: atomic-inc this core's ready semaphore on every other device -- they may now write into this
-//      device's output.
+//   1. ready: atomic-inc the partner's ready semaphore on every chip that sends to this one over that partner -- it may
+//      now write into this device's output.
 //   2. (the device's own block is copied by copy_a2a_local.cpp on the cores that hold no link)
-//   3. wait for a ready from every other device, then unicast this core's share of block e to each destination e
+//   3. wait for a ready from every destination, then unicast this core's share of block e to each destination e
 //      (num_hops = |e - me|, one packet per page, over the connection toward e).
-//   4. done: atomic-inc this core's done semaphore on every destination; wait for a done from every other device
-//      (their pages to this device have landed), reset both semaphores.
+//   4. done: atomic-inc the partner's done semaphore on every destination; wait for a done from every chip that sends
+//      here (their pages to this device have landed), reset both semaphores.
 #include "api/dataflow/dataflow_api.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/linear/addrgen_api.h"
@@ -39,8 +39,13 @@ void kernel_main() {
     const uint32_t n_dests = get_arg_val<uint32_t>(a++);
     const uint32_t dests_at = a;  // (e, hops, forward) per destination
     a += 3 * n_dests;
+    const uint32_t n_in = get_arg_val<uint32_t>(a++);  // devices that send to this one over the partner core
+    const uint32_t in_at = a;                          // (hops, forward) per such device
+    a += 2 * n_in;
     const uint32_t ready_sem = get_arg_val<uint32_t>(a++);
     const uint32_t done_sem = get_arg_val<uint32_t>(a++);
+    const uint32_t partner_x = get_arg_val<uint32_t>(a++);  // the core that signals / is signalled on the other chips
+    const uint32_t partner_y = get_arg_val<uint32_t>(a++);
     size_t conn_idx = a;  // has_forward, [forward args], has_backward, [backward args]
 
     auto fabric = FabricConnectionManager::build_from_args<
@@ -61,19 +66,19 @@ void kernel_main() {
         return get_arg_val<uint32_t>(dests_at + 3 * i + 2) ? fabric.get_forward_connection()
                                                             : fabric.get_backward_connection();
     };
-    auto send_inc = [&](uint32_t i, uint32_t sem_addr) {
-        const uint64_t noc = get_noc_addr(sem_addr);  // this same core on the destination chip
-        fabric_set_unicast_route<false>(
-            (tt::tt_fabric::LowLatencyPacketHeader*)sem_hdr, get_arg_val<uint32_t>(dests_at + 3 * i + 1));
+    // an atomic inc of the partner core's semaphore `sem_addr` on the chip `hops` away over the given connection
+    auto send_inc = [&](uint32_t hops, bool forward, uint32_t sem_addr) {
+        const uint64_t noc = get_noc_addr(partner_x, partner_y, sem_addr);
+        fabric_set_unicast_route<false>((tt::tt_fabric::LowLatencyPacketHeader*)sem_hdr, hops);
         sem_hdr->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{noc, 1});
-        auto& c = conn_to(i);
+        auto& c = forward ? fabric.get_forward_connection() : fabric.get_backward_connection();
         c.wait_for_empty_write_slot();
         c.send_payload_flush_blocking_from_address((uint32_t)sem_hdr, sizeof(PACKET_HEADER_TYPE));
     };
 
-    // 1. ready
-    for (uint32_t i = 0; i < n_dests; ++i) {
-        send_inc(i, ready_sem);
+    // 1. ready: to the partner core of every chip that sends to this one (its writes may now land here)
+    for (uint32_t i = 0; i < n_in; ++i) {
+        send_inc(get_arg_val<uint32_t>(in_at + 2 * i), get_arg_val<uint32_t>(in_at + 2 * i + 1) != 0, ready_sem);
     }
 
     // 3. remote blocks
@@ -108,12 +113,13 @@ void kernel_main() {
         }
     }
 
-    // 4. done
+    // 4. done: to the partner core of every destination (behind its pages on the same route); then wait for a done
+    // from every chip that sends to this one
     for (uint32_t i = 0; i < n_dests; ++i) {
-        send_inc(i, done_sem);
+        send_inc(get_arg_val<uint32_t>(dests_at + 3 * i + 1), get_arg_val<uint32_t>(dests_at + 3 * i + 2) != 0, done_sem);
     }
     auto* done_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(done_sem);
-    noc_semaphore_wait(done_ptr, n_dests);
+    noc_semaphore_wait(done_ptr, n_in);
     noc_semaphore_set(done_ptr, 0);
     fabric.close();
     noc_async_write_barrier();

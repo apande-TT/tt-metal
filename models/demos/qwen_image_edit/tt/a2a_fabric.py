@@ -35,6 +35,23 @@ def _sems(device, cores):
     return [ttnn.get_global_semaphore_address(s) for s in _SEMS[key]]
 
 
+def _dests(me, n, f, ring):
+    """The chips device `me` sends to over its forward (f = 1) or backward (f = 0) connection, nearest first: on a ring
+    the ones that way round is shorter (the antipode by parity: forward from even chips), on a line all that way."""
+    if not ring:
+        return list(range(me + 1, n)) if f else list(range(me - 1, -1, -1))
+    out = []
+    for k in range(1, n // 2 + 1):
+        if k < n - k or me % 2 == (0 if f else 1):
+            out.append((me + k) % n if f else (me - k) % n)
+    return out
+
+
+def _hops(a, b, n, f):
+    """Hops from chip a to chip b going forward (f = 1) or backward."""
+    return (b - a) % n if f else (a - b) % n
+
+
 def fabric_all_to_all(y4, n, cluster_axis):
     """y4 [1, B, R, W] TILE interleaved -> [n, B, R / n, W] (see module doc); None when the shape does not fit."""
     shape = [int(v) for v in y4.shape]
@@ -61,9 +78,11 @@ def fabric_all_to_all(y4, n, cluster_axis):
     T = (shape[2] // n // 32) * (shape[3] // 32)  # pages of one item's row block
     B = shape[1]
     L = LINKS
-    # core (link, 0) per fabric link: both of that link's connections (toward lower and higher axis index)
-    link_cores = [ttnn.CoreCoord(l, 0) for l in range(L)]
-    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(L - 1, 0))])
+    # core (link, f) per fabric link and direction: f = 1 the forward connection (toward higher axis index), row 0;
+    # f = 0 the backward one, row 1
+    link_cores = {(l, f): ttnn.CoreCoord(l, 1 - f) for l in range(L) for f in (1, 0)}
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(L - 1, 1))])
+    partner = {k: device.worker_core_from_logical_core(link_cores[(k[0], 1 - k[1])]) for k in link_cores}
     ready_sem, done_sem = _sems(device, cores)
     hdr_size = 128
     cb_pages = RING_PAGES
@@ -91,28 +110,18 @@ def fabric_all_to_all(y4, n, cluster_axis):
     mesh_prog = ttnn.MeshProgramDescriptor()
     for other in range(cols if cluster_axis == 0 else rows):
         for me in range(n):
-            # destinations nearest first, alternating forward / backward: (e, hops, forward). On a ring each goes the
-            # shorter way round (the antipode alternates by parity), on a line the only way
-            dests = []
-            for k in range(1, n):
-                if ring:
-                    if k > n - k:
-                        break
-                    tie = k == n - k
-                    if not tie or me % 2 == 0:
-                        dests += [(me + k) % n, k, 1]
-                    if not tie or me % 2 == 1:
-                        dests += [(me - k) % n, k, 0]
-                    continue
-                if me + k < n:
-                    dests += [me + k, k, 1]
-                if me - k >= 0:
-                    dests += [me - k, k, 0]
             rd_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-            for l, c in enumerate(link_cores):
+            for (l, f), c in link_cores.items():
+                # this core's destinations nearest first (e, hops, f) and the chips that send to this one over its
+                # partner, (hops, f) on this core's own route back to them
+                dests = [v for e in _dests(me, n, f, ring) for v in (e, _hops(me, e, n, f), f)]
+                inbound = [v for s_ in range(n) if me in _dests(s_, n, 1 - f, ring) for v in (_hops(me, s_, n, f), f)]
                 common = [page, T, me, l, L, B * T, n * T, len(dests) // 3] + dests
                 rd_rt[c.x][c.y] = [y4.buffer_address()] + common
-                wr_rt[c.x][c.y] = [out.buffer_address()] + common + [ready_sem, done_sem]
+                p_ = partner[(l, f)]
+                wr_rt[c.x][c.y] = (
+                    [out.buffer_address()] + common + [len(inbound) // 2] + inbound + [ready_sem, done_sem, p_.x, p_.y]
+                )
             cp_rt = ttnn.RuntimeArgs()
             for c, u0, u1 in copy_split:
                 cp_rt[c.x][c.y] = [y4.buffer_address(), out.buffer_address(), page, T, n * T, B * T, me, u0, u1]
@@ -165,13 +174,13 @@ def fabric_all_to_all(y4, n, cluster_axis):
             ]
             prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
             src_id = device.get_fabric_node_id(coord(me, other))
-            for l, c in enumerate(link_cores):
+            for (l, f), c in link_cores.items():
                 # FabricConnectionManager layout: has_forward, [forward args], has_backward, [backward args]
-                for nb in ((me + 1) % n, (me - 1) % n) if ring else (me + 1, me - 1):
-                    conn = [0]
-                    if 0 <= nb < n:
-                        nb_id = device.get_fabric_node_id(coord(nb, other))
-                        conn = [1] + list(ttnn.setup_fabric_connection(src_id, nb_id, l, prog, c))
-                    prog.kernels[2].runtime_args[c.x][c.y].extend(conn)
+                nb = (me + 1 if f else me - 1) % n if ring else (me + 1 if f else me - 1)
+                conn = [0]
+                if 0 <= nb < n and _dests(me, n, f, ring) + [s_ for s_ in range(n) if me in _dests(s_, n, 1 - f, ring)]:
+                    nb_id = device.get_fabric_node_id(coord(nb, other))
+                    conn = [1] + list(ttnn.setup_fabric_connection(src_id, nb_id, l, prog, c))
+                prog.kernels[2].runtime_args[c.x][c.y].extend(conn + [0] if f else [0] + conn)
             mesh_prog[ttnn.MeshCoordinateRange(coord(me, other), coord(me, other))] = prog
     return ttnn.generic_op([y4, out], mesh_prog)
