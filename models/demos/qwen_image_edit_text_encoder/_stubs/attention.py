@@ -400,6 +400,9 @@ GUARD_TAIL_NORMS = None
 # With GUARD_TAIL_NORMS: no negated-input product nn for the guard's vote -- where the guard trips (a glitch), the
 # tail takes the dense product dn instead of median(ex, dn, -nn), so nn's product, write and read are skipped.
 GUARD_NO_NN = False
+# GUARD_TAIL_NORMS for a tail with two trailing products too (lo then lo2, guard_tail's order): the tol pass and its
+# output-sized read dropped there as well
+GUARD_NORMS_LO2 = False
 # The K-stacked exact QK^T (REST_KCAT) as ONE product with no guard: its trailing limb terms appended along K to the
 # exact lanes ([lanes | rest a limbs] @ [K-repeated lead | rest b limbs]^T), so no dense lead product, no separate
 # trailing product and no guard tail are formed (the exact lanes' rare glitches are not voted out).
@@ -495,7 +498,7 @@ def _guarded(ex, dn, nn, a_norm, b_norm, rest_fn=None, rest2_fn=None):
     limb terms' first product) when given; nn = mm(-x), the negated-input product before its sign is restored.
     The negation and the |ex - dn| are fused into the binary ops that consume them and the slack scales the
     [.., M, 1] norm, so no output-sized pass is spent on any of them."""
-    if GUARD_TAIL_NORMS is not None and rest_fn is not None and rest2_fn is None:
+    if GUARD_TAIL_NORMS is not None and rest_fn is not None and (rest2_fn is None or GUARD_NORMS_LO2):
         # tol = (a_norm * slack) * b_norm formed tile by tile inside the tail: no output-sized tol written and read
         b_l1 = None
         try:  # (both norms read from L1 when the free L1 holds them: the per-tile row reads are 64 B NoC reads)
@@ -512,7 +515,12 @@ def _guarded(ex, dn, nn, a_norm, b_norm, rest_fn=None, rest2_fn=None):
             except RuntimeError as e:
                 if "Out of Memory" not in str(e):
                     raise
-        y = GUARD_TAIL_NORMS(ex, dn, nn, a_s, b_norm if b_l1 is None else b_l1, rest_fn)
+        bn = b_norm if b_l1 is None else b_l1
+        y = (
+            GUARD_TAIL_NORMS(ex, dn, nn, a_s, bn, rest_fn)
+            if rest2_fn is None
+            else GUARD_TAIL_NORMS(ex, dn, nn, a_s, bn, rest_fn, rest2_fn)
+        )
         ttnn.deallocate(a_s)
         if b_l1 is not None:
             ttnn.deallocate(b_l1)

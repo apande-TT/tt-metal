@@ -165,6 +165,7 @@ def guard_tail(ex, dn, nn, tol, lo_fn, lo2_fn=None):
 
 _NORMS_READER = f"{_DIR}/guard_norms_reader.cpp"
 _NORMS_COMPUTE = f"{_DIR}/guard_norms_compute.cpp"
+_LO2_CB = 6  # guard_tail_norms' second trailing product
 
 
 def _batch(t):
@@ -179,11 +180,12 @@ def _batch(t):
 GUARD_OUT_L1_MAX = 16 * 2**20
 
 
-def guard_tail_norms(ex, dn, nn, a_s, b_norm, lo_fn):
+def guard_tail_norms(ex, dn, nn, a_s, b_norm, lo_fn, lo2_fn=None):
     """guard_tail(ex, dn, nn, a_s * b_norm, lo_fn) with the tolerance's outer product formed tile by tile inside the
     kernel (a_s: the slack-scaled [.., M, 1] row norms, b_norm the [.., 1, N] column norms; each batch-matched to ex
     or a single batch broadcast over it): no output-sized tol tensor written and read back. Consumes ex, dn, nn and
-    lo_fn()'s product, not a_s / b_norm. Returns None (lo_fn not called) for a shape it does not take."""
+    lo_fn()'s product, not a_s / b_norm. Returns None (lo_fn not called) for a shape it does not take.
+    lo2_fn: a second trailing product added after lo (guard_tail's lo2: (y + lo) + lo2, the same order)."""
     s = list(ex.shape)
     # (nn None: no negated-input product -- where the guard trips the tail takes dn)
     if len(s) < 2 or not all(_plain(t, s) for t in ((ex, dn) if nn is None else (ex, dn, nn))):
@@ -207,6 +209,13 @@ def guard_tail_norms(ex, dn, nn, a_s, b_norm, lo_fn):
     if not _plain(lo, s):
         ttnn.deallocate(lo)
         return None
+    lo2 = None
+    if lo2_fn is not None:
+        lo2 = lo2_fn()
+        if not _plain(lo2, s):  # not expected, as for lo
+            ttnn.deallocate(lo2)
+            ttnn.deallocate(lo)
+            return None
     n_tiles = nb * mt * nt
     y = None
     if GUARD_OUT_L1_MAX and n_tiles * _FP32_TILE_BYTES <= GUARD_OUT_L1_MAX:
@@ -231,23 +240,26 @@ def guard_tail_norms(ex, dn, nn, a_s, b_norm, lo_fn):
             ],
         )
 
-    cbs = [cb_desc(cb) for cb in (0, 1, 2, 3, 4, 5, _OUT_CB)]
+    has_lo2 = int(lo2 is not None)
+    cbs = [cb_desc(cb) for cb in (0, 1, 2, 3, 4, 5, _OUT_CB)] + ([cb_desc(_LO2_CB)] if has_lo2 else [])
     ins = [ex, dn, dn if nn is None else nn, lo, a_s, b_norm]
     reader_cta = []
-    for t in ins:
+    for t in ins + [lo2 if has_lo2 else lo]:  # (lo2's slot repeats lo's accessor when absent, never read)
         reader_cta.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    reader_cta.append(int(nn is not None))
+    reader_cta += [int(nn is not None), has_lo2]
+    if has_lo2:
+        ins.append(lo2)
     reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     addrs = [t.buffer_address() for t in ins]
     for c, start, count in work:
-        reader_rt[c.x][c.y] = addrs + [count, start, mt, nt, a_bstride, b_bstride]
+        reader_rt[c.x][c.y] = addrs[:6] + [count, start, mt, nt, a_bstride, b_bstride] + [addrs[6] if has_lo2 else 0]
         compute_rt[c.x][c.y] = [count, start, nt]
         writer_rt[c.x][c.y] = [y.buffer_address(), count, start]
     compute_cfg = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True
     )
     unpack = [ttnn.UnpackToDestMode.Default] * 64
-    for cb in _IN_CBS:
+    for cb in _IN_CBS + (_LO2_CB,):
         unpack[cb] = ttnn.UnpackToDestMode.UnpackToDestFp32
     compute_cfg.unpack_to_dest_mode = unpack
     kernels = [
@@ -263,7 +275,7 @@ def guard_tail_norms(ex, dn, nn, a_s, b_norm, lo_fn):
             kernel_source=_NORMS_COMPUTE,
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[int(nn is not None)],
+            compile_time_args=[int(nn is not None), has_lo2],
             runtime_args=compute_rt,
             config=compute_cfg,
         ),
@@ -277,7 +289,7 @@ def guard_tail_norms(ex, dn, nn, a_s, b_norm, lo_fn):
         ),
     ]
     ttnn.generic_op(ins + [y], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
-    for t in (ex, dn, lo) if nn is None else (ex, dn, nn, lo):
+    for t in [ex, dn, lo] + ([] if nn is None else [nn]) + ([lo2] if has_lo2 else []):
         ttnn.deallocate(t)
     return y
 

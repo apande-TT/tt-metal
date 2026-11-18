@@ -449,6 +449,14 @@ class TtQwenImageEditPipeline:
             _vision_tower,
             "PLAIN_EXCLUDE_BLOCKS",
             frozenset(),
+        ), self._hook(
+            # (the attention P @ V guarded tail's tolerance a_norm x b_norm formed inside the C++ tail, as the denoiser's,
+            # with its two trailing limb products: no output-sized tol pass, one fewer output-sized read: cpp rung)
+            _te_attention,
+            "GUARD_TAIL_NORMS",
+            guard_tail_norms if self.fused_tail else None,
+        ), self._hook(
+            _te_attention, "GUARD_NORMS_LO2", True
         ):
             return self.text_encoder.encode_vision(up.te)
 
