@@ -1581,6 +1581,89 @@ def rms_rope(x, r, w, f):
     return y
 
 
+_MOD2_READER = f"{_DIR}/modulate2_reader.cpp"
+_MOD2_COMPUTE = f"{_DIR}/modulate2_compute.cpp"
+
+
+def modulate_raw(xc, r, scale, shift):
+    """modulate_tail(xc, r * ones, (scale + 1) * ones, shift * ones) from the RAW operands -- r [B, S, 1] (each row's
+    1/std), scale / shift [B, 1, D] -- with the broadcasts formed by the reader (binary_ng's fills) and 1 + scale
+    added in the kernel: no ones multiplies, no add, no L1 staging copies; bit-identical. None for shapes it does not
+    take."""
+    if len(xc.shape) != 3 or not _plain(xc, list(xc.shape)):
+        return None
+    ts = (xc, r, scale, shift)
+    if any(t.dtype != ttnn.float32 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() for t in ts):
+        return None
+    ps = list(xc.padded_shape)
+    b, st, ct = ps[0], ps[1] // TILE, ps[2] // TILE
+    if list(r.padded_shape) != [b, ps[1], TILE] or r.shape[-1] != 1:
+        return None
+    for t in (scale, shift):
+        if list(t.padded_shape) != [b, TILE, ps[2]] or t.shape[-2] != 1:
+            return None
+    n_tiles = b * st * ct
+    y = ttnn.empty_like(xc)
+    grid = xc.device().compute_with_storage_grid_size()
+    work = _cores(grid, n_tiles)
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+
+    def cb(index, pages=2):
+        return ttnn.CBDescriptor(
+            total_size=pages * _FP32_TILE_BYTES,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.float32, page_size=_FP32_TILE_BYTES)
+            ],
+        )
+
+    cbs = [cb(0), cb(1), cb(2), cb(3), cb(4, 1), cb(_OUT_CB)]
+    rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    addrs = [t.buffer_address() for t in ts]
+    for c, start, count in work:
+        rd[c.x][c.y] = addrs + [count, start]
+        cp[c.x][c.y] = [count, start, ct]
+        wr[c.x][c.y] = [y.buffer_address(), count, start]
+    compute_cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True
+    )
+    unpack = [ttnn.UnpackToDestMode.Default] * 64
+    for k in range(5):
+        unpack[k] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    compute_cfg.unpack_to_dest_mode = unpack
+    reader_cta = []
+    for t in ts:
+        reader_cta.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=_MOD2_READER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=reader_cta + [ct, st],
+            runtime_args=rd,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_MOD2_COMPUTE,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[],
+            runtime_args=cp,
+            config=compute_cfg,
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_WRITER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[_OUT_CB] + ttnn.TensorAccessorArgs(y).get_compile_time_args(),
+            runtime_args=wr,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+    ]
+    ttnn.generic_op([xc, r, scale, shift, y], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    return y
+
+
 _SW_READER = f"{_DIR}/small_w_mm_reader.cpp"
 _SW_COMPUTE = f"{_DIR}/small_w_mm_compute.cpp"
 _SW_MAX_W_TILES = 96  # the whole weight in each core's L1: 96 bf16 tiles (192 KB) beside the row and output blocks

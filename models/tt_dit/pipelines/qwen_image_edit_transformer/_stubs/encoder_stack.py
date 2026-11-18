@@ -38,6 +38,8 @@ SUMSQ = None
 # r = 1/std across a tile [B, S, 32] and s = 1 + scale, h = shift down a tile [B, 32, D]; None for shapes it does not
 # take. One pass instead of the multiply, multiply, add passes over the [B, S, D] float32 stream.
 MODULATE = None
+# Optional: MODULATE fed the raw operands (r [B, S, 1], scale / shift [B, 1, D]) -- guard_kernel.modulate_raw.
+MODULATE_RAW = None
 _ONES = {}
 
 
@@ -136,6 +138,15 @@ class _TtBlock:
                 var = ttnn.multiply(ss, 1.0 / xc.shape[-1])
             else:
                 var = ttnn.mean(ttnn.multiply(xc, xc), dim=-1, keepdim=True, compute_kernel_config=self.hifi)
+            if MODULATE_RAW is not None and len(scale.shape) == 3 and len(shift.shape) == 3:
+                # (the broadcasts and 1 + scale formed inside the kernel: no ones multiplies, add or L1 staging)
+                rr = ttnn.rsqrt(ttnn.add(var, self.eps))  # [B, S, 1]
+                y = MODULATE_RAW(xc, rr, scale, shift)
+                if y is not None:
+                    for t in (xc, rr):
+                        ttnn.deallocate(t)
+                    return y
+                ttnn.deallocate(rr)
             ones_r, ones_c = _ones(x.device())
             r = ttnn.multiply(ttnn.rsqrt(ttnn.add(var, self.eps)), ones_r)  # [B, S, 32]
             s = ttnn.multiply(ttnn.add(scale, 1.0), ones_c)  # [B, 32, D]
