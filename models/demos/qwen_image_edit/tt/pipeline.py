@@ -62,6 +62,7 @@ from models.demos.qwen_image_edit_text_encoder._stubs import vision_transformer_
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _ccl as _dit_ccl
 from models.tt_dit.models.vae import vae_wan2_1 as _wan_vae
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _precise as _dit_precise
+from models.tt_dit.pipelines.qwen_image_edit_vae._stubs import qwen_image_r_m_s as _vae_rms
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import attention as _dit_attention
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import encoder_stack as _dit_stack
 from models.tt_dit.pipelines.qwen_image_edit_vae._stubs import _batch_split as _vae_batch_split
@@ -511,6 +512,11 @@ class TtQwenImageEditPipeline:
             _vae_resident,
             "ROUND_BF16_RM",
             _guard_kernel.round_bf16_rm if self.round_bf16 else None,
+        ), self._hook(
+            # (and the precise RMS norms' tail -- x * r, * scale, silu -- as one C++ pass)
+            _vae_rms,
+            "NORM_TAIL",
+            _guard_kernel.norm_tail if self.round_bf16 else None,
         ), self._hook(_vae_resident, "EXACT_NO_VOTE", True), self._hook(
             _te_attention, "LINEAR_KERNEL", self.linear_kernel
         ), self._hook(
@@ -720,6 +726,11 @@ class TtQwenImageEditPipeline:
             _vae_resident,
             "ROUND_BF16_RM",
             _guard_kernel.round_bf16_rm if self.round_bf16 else None,
+        ), self._hook(
+            # (and the precise RMS norms' tail -- x * r, * scale, silu -- as one C++ pass)
+            _vae_rms,
+            "NORM_TAIL",
+            _guard_kernel.norm_tail if self.round_bf16 else None,
         ), self._hook(_vae_resident, "EXACT_NO_VOTE", True), self._hook(
             _te_attention, "LINEAR_KERNEL", self.linear_kernel
         ), self._hook(
