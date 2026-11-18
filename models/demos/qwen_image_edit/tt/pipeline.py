@@ -339,7 +339,8 @@ class TtQwenImageEditPipeline:
             "B_LIMB_L1": bool(self.bmm_config),
         }
         if exact_only:
-            for name in ("LO_FIDELITY", "NN_FIDELITY", "SPLIT_LIMBS"):
+            # (the one-pass limb split stays: the VAE's float32 inputs split by one C++ pass, not 4 ttnn ops each)
+            for name in ("LO_FIDELITY", "NN_FIDELITY"):
                 del hooks[name]
         with contextlib.ExitStack() as stack:
             for name, fn in hooks.items():
