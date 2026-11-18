@@ -41,6 +41,9 @@ from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _ccl, _pr
 # Optional kernel for the head split of one projection: HEAD_SPLIT(x, heads, None, parts=1) -> x [B, S, H * D] as
 # [B, H, S, D] (the reshape + permute below), and with merge=True the inverse; None for a tensor it does not take.
 HEAD_SPLIT = None
+# Optional fused kernel for the q / k norm tail + rotary embedding: RMS_ROPE(x, r, w, freqs) -> _rope((x * r) * w,
+# freqs) bit-identical, or None for operands it does not take.
+RMS_ROPE = None
 # The caller discards this call's text-stream output (the last block's: the transformer's head reads only the image
 # stream): the text queries' attention and out-projection are skipped and None is returned for txt. The text keys and
 # values still enter the joint attention.
@@ -228,6 +231,17 @@ class TtQwenJointAttention:
         ms = ttnn.mean(ttnn.multiply(x, x), dim=-1, keepdim=True, compute_kernel_config=self.hifi)
         r = ttnn.rsqrt(ttnn.add(ms, self.eps))
         return ttnn.multiply(ttnn.multiply(x, r), w)
+
+    def _rms_rope(self, x, w, freqs):  # _rope(_rms(x, w), freqs), its output-sized tail in one pass when hooked
+        if RMS_ROPE is not None and freqs is not None:
+            ms = ttnn.mean(ttnn.multiply(x, x), dim=-1, keepdim=True, compute_kernel_config=self.hifi)
+            r = ttnn.rsqrt(ttnn.add(ms, self.eps))
+            y = RMS_ROPE(x, r, w, freqs)
+            if y is not None:
+                ttnn.deallocate(r)
+                return y
+            return self._rope(ttnn.multiply(ttnn.multiply(x, r), w), freqs)
+        return self._rope(self._rms(x, w), freqs)
 
     def _rope(self, x, freqs):  # x [B, Hl, S, D] half-split; freqs [S, D] = [cos | sin]
         if freqs is None:
@@ -461,10 +475,10 @@ class TtQwenJointAttention:
             hqi, hki, vi = self._heads(pqi), self._heads(pki), self._heads(pvi)
             pqt, pkt, pvt = self._projs(ehs, (self.txt_q, self.txt_k, self.txt_v), (f32, f32, vdt))
             hqt, hkt, vt = self._heads(pqt), self._heads(pkt), self._heads(pvt)
-        qi = self._rope(self._rms(hqi, self.nw_img_q), img_f)
-        ki = self._rope(self._rms(hki, self.nw_img_k), img_f)
-        qt = self._rope(self._rms(hqt, self.nw_txt_q), txt_f)
-        kt = self._rope(self._rms(hkt, self.nw_txt_k), txt_f)
+        qi = self._rms_rope(hqi, self.nw_img_q, img_f)
+        ki = self._rms_rope(hki, self.nw_img_k, img_f)
+        qt = self._rms_rope(hqt, self.nw_txt_q, txt_f)
+        kt = self._rms_rope(hkt, self.nw_txt_k, txt_f)
 
         # Joint sequence order is [text, image].
         k = ttnn.concat([kt, ki], dim=2)
