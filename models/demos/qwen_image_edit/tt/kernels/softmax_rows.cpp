@@ -42,6 +42,7 @@
 #include "api/compute/copy_dest_values.h"
 #include "div_by_recip.h"
 #include "sub_exp.h"
+#include "add_fold.h"
 #include "round_bf16_packer.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reg_api.h"
@@ -75,12 +76,23 @@ inline void reduce_row(uint32_t cb_in, uint32_t cb_red, uint32_t Wt) {
         }
     }
     copy_tile(cb_in, 0, 0);
-    for (uint32_t wt = 1; wt < Wt; ++wt) {
-        copy_tile(cb_in, wt, 1);
-        if constexpr (pool == ckernel::PoolType::MAX) {
+    if constexpr (pool == ckernel::PoolType::MAX) {
+        for (uint32_t wt = 1; wt < Wt; ++wt) {
+            copy_tile(cb_in, wt, 1);
             binary_max_tile(0, 1, 0);
-        } else {
-            add_binary_tile(0, 1, 0);
+        }
+    } else {
+        // the sum's adds three tiles per SFPU pass (DST 1..3), the same adds in the same order (add_fold.h)
+        uint32_t wt = 1;
+        for (; wt + 3 <= Wt; wt += 3) {
+            copy_tile(cb_in, wt, 1);
+            copy_tile(cb_in, wt + 1, 2);
+            copy_tile(cb_in, wt + 2, 3);
+            add_fold_tile<3>(0, 1);
+        }
+        for (; wt < Wt; ++wt) {
+            copy_tile(cb_in, wt, 1);
+            add_fold_tile<1>(0, 1);
         }
     }
     sfpu_reduce_init<pool, DataFormat::Float32>();
