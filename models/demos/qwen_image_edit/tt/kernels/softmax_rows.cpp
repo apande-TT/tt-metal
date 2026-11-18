@@ -300,8 +300,8 @@ void kernel_main() {
             copy_init(cb_x);
             copy_tile(cb_x, 0, 0);
             div_binary_tile_init();
-            div_by_recip_tile(0, 1, 0);  // = div_binary_tile(0, 1, 0), r from DST 2
             if constexpr (!split) {
+                div_by_recip_tile(0, 1, 0);  // = div_binary_tile(0, 1, 0), r from DST 2
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_tile(0, cb_out);
@@ -310,14 +310,10 @@ void kernel_main() {
             } else {
                 // as split_bf16.cpp, all in DEST: DST 2 = p rounded as the packer's bf16 narrowing rounds (hi, exact
                 // in bf16), DST 0 = p - hi (float32 subtract, exact), both packed to bf16 (hi exactly, lo narrowed)
+                // (the divide and the split in one SFPU pass: div_by_recip_split_tile, DST 2 <- hi, DST 0 <- lo)
                 CircularBuffer lo(cb_lo);
                 lo.reserve_back(1);
-                copy_dest_values_init();
-                copy_dest_values(0, 2);
-                round_bf16_packer_tile_init();
-                round_bf16_packer_tile(2);
-                sub_binary_tile_init();
-                sub_binary_tile<ckernel::DstRoundingMode::NearestEven>(0, 2, 0);
+                div_by_recip_split_tile(0, 1, 0);
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_tile(2, cb_out);
