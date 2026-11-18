@@ -506,6 +506,11 @@ class TtQwenImageEditPipeline:
         # (and the precise convs' exact-lane sums without their vote: no plain / negated conv runs, no vote tail)
         with self._hook(_vae_resident, "VOTE_TAIL", self.vote_tail), self._hook(
             _vae_resident, "ROUND_BF16", self.round_bf16
+        ), self._hook(
+            # (and the convs' row-major padded input rounded in place of layout: no tilize / untilize around it)
+            _vae_resident,
+            "ROUND_BF16_RM",
+            _guard_kernel.round_bf16_rm if self.round_bf16 else None,
         ), self._hook(_vae_resident, "EXACT_NO_VOTE", True), self._hook(
             _te_attention, "LINEAR_KERNEL", self.linear_kernel
         ), self._hook(
@@ -710,6 +715,11 @@ class TtQwenImageEditPipeline:
         # (and the precise convs' exact-lane sums without their vote: no plain / negated conv runs, no vote tail)
         with self._hook(_vae_resident, "VOTE_TAIL", self.vote_tail), self._hook(
             _vae_resident, "ROUND_BF16", self.round_bf16
+        ), self._hook(
+            # (and the convs' row-major padded input rounded in place of layout: no tilize / untilize around it)
+            _vae_resident,
+            "ROUND_BF16_RM",
+            _guard_kernel.round_bf16_rm if self.round_bf16 else None,
         ), self._hook(_vae_resident, "EXACT_NO_VOTE", True), self._hook(
             _te_attention, "LINEAR_KERNEL", self.linear_kernel
         ), self._hook(

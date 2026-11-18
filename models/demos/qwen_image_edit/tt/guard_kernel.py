@@ -1333,6 +1333,89 @@ def round_bf16(x):
     return y
 
 
+_RM_READER = f"{_DIR}/rm_rows_reader.cpp"
+_RM_WRITER = f"{_DIR}/rm_rows_writer.cpp"
+
+
+def round_bf16_rm(x):
+    """round_bf16 for an interleaved ROW-MAJOR float32 tensor [..., C], as row-major: blocks of rows packed into
+    whole tiles' worth of values for the same SFPU rounding (elementwise: the values' order within a tile is
+    irrelevant) and written back as rows -- no tilize / untilize around it. None for a tensor it does not take."""
+    import math
+
+    if x.dtype != ttnn.float32 or x.layout != ttnn.ROW_MAJOR_LAYOUT or x.is_sharded() or len(x.shape) < 2:
+        return None
+    s = list(x.shape)
+    if list(x.padded_shape) != s:
+        return None
+    c = s[-1]
+    rows = 1
+    for d in s[:-1]:
+        rows *= d
+    row_bytes = 4 * c
+    if row_bytes % 32:
+        return None
+    rpb = 1024 // math.gcd(c, 1024)  # rows per block: a whole number of 1024-value tiles
+    tpb = rpb * c // 1024
+    if tpb > 8:
+        return None
+    y = ttnn.empty(s, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=x.device(),
+                   memory_config=x.memory_config())
+    blocks = -(-rows // rpb)
+    grid = x.device().compute_with_storage_grid_size()
+    work = _cores(grid, blocks)
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(cc, cc) for cc, _, _ in work])
+
+    def cb(index):
+        return ttnn.CBDescriptor(
+            total_size=2 * tpb * _FP32_TILE_BYTES,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.float32, page_size=_FP32_TILE_BYTES)
+            ],
+        )
+
+    rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for cc, start, count in work:
+        rd[cc.x][cc.y] = [x.buffer_address(), start, count, rows]
+        cp[cc.x][cc.y] = [count * tpb]
+        wr[cc.x][cc.y] = [y.buffer_address(), start, count, rows]
+    compute_cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True
+    )
+    unpack = [ttnn.UnpackToDestMode.Default] * 64
+    unpack[0] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    compute_cfg.unpack_to_dest_mode = unpack
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=_RM_READER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=ttnn.TensorAccessorArgs(x).get_compile_time_args() + [row_bytes, rpb, tpb],
+            runtime_args=rd,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_ROUND_COMPUTE,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[],
+            runtime_args=cp,
+            config=compute_cfg,
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_RM_WRITER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=ttnn.TensorAccessorArgs(y).get_compile_time_args() + [row_bytes, rpb, tpb],
+            runtime_args=wr,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+    ]
+    ttnn.generic_op([x, y], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=[cb(0), cb(16)]))
+    return y
+
+
 _SW_READER = f"{_DIR}/small_w_mm_reader.cpp"
 _SW_COMPUTE = f"{_DIR}/small_w_mm_compute.cpp"
 _SW_MAX_W_TILES = 96  # the whole weight in each core's L1: 96 bf16 tiles (192 KB) beside the row and output blocks

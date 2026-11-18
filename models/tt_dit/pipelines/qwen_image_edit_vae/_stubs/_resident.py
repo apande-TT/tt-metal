@@ -140,6 +140,10 @@ VOTE_TAIL = None
 # ROUND_BF16(t) -> typecast(typecast(t, bf16), float32) in one pass, t untouched; None for a shape it does not
 # take.
 ROUND_BF16 = None
+# Optional kernel for the same rounding of a ROW-MAJOR float32 tensor, as row-major: ROUND_BF16_RM(t) -> the rounded
+# copy, t untouched; None for a tensor it does not take. Mode "hi" then rounds the padded input where it lies, with no
+# tile copy (tilize) and no row-major copy back (untilize) around the rounding.
+ROUND_BF16_RM = None
 # Mode "exact" without its vote (guarded, one operand, a stand-in weight): the exact-lane sum minus the bias count
 # alone -- no plain run, no negated run, no vote tail (the lanes' rare glitches are not voted out). Off by default.
 EXACT_NO_VOTE = False
@@ -293,6 +297,12 @@ def precise_affine(run, x, mode, device, extra=None, out=None, bias=None, prepad
     hi, lo = f32, lambda t: ttnn.subtract(t, f32(t))
     if mode == "hi":
         # the split's hi run alone: the input rounded to bf16 (exact bf16 x bf16 products), its lo limb's run left out
+        if extra is None and ROUND_BF16_RM is not None and x.layout != ttnn.TILE_LAYOUT:
+            h = ROUND_BF16_RM(x)
+            if h is not None:
+                y = run(h, None)
+                ttnn.deallocate(h)
+                return y
         ops = [to3(x)] + ([] if extra is None else [to3(extra)])
         his = [hi(t) for t in ops]
         y = run(back(his[0], x), None if extra is None else back(his[1], extra))
