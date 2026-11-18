@@ -187,21 +187,18 @@ def _exact_qk(pa, pb, lanes_per_pattern):
 # the three limb products as stock batched matmuls on ttnn's 2-D multicast layout with a wide K block (_mcast_limb_bmm)
 # instead of the default config's in0_block_w = 1 (one multicast round per K tile)
 MCAST_LIMB_BMM = True
+# with a narrow N (the attention's P @ V, D = 128: 4 of the 8 grid columns) ah @ bh and ah @ bl as one product against
+# [bh | bl]: twice the grid columns and one read of ah
+MCAST_LIMB_BMM_PAIR_N = True
 
 
 def _divisors(n):
     return [d for d in range(1, n + 1) if n % d == 0]
 
 
-def _mcast_limb_bmm(ah, al, bh, bl):
-    """(ah @ bh + ah @ bl) + al @ bh in float32 as three stock batched matmuls on a hand-written
-    MatmulMultiCoreReuseMultiCastProgramConfig: M over the grid rows, N over the columns (as ttnn's default picks for
-    these shapes), each multicast round carrying up to 12 K tiles. None when the shapes do not fit it."""
-    a_s, b_s = [int(v) for v in ah.padded_shape], [int(v) for v in bh.padded_shape]
-    if len(a_s) < 3 or a_s[:-2] != b_s[:-2] or a_s[-1] != b_s[-2]:
-        return None
-    m_t, k_t, n_t = a_s[-2] // 32, a_s[-1] // 32, b_s[-1] // 32
-    grid = ah.device().compute_with_storage_grid_size()
+def _mcast_config(m_t, k_t, n_t, grid):
+    """The hand-written 2-D multicast config of _mcast_limb_bmm for an [m_t, k_t] x [k_t, n_t] tile product, or None:
+    M over the grid rows, N over the columns, each multicast round carrying up to 12 K tiles."""
     pm = -(-m_t // grid.y)
     pn = -(-n_t // grid.x)
     if m_t % pm or n_t % pn:
@@ -210,7 +207,7 @@ def _mcast_limb_bmm(ah, al, bh, bl):
     ibw = max(d for d in _divisors(k_t) if d <= 12 and (2 * pm * d + 2 * d * pn) * 2048 + 2 * pm * pn * 4096 <= 256 * 1024)
     sw = max(d for d in _divisors(pn) if d <= 4)
     sh = max(d for d in _divisors(pm) if d * sw <= 4)
-    pc = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+    return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
         compute_with_storage_grid_size=ttnn.CoreCoord(grid.x, grid.y),
         in0_block_w=ibw,
         out_subblock_h=sh,
@@ -223,13 +220,39 @@ def _mcast_limb_bmm(ah, al, bh, bl):
         fused_activation=None,
         fuse_batch=False,
     )
+
+
+def _mcast_limb_bmm(ah, al, bh, bl):
+    """(ah @ bh + ah @ bl) + al @ bh in float32 as stock batched matmuls on a hand-written
+    MatmulMultiCoreReuseMultiCastProgramConfig (_mcast_config). With MCAST_LIMB_BMM_PAIR_N and a narrow N, ah @ bh and
+    ah @ bl run as ONE product against [bh | bl] (twice N: twice the grid columns, ah read once) whose halves are then
+    added -- the same products and adds. None when the shapes do not fit it."""
+    a_s, b_s = [int(v) for v in ah.padded_shape], [int(v) for v in bh.padded_shape]
+    if len(a_s) < 3 or a_s[:-2] != b_s[:-2] or a_s[-1] != b_s[-2]:
+        return None
+    m_t, k_t, n_t = a_s[-2] // 32, a_s[-1] // 32, b_s[-1] // 32
+    grid = ah.device().compute_with_storage_grid_size()
+    pc = _mcast_config(m_t, k_t, n_t, grid)
+    if pc is None:
+        return None
+    pc2 = _mcast_config(m_t, k_t, 2 * n_t, grid) if MCAST_LIMB_BMM_PAIR_N and 2 * n_t <= grid.x else None
     from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _precise as _tr_precise
 
     cfg = _tr_precise.precise_config()
-    mm = lambda p, q: ttnn.matmul(p, q, program_config=pc, compute_kernel_config=cfg, dtype=ttnn.float32)  # noqa: E731
-    hh, hl = mm(ah, bh), mm(ah, bl)
+    mm = lambda p, q, c=pc: ttnn.matmul(p, q, program_config=c, compute_kernel_config=cfg, dtype=ttnn.float32)  # noqa: E731
+    if pc2 is not None:
+        b2 = ttnn.concat([bh, bl], dim=-1)
+        y2 = mm(ah, b2, pc2)
+        _free(b2)
+        y_s = [int(v) for v in y2.shape]  # logical: the slices match the separate products' shapes
+        w = y_s[-1] // 2
+        hh = ttnn.slice(y2, [0] * len(y_s), y_s[:-1] + [w])
+        hl = ttnn.slice(y2, [0] * (len(y_s) - 1) + [w], y_s)
+    else:
+        y2 = None
+        hh, hl = mm(ah, bh), mm(ah, bl)
     s = ttnn.add(hh, hl)
-    _free(hh, hl)
+    _free(hh, hl, y2)
     lh = mm(al, bh)
     y = ttnn.add(s, lh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     _free(s, lh)
