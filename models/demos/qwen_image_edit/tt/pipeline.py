@@ -222,6 +222,22 @@ def _mcast_config(m_t, k_t, n_t, grid):
     )
 
 
+# the last [bh | bl] made by _paired_b: (bh, bl, concat), kept while the same limbs come back
+_PAIRED_B = []
+
+
+def _paired_b(bh, bl):
+    """[bh | bl] along N, made once per (bh, bl): every query row block of an attention multiplies the same V limbs,
+    so the concat is reused across the blocks (the previous pair's is freed when new limbs arrive)."""
+    if _PAIRED_B and _PAIRED_B[0][0] is bh and _PAIRED_B[0][1] is bl:
+        return _PAIRED_B[0][2]
+    if _PAIRED_B:
+        _free(_PAIRED_B.pop()[2])
+    b2 = ttnn.concat([bh, bl], dim=-1)
+    _PAIRED_B.append((bh, bl, b2))
+    return b2
+
+
 def _mcast_limb_bmm(ah, al, bh, bl):
     """(ah @ bh + ah @ bl) + al @ bh in float32 as stock batched matmuls on a hand-written
     MatmulMultiCoreReuseMultiCastProgramConfig (_mcast_config). With MCAST_LIMB_BMM_PAIR_N and a narrow N, ah @ bh and
@@ -241,9 +257,7 @@ def _mcast_limb_bmm(ah, al, bh, bl):
     cfg = _tr_precise.precise_config()
     mm = lambda p, q, c=pc: ttnn.matmul(p, q, program_config=c, compute_kernel_config=cfg, dtype=ttnn.float32)  # noqa: E731
     if pc2 is not None:
-        b2 = ttnn.concat([bh, bl], dim=-1)
-        y2 = mm(ah, b2, pc2)
-        _free(b2)
+        y2 = mm(ah, _paired_b(bh, bl), pc2)
         y_s = [int(v) for v in y2.shape]  # logical: the slices match the separate products' shapes
         w = y_s[-1] // 2
         hh = ttnn.slice(y2, [0] * len(y_s), y_s[:-1] + [w])
