@@ -1310,6 +1310,29 @@ def split_limbs(x, limbs=2, memory_config=None):
     return tuple(outs)
 
 
+_ROUND_COMPUTE = f"{_DIR}/round_bf16_compute.cpp"
+
+
+def round_bf16(x):
+    """typecast(typecast(x, bf16), float32) of an interleaved float32 tile tensor in one pass (the same SFPU
+    rounding, the rounded value packed straight back as float32), over its padded tiles -- so a row count off a tile
+    boundary (the VAE convs' halo-padded rows) is taken too; or None for a tensor it does not take."""
+    if x.dtype != ttnn.float32 or x.layout != ttnn.TILE_LAYOUT or x.is_sharded() or len(x.shape) < 2:
+        return None
+    ps = list(x.padded_shape)
+    pages = 1
+    for d in ps[:-2]:
+        pages *= d
+    pages *= (ps[-2] // TILE) * (ps[-1] // TILE)
+    y = ttnn.empty(list(x.shape), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=x.device(),
+                   memory_config=x.memory_config())
+    if list(y.padded_shape) != ps:
+        ttnn.deallocate(y)
+        return None
+    ttnn.generic_op([x, y], _program([x], y, pages, compute=_ROUND_COMPUTE))
+    return y
+
+
 _SW_READER = f"{_DIR}/small_w_mm_reader.cpp"
 _SW_COMPUTE = f"{_DIR}/small_w_mm_compute.cpp"
 _SW_MAX_W_TILES = 96  # the whole weight in each core's L1: 96 bf16 tiles (192 KB) beside the row and output blocks

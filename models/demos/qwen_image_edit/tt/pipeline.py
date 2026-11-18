@@ -132,6 +132,13 @@ def _bmm_long_k(p, q):
     return _BMM_2D[key]
 
 
+def _round_bf16(t):
+    """The VAE exact convs' hi-limb rounding in one pass: the tt-lang kernel for a tile-aligned row count, else (the
+    convs' halo-padded rows, 100620 of them, off a tile boundary) the C++ pass over the padded tiles."""
+    y = round_ttl.round_bf16(t)
+    return y if y is not None else _guard_kernel.round_bf16(t)
+
+
 def bmm_config_2d(p, q, transpose_b=False):
     """bmm_program_config, else -- for a FEW-entry batched p @ q^T with a short K (the denoiser's dense QK^T limb
     products: 3 heads x 864 query rows x 9696 keys, K = 128) -- a 2D-multicast config over the whole grid. The stock
@@ -263,7 +270,7 @@ class TtQwenImageEditPipeline:
         # likewise the VAE encoder's exact-conv vote tail (~8 float32 passes per conv) while it encodes
         self.vote_tail = vote_tail if precise else None
         # and its hi limbs' bf16 rounding, one pass instead of two typecasts
-        self.round_bf16 = round_ttl.round_bf16 if precise else None
+        self.round_bf16 = _round_bf16 if precise else None
         if precise:
             round_ttl.prepare(device)
         pick = lambda v: layers if v is None else v  # noqa: E731
