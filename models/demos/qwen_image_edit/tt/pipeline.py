@@ -517,6 +517,11 @@ class TtQwenImageEditPipeline:
             _vae_rms,
             "NORM_TAIL",
             _guard_kernel.norm_tail if self.round_bf16 else None,
+        ), self._hook(
+            # (and the single-frame feature cache holding the activation itself, not a whole-tensor copy of it)
+            _wan_vae,
+            "CACHE_TAIL_ALIAS",
+            True,
         ), self._hook(_vae_resident, "EXACT_NO_VOTE", True), self._hook(
             _te_attention, "LINEAR_KERNEL", self.linear_kernel
         ), self._hook(
@@ -731,6 +736,11 @@ class TtQwenImageEditPipeline:
             _vae_rms,
             "NORM_TAIL",
             _guard_kernel.norm_tail if self.round_bf16 else None,
+        ), self._hook(
+            # (and the single-frame feature cache holding the activation itself, not a whole-tensor copy of it)
+            _wan_vae,
+            "CACHE_TAIL_ALIAS",
+            True,
         ), self._hook(_vae_resident, "EXACT_NO_VOTE", True), self._hook(
             _te_attention, "LINEAR_KERNEL", self.linear_kernel
         ), self._hook(
