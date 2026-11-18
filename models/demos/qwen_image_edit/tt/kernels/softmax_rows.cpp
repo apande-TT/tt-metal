@@ -41,6 +41,7 @@
 #include "api/compute/reduce.h"
 #include "api/compute/copy_dest_values.h"
 #include "div_by_recip.h"
+#include "sub_exp.h"
 #include "round_bf16_packer.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reg_api.h"
@@ -203,12 +204,9 @@ void kernel_main() {
             copy_init(cb_x);
             copy_tile(cb_x, 0, 0);
             copy_tile(cb_x, 1, 2);
-            sub_binary_tile_init();
-            sub_binary_tile<ckernel::DstRoundingMode::NearestEven>(0, 1, 0);
-            sub_binary_tile<ckernel::DstRoundingMode::NearestEven>(2, 3, 2);
-            exp_tile_init<false>();
-            exp_tile<false>(0);
-            exp_tile<false>(2);
+            sub_exp_tile_init();  // exp(x - mx) in one SFPU pass per tile (sub_exp.h)
+            sub_exp_tile(0, 1, 0);
+            sub_exp_tile(2, 3, 2);
             tile_regs_commit();
             x.pop_front(2);
             x.reserve_back(2);
@@ -225,10 +223,8 @@ void kernel_main() {
             unary_bcast<ckernel::BroadcastType::COL>(cb_mx, 0, 1);
             copy_init(cb_x);
             copy_tile(cb_x, 0, 0);
-            sub_binary_tile_init();
-            sub_binary_tile<ckernel::DstRoundingMode::NearestEven>(0, 1, 0);
-            exp_tile_init<false>();
-            exp_tile<false>(0);
+            sub_exp_tile_init();  // exp(x - mx) in one SFPU pass (sub_exp.h)
+            sub_exp_tile(0, 1, 0);
             uint32_t res = 0;
             if (const int32_t pt = pad_tile(wt); pt >= 0) {
                 fill_padding(pt, zero_bits);
