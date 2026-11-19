@@ -168,10 +168,11 @@ class _TtBlock:
         if ss is None:
             ttnn.deallocate(xc)
             return None
-        var = ttnn.multiply(ss, 1.0 / xc.shape[-1])
-        rr = ttnn.rsqrt(ttnn.add(var, self.eps))  # [B, S, 1]
-        y = MODULATE_RAW(xc, rr, scale.y, shift.y, scale_col=scale.col, shift_col=shift.col)
-        for t in (xc, rr):
+        # (the 1/std -- ss / D, + eps, rsqrt -- formed inside the kernel, once per tile row)
+        y = MODULATE_RAW(
+            xc, ss, scale.y, shift.y, scale_col=scale.col, shift_col=shift.col, inv_d=1.0 / xc.shape[-1], eps=self.eps
+        )
+        for t in (xc, ss):
             ttnn.deallocate(t)
         return y
 

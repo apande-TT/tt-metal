@@ -62,6 +62,11 @@ void kernel_main() {
     const uint32_t s_bstride = get_arg_val<uint32_t>(8);
     const uint32_t h_bstride = get_arg_val<uint32_t>(9);
     const uint32_t mode2d = get_arg_val<uint32_t>(10);
+    // from_ss (arg 11): r's slot carries the row's sum of squared deviations; constant tiles 1 / D (arg 12) and eps
+    // (arg 13), float32 bits, go into c_5 / c_6 once
+    const uint32_t from_ss = get_arg_val<uint32_t>(11);
+    const uint32_t inv_bits = get_arg_val<uint32_t>(12);
+    const uint32_t eps_bits = get_arg_val<uint32_t>(13);
 
     constexpr auto args_x = TensorAccessorArgs<0>();
     constexpr auto args_r = TensorAccessorArgs<args_x.next_compile_time_args_offset()>();
@@ -84,6 +89,17 @@ void kernel_main() {
         }
     }
     cb_push_back(cb_one, 1);
+    if (from_ss) {
+        for (uint32_t q = 0; q < 2; ++q) {
+            const uint32_t cbq = 5 + q, bits = q == 0 ? inv_bits : eps_bits;
+            cb_reserve_back(cbq, 1);
+            auto* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cbq));
+            for (uint32_t k = 0; k < 1024; ++k) {
+                p[k] = bits;
+            }
+            cb_push_back(cbq, 1);
+        }
+    }
 
     for (uint32_t i = start_id; i < start_id + num_tiles; ++i) {
         const uint32_t row = i / ct;

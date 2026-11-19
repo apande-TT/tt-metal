@@ -1681,11 +1681,12 @@ _MOD2_READER = f"{_DIR}/modulate2_reader.cpp"
 _MOD2_COMPUTE = f"{_DIR}/modulate2_compute.cpp"
 
 
-def modulate_raw(xc, r, scale, shift, scale_col=None, shift_col=None):
+def modulate_raw(xc, r, scale, shift, scale_col=None, shift_col=None, inv_d=None, eps=None):
     """modulate_tail(xc, r * ones, (scale + 1) * ones, shift * ones) from the RAW operands -- r [B, S, 1] (each row's
     1/std), scale / shift [B, 1, D] -- with the broadcasts formed by the reader (binary_ng's fills) and 1 + scale
     added in the kernel: no ones multiplies, no add, no L1 staging copies; bit-identical. None for shapes it does not
-    take."""
+    take. inv_d / eps given: r is the row's sum of squared deviations ss and the kernel forms rsqrt(ss * inv_d + eps)
+    once per tile row (the SFPU ops of multiply / add / rsqrt) -- three passes fewer."""
     if len(xc.shape) != 3 or not _plain(xc, list(xc.shape)):
         return None
     ts = (xc, r, scale, shift)
@@ -1713,6 +1714,8 @@ def modulate_raw(xc, r, scale, shift, scale_col=None, shift_col=None):
                 return None
             offs.append(0)
             strides.append(ct)
+    from_ss = inv_d is not None and eps is not None
+    inv_bits, eps_bits = (_f32_bits(inv_d), _f32_bits(eps)) if from_ss else (0, 0)
     n_tiles = b * st * ct
     y = ttnn.empty_like(xc)
     grid = xc.device().compute_with_storage_grid_size()
@@ -1729,17 +1732,19 @@ def modulate_raw(xc, r, scale, shift, scale_col=None, shift_col=None):
         )
 
     cbs = [cb(0), cb(1), cb(2), cb(3), cb(4, 1), cb(_OUT_CB)]
+    if from_ss:
+        cbs += [cb(5, 1), cb(6, 1), cb(7)]
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     addrs = [t.buffer_address() for t in ts]
     for c, start, count in work:
-        rd[c.x][c.y] = addrs + [count, start] + offs + strides + [int(mode2d)]
+        rd[c.x][c.y] = addrs + [count, start] + offs + strides + [int(mode2d), int(from_ss), inv_bits, eps_bits]
         cp[c.x][c.y] = [count, start, ct]
         wr[c.x][c.y] = [y.buffer_address(), count, start]
     compute_cfg = ttnn.ComputeConfigDescriptor(
-        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
     )
     unpack = [ttnn.UnpackToDestMode.Default] * 64
-    for k in range(5):
+    for k in range(8):
         unpack[k] = ttnn.UnpackToDestMode.UnpackToDestFp32
     compute_cfg.unpack_to_dest_mode = unpack
     reader_cta = []
@@ -1758,7 +1763,7 @@ def modulate_raw(xc, r, scale, shift, scale_col=None, shift_col=None):
             kernel_source=_MOD2_COMPUTE,
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[],
+            compile_time_args=[int(from_ss)],
             runtime_args=cp,
             config=compute_cfg,
         ),
