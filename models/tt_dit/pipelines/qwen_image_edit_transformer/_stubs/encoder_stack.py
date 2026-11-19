@@ -40,6 +40,25 @@ SUMSQ = None
 MODULATE = None
 # Optional: MODULATE fed the raw operands (r [B, S, 1], scale / shift [B, 1, D]) -- guard_kernel.modulate_raw.
 MODULATE_RAW = None
+# _mod_params hands shift / scale to the modulate kernel as columns of the modulation vector (no slices).
+MOD_PARAMS_DIRECT = False
+
+
+class _ModCol:
+    """Column block [col, col + d) of the 2-D modulation vector y [B, 6 * dim]: one of shift / scale, unsliced."""
+
+    def __init__(self, y, col, d):
+        self.y, self.col, self.d = y, col, d
+
+
+def _col_tensor(t):
+    """A _ModCol as the [B, 1, d] tensor _mod_params would have sliced; anything else unchanged."""
+    if not isinstance(t, _ModCol):
+        return t
+    B = t.y.shape[0]
+    return ttnn.reshape(ttnn.slice(t.y, (0, t.col), (B, t.col + t.d)), (B, 1, t.d))
+
+
 _ONES = {}
 
 
@@ -117,6 +136,14 @@ class _TtBlock:
         y = self._gather(y)  # [B, 6*dim] (column shards concatenate in order)
         B = y.shape[0]
         d = self.dim
+        if MOD_PARAMS_DIRECT and MODULATE_RAW is not None and d % 32 == 0:
+            # shift / scale stay columns of y (_ModCol), read in place by the modulate kernel; only the gates sliced
+            return [
+                _ModCol(y, i * d, d)
+                if i in (0, 1, 3, 4)
+                else ttnn.reshape(ttnn.slice(y, (0, i * d), (B, (i + 1) * d)), (B, 1, d))
+                for i in range(6)
+            ]
         return [ttnn.reshape(ttnn.slice(y, (0, i * d), (B, (i + 1) * d)), (B, 1, d)) for i in range(6)]
 
     def _ln(self, x):  # LayerNorm without affine, float32
@@ -129,7 +156,31 @@ class _TtBlock:
             var = ttnn.mean(ttnn.multiply(xc, xc), dim=-1, keepdim=True, compute_kernel_config=self.hifi)
         return ttnn.multiply(xc, ttnn.rsqrt(ttnn.add(var, self.eps)))
 
+    def _modulate_cols(self, x, shift, scale):
+        """_modulate's MODULATE_RAW path with shift / scale read in place from the modulation vector's columns."""
+        if not (isinstance(shift, _ModCol) and isinstance(scale, _ModCol) and shift.y is scale.y):
+            return None
+        if MODULATE is None or SUMSQ is None or len(x.shape) != 3:
+            return None
+        mu = ttnn.mean(x, dim=-1, keepdim=True, compute_kernel_config=self.hifi)
+        xc = ttnn.subtract(x, mu)
+        ss = SUMSQ(xc)
+        if ss is None:
+            ttnn.deallocate(xc)
+            return None
+        var = ttnn.multiply(ss, 1.0 / xc.shape[-1])
+        rr = ttnn.rsqrt(ttnn.add(var, self.eps))  # [B, S, 1]
+        y = MODULATE_RAW(xc, rr, scale.y, shift.y, scale_col=scale.col, shift_col=shift.col)
+        for t in (xc, rr):
+            ttnn.deallocate(t)
+        return y
+
     def _modulate(self, x, shift, scale):
+        if isinstance(shift, _ModCol) or isinstance(scale, _ModCol):
+            y = self._modulate_cols(x, shift, scale)
+            if y is not None:
+                return y
+            shift, scale = _col_tensor(shift), _col_tensor(scale)
         if MODULATE is not None and len(x.shape) == 3:
             mu = ttnn.mean(x, dim=-1, keepdim=True, compute_kernel_config=self.hifi)
             xc = ttnn.subtract(x, mu)

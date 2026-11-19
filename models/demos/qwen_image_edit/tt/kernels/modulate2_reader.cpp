@@ -8,7 +8,8 @@
 // starts); the sample's raw scale / shift [B, 1, D] (page (i / Ct / St) * Ct + i % Ct, row 0 only) into c_2 / c_3 as
 // row-broadcast tiles; once, up front, a tile of 1.0f into c_4 (the compute's 1 + scale). The fills are binary_ng's,
 // so the values are those of the multiplies by ones they replace.
-// Compile-time: the four accessor args, then Ct, St. Runtime: the four addresses, num_tiles, start_id.
+// Compile-time: the four accessor args, then Ct, St. Runtime: the four addresses, num_tiles, start_id, then the
+// scale / shift column offsets, page strides and the 2-D mode (see below).
 
 #include <cstdint>
 
@@ -53,6 +54,14 @@ void kernel_main() {
     const uint32_t addr_h = get_arg_val<uint32_t>(3);
     const uint32_t num_tiles = get_arg_val<uint32_t>(4);
     const uint32_t start_id = get_arg_val<uint32_t>(5);
+    // scale / shift addressing: page = (sample-block) * bstride + off + c. mode 0: [B, 1, D] tensors (padded
+    // [B, 32, D]) -- sample b's tile row is b, its values in row 0; mode 1: a 2-D [B, W] tensor (the gathered
+    // modulation vector) read at a column-tile offset -- sample b's values in row b % 32 of tile row b / 32.
+    const uint32_t s_off = get_arg_val<uint32_t>(6);
+    const uint32_t h_off = get_arg_val<uint32_t>(7);
+    const uint32_t s_bstride = get_arg_val<uint32_t>(8);
+    const uint32_t h_bstride = get_arg_val<uint32_t>(9);
+    const uint32_t mode2d = get_arg_val<uint32_t>(10);
 
     constexpr auto args_x = TensorAccessorArgs<0>();
     constexpr auto args_r = TensorAccessorArgs<args_x.next_compile_time_args_offset()>();
@@ -80,7 +89,11 @@ void kernel_main() {
         const uint32_t row = i / ct;
         const uint32_t c = i - row * ct;
         const bool new_row = (i == start_id) || (c == 0);
-        const uint32_t vec = (row / st) * ct + c;
+        const uint32_t b = row / st;
+        const uint32_t bt = mode2d ? b / 32 : b;
+        const uint32_t brow = mode2d ? b % 32 : 0;
+        const uint32_t fo = (brow < 16 ? 0 : 2048) + (brow % 16) * 64;  // the sample's row in faces 0/1 (or 2/3)
+        const uint32_t vs = bt * s_bstride + s_off + c, vh = bt * h_bstride + h_off + c;
         uint32_t l1_r = 0;
         if (new_row) {
             cb_reserve_back(cb_r, 1);
@@ -91,12 +104,12 @@ void kernel_main() {
         noc_async_read(src_x.get_noc_addr(i), get_write_ptr(cb_x), bytes);
         cb_reserve_back(cb_s, 1);
         const uint32_t l1_s = get_write_ptr(cb_s);
-        noc_async_read(src_s.get_noc_addr(vec, 0), l1_s, 64);
-        noc_async_read(src_s.get_noc_addr(vec, 1024), l1_s + 1024, 64);
+        noc_async_read(src_s.get_noc_addr(vs, fo), l1_s, 64);
+        noc_async_read(src_s.get_noc_addr(vs, fo + 1024), l1_s + 1024, 64);
         cb_reserve_back(cb_h, 1);
         const uint32_t l1_h = get_write_ptr(cb_h);
-        noc_async_read(src_h.get_noc_addr(vec, 0), l1_h, 64);
-        noc_async_read(src_h.get_noc_addr(vec, 1024), l1_h + 1024, 64);
+        noc_async_read(src_h.get_noc_addr(vh, fo), l1_h, 64);
+        noc_async_read(src_h.get_noc_addr(vh, fo + 1024), l1_h + 1024, 64);
         noc_async_read_barrier();
         if (new_row) {
             fill_first_column(l1_r);

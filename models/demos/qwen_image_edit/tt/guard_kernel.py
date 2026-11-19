@@ -1585,7 +1585,7 @@ _MOD2_READER = f"{_DIR}/modulate2_reader.cpp"
 _MOD2_COMPUTE = f"{_DIR}/modulate2_compute.cpp"
 
 
-def modulate_raw(xc, r, scale, shift):
+def modulate_raw(xc, r, scale, shift, scale_col=None, shift_col=None):
     """modulate_tail(xc, r * ones, (scale + 1) * ones, shift * ones) from the RAW operands -- r [B, S, 1] (each row's
     1/std), scale / shift [B, 1, D] -- with the broadcasts formed by the reader (binary_ng's fills) and 1 + scale
     added in the kernel: no ones multiplies, no add, no L1 staging copies; bit-identical. None for shapes it does not
@@ -1599,9 +1599,24 @@ def modulate_raw(xc, r, scale, shift):
     b, st, ct = ps[0], ps[1] // TILE, ps[2] // TILE
     if list(r.padded_shape) != [b, ps[1], TILE] or r.shape[-1] != 1:
         return None
-    for t in (scale, shift):
-        if list(t.padded_shape) != [b, TILE, ps[2]] or t.shape[-2] != 1:
-            return None
+    # scale_col / shift_col: scale / shift are the 2-D [B, W] modulation vector itself, read from column scale_col /
+    # shift_col (elements; tile-aligned) -- no slice ops
+    mode2d = scale_col is not None
+    offs, strides = [], []
+    for t, col in ((scale, scale_col), (shift, shift_col)):
+        if mode2d:
+            pt = list(t.padded_shape)
+            if col is None or len(t.shape) != 2 or t.shape[0] != b or col % TILE or col + ps[2] > t.shape[1]:
+                return None
+            if pt[-1] % TILE or t.shape[1] % TILE:
+                return None
+            offs.append(col // TILE)
+            strides.append(pt[-1] // TILE)
+        else:
+            if list(t.padded_shape) != [b, TILE, ps[2]] or t.shape[-2] != 1:
+                return None
+            offs.append(0)
+            strides.append(ct)
     n_tiles = b * st * ct
     y = ttnn.empty_like(xc)
     grid = xc.device().compute_with_storage_grid_size()
@@ -1621,7 +1636,7 @@ def modulate_raw(xc, r, scale, shift):
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     addrs = [t.buffer_address() for t in ts]
     for c, start, count in work:
-        rd[c.x][c.y] = addrs + [count, start]
+        rd[c.x][c.y] = addrs + [count, start] + offs + strides + [int(mode2d)]
         cp[c.x][c.y] = [count, start, ct]
         wr[c.x][c.y] = [y.buffer_address(), count, start]
     compute_cfg = ttnn.ComputeConfigDescriptor(
@@ -1660,7 +1675,8 @@ def modulate_raw(xc, r, scale, shift):
             config=ttnn.WriterConfigDescriptor(),
         ),
     ]
-    ttnn.generic_op([xc, r, scale, shift, y], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    io = [xc, r, scale] + ([] if shift is scale else [shift])  # (each tensor once)
+    ttnn.generic_op(io + [y], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return y
 
 
