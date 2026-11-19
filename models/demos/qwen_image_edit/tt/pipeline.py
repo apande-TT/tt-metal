@@ -624,7 +624,8 @@ class TtQwenImageEditPipeline:
             (_dit_attention, "ROW_CONCAT", _guard_kernel.row_concat if self.linear_kernel else None),
             # (the modulate kernel fed its raw operands: broadcasts and 1 + scale inside it, no ones multiplies / staging)
             (_dit_stack, "MODULATE_RAW", _guard_kernel.modulate_raw if self.weight_lane_split else None),
-            # (with shift / scale read in place from the modulation vector: no slices for them)
+            # (with shift / scale read in place from the modulation vector: no slices for them; its float32 output is
+            # not re-cast to float32 -- encoder_stack skips a same-dtype typecast)
             (_dit_stack, "MOD_PARAMS_DIRECT", True),
             # (formed directly as 4 by one tt-lang pass, not as 8 + their pairwise sums, and without the negation)
             (_te_attention, "LANE_SPLIT", lanes_ttl.lanes4 if self.lane_split else None),

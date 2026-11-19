@@ -215,8 +215,10 @@ class _TtBlock:
         t_sh1, t_sc1, t_g1, t_sh2, t_sc2, t_g2 = self._mod_params(silu_temb, self.txt_mod)
 
         mdt = ttnn.float32 if _precise.ENABLED else ttnn.bfloat16
-        img_m = ttnn.typecast(self._modulate(img, i_sh1, i_sc1), mdt)
-        txt_m = ttnn.typecast(self._modulate(txt, t_sh1, t_sc1), mdt)
+        img_m, txt_m = self._modulate(img, i_sh1, i_sc1), self._modulate(txt, t_sh1, t_sc1)
+        # (a float32 -> float32 typecast is a full copy: only cast when the dtype changes)
+        img_m = img_m if img_m.dtype == mdt else ttnn.typecast(img_m, mdt)
+        txt_m = txt_m if txt_m.dtype == mdt else ttnn.typecast(txt_m, mdt)
         # (the attention's gated residual updates x + g * y inside its call: on the out-projections' output columns
         # before their gathers -- attention.ATTN_SCATTER_RESID)
         img, txt_new = self.attn(
