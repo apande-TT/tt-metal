@@ -2238,7 +2238,7 @@ def row_max(s):
     return out
 
 
-_ROW_CONCAT = f"{_DIR}/row_concat.cpp"
+_ROW_CONCAT = f"{_DIR}/row_concat2.cpp"  # (the NoC-assembled splice; row_concat.cpp: the L1 word-copy one)
 
 
 def row_concat(a, b):
