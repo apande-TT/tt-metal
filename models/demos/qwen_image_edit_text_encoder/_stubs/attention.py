@@ -1118,6 +1118,11 @@ def split_linear(x, w, bias=None, compute_kernel_config=None, exact=True, limbs=
     return _add_bias(y, bias)
 
 
+# Optional fused kernel for the vision attention's padded rotary embedding: ROPE_PAD(t, cos, sin, d) ->
+# add(multiply(t, cos), multiply(rotate_half_padded(t, d), sin)) bit-identical (in DRAM), or None.
+ROPE_PAD = None
+
+
 def rotate_half(t):
     """HF rotate_half(x) = cat(-x[..., D/2:], x[..., :D/2]) by slicing (exact; the x @ R form rounds)."""
     shape = list(t.shape)
@@ -1825,6 +1830,9 @@ class TtVisionAttention:
         cos, sin = self._padded_tables(tt_cos, tt_sin)
 
         def _rope(t):
+            y = None if ROPE_PAD is None else ROPE_PAD(t, cos, sin, D)
+            if y is not None:
+                return y
             return ttnn.add(
                 ttnn.multiply(t, cos),
                 ttnn.multiply(rotate_half_padded(t, D), sin),

@@ -466,6 +466,11 @@ class TtQwenImageEditPipeline:
             guard_tail_norms if self.fused_tail else None,
         ), self._hook(
             _te_attention, "GUARD_NORMS_LO2", True
+        ), self._hook(
+            # (the q / k padded rotary embedding -- rotate_half_padded's slices / neg / concat and the products -- one pass)
+            _te_attention,
+            "ROPE_PAD",
+            _guard_kernel.rope_pad if self.linear_kernel else None,
         ):
             return self.text_encoder.encode_vision(up.te)
 
