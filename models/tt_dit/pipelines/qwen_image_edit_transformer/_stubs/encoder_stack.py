@@ -43,6 +43,9 @@ MODULATE = None
 MODULATE_RAW = None
 # _mod_params hands shift / scale to the modulate kernel as columns of the modulation vector (no slices).
 MOD_PARAMS_DIRECT = False
+# Both streams' modulation projections (img_mod, txt_mod: the same silu(temb) input) as ONE column-parallel projection
+# over their concatenated output features, gathered once (load-time weight layout).
+MOD_FUSED = True
 
 
 class _ModCol:
@@ -116,8 +119,18 @@ class _TtBlock:
             b = lin.bias.detach().to(torch.float32)
             return _sharded(w.t(), device, dim=-1), _sharded(b.reshape(1, -1), device, dim=-1, dtype=dtype_b)
 
-        self.img_mod = col(block.img_mod[1])
-        self.txt_mod = col(block.txt_mod[1])
+        if MOD_FUSED:
+            # (both streams' modulation projections read the same silu(temb): one projection over the
+            # concatenated output features [img | txt], one gather -- every output column the same product)
+            li, lt = block.img_mod[1], block.txt_mod[1]
+            w = torch.cat([li.weight.detach(), lt.weight.detach()], dim=0).to(torch.float32)
+            b = torch.cat([li.bias.detach(), lt.bias.detach()], dim=0).to(torch.float32)
+            self.mod = (_sharded(w.t(), device, dim=-1), _sharded(b.reshape(1, -1), device, dim=-1, dtype=ttnn.float32))
+            self.img_mod = self.txt_mod = None
+        else:
+            self.mod = None
+            self.img_mod = col(block.img_mod[1])
+            self.txt_mod = col(block.txt_mod[1])
         # The graduated FeedForward port (column/row-parallel + all_reduce, bias once) for both streams.
         self.img_ff = TtQwenFeedForward(device, block.img_mlp)
         self.txt_ff = TtQwenFeedForward(device, block.txt_mlp)
@@ -127,14 +140,20 @@ class _TtBlock:
             y = _ccl.all_gather(y, self.device, dim=-1)
         return y
 
-    def _mod_params(self, silu_temb, wb):
-        """[B, 6*dim] float32 -> six [B, 1, dim] tensors (shift1, scale1, gate1, shift2, scale2, gate2)."""
+    def _mod_y(self, silu_temb, wb):
+        """The modulation projection, gathered: [B, k * 6 * dim] float32 (column shards concatenate in order)."""
         w, b = wb
         if _precise.ENABLED:
             y = _precise.linear(silu_temb, w, bias=b)
         else:
             y = ttnn.linear(silu_temb, w, bias=b, dtype=ttnn.float32, compute_kernel_config=self.hifi)
-        y = self._gather(y)  # [B, 6*dim] (column shards concatenate in order)
+        return self._gather(y)
+
+    def _mod_params(self, silu_temb, wb, y=None, base=0):
+        """[B, 6*dim] float32 -> six [B, 1, dim] tensors (shift1, scale1, gate1, shift2, scale2, gate2); with y: the six
+        of the stream whose block of the fused projection starts at column `base`."""
+        if y is None:
+            y = self._mod_y(silu_temb, wb)
         B = y.shape[0]
         d = self.dim
         if MOD_PARAMS_DIRECT and MODULATE_RAW is not None and d % 32 == 0:
@@ -142,12 +161,12 @@ class _TtBlock:
             # unless the gated residual kernel reads them in place too (attention.GATED_RESID)
             gate_cols = _attn_mod.GATED_RESID is not None
             return [
-                _ModCol(y, i * d, d)
+                _ModCol(y, base + i * d, d)
                 if i in (0, 1, 3, 4) or gate_cols
-                else ttnn.reshape(ttnn.slice(y, (0, i * d), (B, (i + 1) * d)), (B, 1, d))
+                else ttnn.reshape(ttnn.slice(y, (0, base + i * d), (B, base + (i + 1) * d)), (B, 1, d))
                 for i in range(6)
             ]
-        return [ttnn.reshape(ttnn.slice(y, (0, i * d), (B, (i + 1) * d)), (B, 1, d)) for i in range(6)]
+        return [ttnn.reshape(ttnn.slice(y, (0, base + i * d), (B, base + (i + 1) * d)), (B, 1, d)) for i in range(6)]
 
     def _ln(self, x):  # LayerNorm without affine, float32
         mu = ttnn.mean(x, dim=-1, keepdim=True, compute_kernel_config=self.hifi)
@@ -214,8 +233,13 @@ class _TtBlock:
         return ttnn.add(ttnn.multiply(self._ln(x), ttnn.add(scale, 1.0)), shift)
 
     def __call__(self, img, txt, silu_temb, rotary, mask):
-        i_sh1, i_sc1, i_g1, i_sh2, i_sc2, i_g2 = self._mod_params(silu_temb, self.img_mod)
-        t_sh1, t_sc1, t_g1, t_sh2, t_sc2, t_g2 = self._mod_params(silu_temb, self.txt_mod)
+        if self.mod is not None:  # (both streams' parameters from the one fused projection)
+            y = self._mod_y(silu_temb, self.mod)
+            i_sh1, i_sc1, i_g1, i_sh2, i_sc2, i_g2 = self._mod_params(None, None, y=y, base=0)
+            t_sh1, t_sc1, t_g1, t_sh2, t_sc2, t_g2 = self._mod_params(None, None, y=y, base=6 * self.dim)
+        else:
+            i_sh1, i_sc1, i_g1, i_sh2, i_sc2, i_g2 = self._mod_params(silu_temb, self.img_mod)
+            t_sh1, t_sc1, t_g1, t_sh2, t_sc2, t_g2 = self._mod_params(silu_temb, self.txt_mod)
 
         mdt = ttnn.float32 if _precise.ENABLED else ttnn.bfloat16
         img_m, txt_m = self._modulate(img, i_sh1, i_sc1), self._modulate(txt, t_sh1, t_sc1)

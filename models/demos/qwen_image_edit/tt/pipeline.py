@@ -629,7 +629,7 @@ class TtQwenImageEditPipeline:
             (_dit_stack, "MOD_PARAMS_DIRECT", True),
             # (the scattered residual updates' bias column slices cut once per weight, not per call)
             (_dit_attention, "BIAS_SLICE_CACHE", True),
-            # (the scattered gated residual updates -- bias add + addcmul -- as one C++ pass reading the residual and
+            # (the scattered gated residual updates -- the bias add + addcmul -- as one C++ pass reading the residual and
             # the gate in place at the chip's columns: no gate slices, no gate / residual mesh_partitions)
             (_dit_attention, "GATED_RESID", _guard_kernel.gated_resid if self.linear_kernel else None),
             # (formed directly as 4 by one tt-lang pass, not as 8 + their pairwise sums, and without the negation)
