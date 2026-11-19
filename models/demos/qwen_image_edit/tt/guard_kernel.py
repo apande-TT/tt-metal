@@ -2089,6 +2089,81 @@ def pv_tail(hl, lo, sm):
     return out
 
 
+_MSQ_READER = f"{_DIR}/mean_sq_reader.cpp"
+_MSQ_COMPUTE = f"{_DIR}/mean_sq_compute.cpp"
+
+
+def mean_sq(x):
+    """ttnn.mean(ttnn.multiply(x, x), dim=-1, keepdim=True) of a float32 interleaved tile tensor x [.., M, D] in one
+    pass, bit-identical to ttnn's accurate fp32 SFPU mean (fp32 DEST): the same SFPU multiply, column-order add fold,
+    row sfpu_reduce and 1/D post-multiply; logical pad rows zeroed as ttnn.mean's FillPad does. Output [.., M, 1] in
+    x's memory config. None for a tensor it does not take."""
+    if x.dtype != ttnn.float32 or x.layout != ttnn.TILE_LAYOUT or x.is_sharded() or len(x.shape) < 2:
+        return None
+    ps, sx = list(x.padded_shape), list(x.shape)
+    if sx[-1] % TILE or ps[-1] != sx[-1] or ps[-2] % TILE:
+        return None
+    ct, mt = ps[-1] // TILE, ps[-2] // TILE
+    rows = mt
+    for d in ps[:-2]:
+        rows *= d
+    inv_d_bits = _f32_bits(1.0 / sx[-1])
+    dev = x.device()
+    out = ttnn.empty(sx[:-1] + [1], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=x.memory_config())
+    grid = dev.compute_with_storage_grid_size()
+    work = _cores(grid, rows)
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=2 * _FP32_TILE_BYTES,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=k, data_format=ttnn.float32, page_size=_FP32_TILE_BYTES)
+            ],
+        )
+        for k in (0, _OUT_CB)
+    ]
+    compute_cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
+    )
+    unpack = [ttnn.UnpackToDestMode.Default] * 64
+    unpack[0] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    compute_cfg.unpack_to_dest_mode = unpack
+    rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for c, start, count in work:
+        rd[c.x][c.y] = [x.buffer_address(), count, start]
+        cp[c.x][c.y] = [count]
+        wr[c.x][c.y] = [out.buffer_address(), count, start]
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=_MSQ_READER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=ttnn.TensorAccessorArgs(x).get_compile_time_args() + [ct, mt, sx[-2] % TILE],
+            runtime_args=rd,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_MSQ_COMPUTE,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[ct, inv_d_bits],
+            runtime_args=cp,
+            config=compute_cfg,
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_WRITER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[_OUT_CB] + ttnn.TensorAccessorArgs(out).get_compile_time_args(),
+            runtime_args=wr,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+    ]
+    ttnn.generic_op([x, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    return out
+
+
 _ROW_CONCAT = f"{_DIR}/row_concat.cpp"
 
 

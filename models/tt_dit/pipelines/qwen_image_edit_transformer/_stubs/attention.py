@@ -44,6 +44,8 @@ HEAD_SPLIT = None
 # Optional fused kernel for the q / k norm tail + rotary embedding: RMS_ROPE(x, r, w, freqs) -> _rope((x * r) * w,
 # freqs) bit-identical, or None for operands it does not take.
 RMS_ROPE = None
+# Optional kernel: MEAN_SQ(x) -> ttnn.mean(ttnn.multiply(x, x), dim=-1, keepdim=True) in one pass (bit-identical), or None
+MEAN_SQ = None
 # Optional exact kernel for the joint sequence's [text, image] concat when the text length is off a tile boundary:
 # ROW_CONCAT(a, b) -> concat([a, b], dim=-2), or None (ttnn.concat then).
 ROW_CONCAT = None
@@ -265,7 +267,9 @@ class TtQwenJointAttention:
 
     def _rms_rope(self, x, w, freqs):  # _rope(_rms(x, w), freqs), its output-sized tail in one pass when hooked
         if RMS_ROPE is not None and freqs is not None:
-            ms = ttnn.mean(ttnn.multiply(x, x), dim=-1, keepdim=True, compute_kernel_config=self.hifi)
+            ms = None if MEAN_SQ is None else MEAN_SQ(x)  # (x * x and its mean in one pass, the same values)
+            if ms is None:
+                ms = ttnn.mean(ttnn.multiply(x, x), dim=-1, keepdim=True, compute_kernel_config=self.hifi)
             # (+ eps and rsqrt formed inside the kernel from the mean square, once per tile row)
             y = RMS_ROPE(x, ms, w, freqs, eps=self.eps)
             if y is not None:

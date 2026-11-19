@@ -641,6 +641,8 @@ class TtQwenImageEditPipeline:
             (_te_attention, "LAZY_B_NORMS", True),
             # (the one-product QK^T's [q hi | q hi] and [k hi | k lo] written by the limb split itself: no concats)
             (_te_attention, "QK1_KCAT", _guard_kernel.kcat_split if self.linear_kernel else None),
+            # (the q / k norms' mean square -- x * x, its mean -- as one C++ pass: the mean's own SFPU sequence)
+            (_dit_attention, "MEAN_SQ", _guard_kernel.mean_sq if self.linear_kernel else None),
             # (formed directly as 4 by one tt-lang pass, not as 8 + their pairwise sums, and without the negation)
             (_te_attention, "LANE_SPLIT", lanes_ttl.lanes4 if self.lane_split else None),
             # (and the 4 lanes + the lo limb stacked along M: one product per weight, its row blocks summed in one pass)
