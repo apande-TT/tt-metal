@@ -498,6 +498,11 @@ class TtQwenImageEditPipeline:
             _te_layer,
             "LEAD_ONLY_GATHER",
             True,
+        ), self._hook(
+            # (the q / k rotary embedding -- rotate_half's slices / neg / concat and the three products -- one pass)
+            _te_layer,
+            "ROPE_ROT",
+            _guard_kernel.rope_rot if self.linear_kernel else None,
         ):
             return self.text_encoder.encode_text(up.te, image_embeds)
 

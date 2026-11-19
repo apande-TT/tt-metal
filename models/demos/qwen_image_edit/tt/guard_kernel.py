@@ -1738,6 +1738,85 @@ def row_concat(a, b):
     return y
 
 
+_RT_READER = f"{_DIR}/rope_rot_reader.cpp"
+_RT_COMPUTE = f"{_DIR}/rope_rot_compute.cpp"
+
+
+def rope_rot(x, cos, sin):
+    """add(multiply(x, cos), multiply(rotate_half(x), sin)) (rotate_half = cat(-x2, x1)) in one pass for float32
+    interleaved tile tensors x [B, H, S, D] and cos / sin [1, 1, S, D] (D a multiple of 64): the same SFPU ops in
+    the same order, so bit-identical. None for operands it does not take."""
+    ts = (x, cos, sin)
+    if any(t.dtype != ttnn.float32 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() for t in ts):
+        return None
+    px, pc, pn = (list(t.padded_shape) for t in ts)
+    if len(px) != 4 or pc != pn or len(pc) != 4 or pc[:2] != [1, 1] or pc[2:] != px[2:]:
+        return None
+    if list(cos.shape) != list(sin.shape) or list(cos.shape)[2:] != list(x.shape)[2:]:
+        return None
+    d = px[-1]
+    if d % (2 * TILE) or x.shape[-1] != d:
+        return None
+    dt, st = d // TILE, px[-2] // TILE
+    rows = px[0] * px[1] * st
+    y = ttnn.empty(list(x.shape), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=x.device(),
+                   memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    grid = x.device().compute_with_storage_grid_size()
+    work = _cores(grid, rows)
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+
+    def cb(index, pages):
+        return ttnn.CBDescriptor(
+            total_size=pages * _FP32_TILE_BYTES,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.float32, page_size=_FP32_TILE_BYTES)
+            ],
+        )
+
+    rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for c, start, count in work:
+        rd[c.x][c.y] = [t.buffer_address() for t in ts] + [start, count, st, dt]
+        cp[c.x][c.y] = [count, dt]
+        wr[c.x][c.y] = [y.buffer_address(), count * dt, start * dt]
+    compute_cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
+    )
+    unpack = [ttnn.UnpackToDestMode.Default] * 64
+    for k in (0, 1, 2):
+        unpack[k] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    compute_cfg.unpack_to_dest_mode = unpack
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=_RT_READER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[a for t in ts for a in ttnn.TensorAccessorArgs(t).get_compile_time_args()],
+            runtime_args=rd,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_RT_COMPUTE,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[],
+            runtime_args=cp,
+            config=compute_cfg,
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_WRITER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[_OUT_CB] + ttnn.TensorAccessorArgs(y).get_compile_time_args(),
+            runtime_args=wr,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+    ]
+    cbs = [cb(0, 2 * dt), cb(1, 2 * dt), cb(2, 2 * dt), cb(16, 2 * dt)]
+    ttnn.generic_op([x, cos, sin, y], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    return y
+
+
 _SW_READER = f"{_DIR}/small_w_mm_reader.cpp"
 _SW_COMPUTE = f"{_DIR}/small_w_mm_compute.cpp"
 _SW_MAX_W_TILES = 96  # the whole weight in each core's L1: 96 bf16 tiles (192 KB) beside the row and output blocks
