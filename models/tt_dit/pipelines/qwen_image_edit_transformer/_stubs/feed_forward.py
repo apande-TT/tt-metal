@@ -93,7 +93,11 @@ class TtQwenFeedForward:
 
     @staticmethod
     def _residual(y, resid, gate):
-        return y if resid is None else ttnn.addcmul(resid, gate, y)
+        if resid is None:
+            return y
+        from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import attention as _attn
+
+        return ttnn.addcmul(resid, _attn.gate_tensor(gate), y)
 
     def _scattered_residual(self, r, resid, gate):
         s, ax = r
@@ -108,6 +112,15 @@ class TtQwenFeedForward:
             b_s, b_kept = ttnn.mesh_partition(self.b2, len(self.b2.shape) - 1, ax), False
             if _attn.BIAS_SLICE_CACHE:  # (the bias slice: cut once, not per call)
                 _attn._BIAS_SLICES[key], b_kept = (self.b2, b_s), True
+        out_s = _attn.gated_resid_in_place(s, b_s, gate, resid, [ax])
+        if out_s is not None:  # (the residual and the gate read in place: no slices / partitions, one pass)
+            ttnn.deallocate(s)
+            if not b_kept:
+                ttnn.deallocate(b_s)
+            out = ttnn.all_gather(out_s, dim=dim, cluster_axis=ax, num_links=1, topology=ttnn.Topology.Linear)
+            ttnn.deallocate(out_s)
+            return out
+        gate = _attn.gate_tensor(gate)
         g_s = ttnn.mesh_partition(gate, len(gate.shape) - 1, ax)
         r_s = ttnn.mesh_partition(resid, len(resid.shape) - 1, ax)
         yb = ttnn.add(s, b_s)

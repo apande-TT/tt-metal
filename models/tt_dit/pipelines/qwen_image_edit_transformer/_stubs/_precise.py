@@ -413,9 +413,20 @@ PV_SHARE = False
 PV_LO_B_L1_MAX_BYTES = 0
 
 
-def matmul_presplit(ah, al, b):
+# Optional kernel: PV_TAIL(hl, lo, sm) -> ((hl[.., :D] + hl[.., D:]) + lo) / sm in one pass (hl's halves read in place),
+# or None. With it, matmul_presplit(.., sm=sm) returns the divided product (no slices, adds, divide).
+PV_TAIL = None
+
+
+def matmul_presplit(ah, al, b, sm=None):
     """_matmul3(a, b) for an a already split into (ah, al); b's limbs formed once per b (the query chunks of one
-    attention share v) and kept until the next b."""
+    attention share v) and kept until the next b. With sm (the softmax row sums): the product divided by sm, through
+    PV_TAIL when it takes it (returned as (value, True)); else (the undivided product, False)."""
+    y, divided = _matmul_presplit(ah, al, b, sm)
+    return (y, divided) if sm is not None else y
+
+
+def _matmul_presplit(ah, al, b, sm):
     ent = _V_SPLIT[0]
     if ent is None or ent[0] is not b:
         if ent is not None:
@@ -433,6 +444,18 @@ def matmul_presplit(ah, al, b):
     if bhl is not None:
         d = bh.shape[-1]
         hl = mm(ah, bhl)
+        if PV_TAIL is not None and sm is not None:
+            lo = _pv_lo(al, bh, mm)
+            y = PV_TAIL(hl, lo, sm)
+            if y is not None:
+                ttnn.deallocate(hl)
+                ttnn.deallocate(lo)
+                return y, True
+            shape = list(hl.shape)
+            t_h = ttnn.slice(hl, [0] * len(shape), shape[:-1] + [d])
+            t_l = ttnn.slice(hl, [0] * (len(shape) - 1) + [d], shape)
+            ttnn.deallocate(hl)
+            return ttnn.add(ttnn.add(t_h, t_l), lo), False
         shape = list(hl.shape)
         t_h = ttnn.slice(hl, [0] * len(shape), shape[:-1] + [d])
         t_l = ttnn.slice(hl, [0] * (len(shape) - 1) + [d], shape)
@@ -445,9 +468,23 @@ def matmul_presplit(ah, al, b):
                 b1 = ttnn.to_memory_config(bh, ttnn.L1_MEMORY_CONFIG)
                 lo = mm(al, b1)
                 ttnn.deallocate(b1)
-                return ttnn.add(ttnn.add(t_h, t_l), lo)
-        return ttnn.add(ttnn.add(t_h, t_l), mm(al, bh))
-    return ttnn.add(ttnn.add(mm(ah, bh), mm(ah, bl)), mm(al, bh))
+                return ttnn.add(ttnn.add(t_h, t_l), lo), False
+        return ttnn.add(ttnn.add(t_h, t_l), mm(al, bh)), False
+    return ttnn.add(ttnn.add(mm(ah, bh), mm(ah, bl)), mm(al, bh)), False
+
+
+def _pv_lo(al, bh, mm):
+    """matmul_presplit's lo-limb product al @ bh (its B staged in L1 per PV_LO_B_L1_MAX_BYTES, as there)."""
+    if PV_LO_B_L1_MAX_BYTES:
+        nb = 2
+        for x in bh.padded_shape:
+            nb *= x
+        if nb <= PV_LO_B_L1_MAX_BYTES:
+            b1 = ttnn.to_memory_config(bh, ttnn.L1_MEMORY_CONFIG)
+            lo = mm(al, b1)
+            ttnn.deallocate(b1)
+            return lo
+    return mm(al, bh)
 
 
 def matmul(a, b):

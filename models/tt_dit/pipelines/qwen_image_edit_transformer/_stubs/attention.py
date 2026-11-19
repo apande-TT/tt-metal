@@ -44,6 +44,10 @@ HEAD_SPLIT = None
 # Optional fused kernel for the q / k norm tail + rotary embedding: RMS_ROPE(x, r, w, freqs) -> _rope((x * r) * w,
 # freqs) bit-identical, or None for operands it does not take.
 RMS_ROPE = None
+# Optional kernel: MEAN_SQ(x) -> ttnn.mean(ttnn.multiply(x, x), dim=-1, keepdim=True) in one pass (bit-identical), or None
+MEAN_SQ = None
+# Optional kernel: ROW_MAX(s) -> ttnn.max(s, dim=-1, keepdim=True) in one pass (bit-identical), or None
+ROW_MAX = None
 # Optional exact kernel for the joint sequence's [text, image] concat when the text length is off a tile boundary:
 # ROW_CONCAT(a, b) -> concat([a, b], dim=-2), or None (ttnn.concat then).
 ROW_CONCAT = None
@@ -72,6 +76,30 @@ OUT_GATHER_COL_MAJOR = True
 ATTN_SCATTER_RESID = True
 # The column-parallel out-projection's input gathered as bf16 when its linear rounds the input to bf16 anyway
 OUT_GATHER_BF16 = False
+# The image and text attentions of one block share the keys' side of their exact QK^T (one B_SIDE_CACHE over both)
+KEY_SIDE_SHARED = False
+# Optional kernel: GATED_RESID(y, b_s, mod, g_col, resid, order) -> addcmul(r_s, g_s, y + b_s) on this chip's column
+# slice with the residual and the gate (a column block of the 2-D modulation vector) read in place, or None. With it
+# the block hands the gates over as column references (gate_cols) -- no gate slices, no gate / residual partitions.
+GATED_RESID = None
+
+
+def gate_tensor(g):
+    """A gate column reference (.y, .col, .d: columns of the 2-D modulation vector) as the [B, 1, d] tensor the block
+    would have sliced; a tensor unchanged."""
+    if g is None or isinstance(g, ttnn.Tensor) or not hasattr(g, "col"):
+        return g
+    B = g.y.shape[0]
+    return ttnn.reshape(ttnn.slice(g.y, (0, g.col), (B, g.col + g.d)), (B, 1, g.d))
+
+
+def gated_resid_in_place(y, b_s, gate, resid, order):
+    """GATED_RESID for a gate column reference, or None (then the caller forms the slices)."""
+    if GATED_RESID is None or gate is None or isinstance(gate, ttnn.Tensor) or not hasattr(gate, "col"):
+        return None
+    if len(resid.shape) != 3 or resid.shape[-1] != gate.d:
+        return None
+    return GATED_RESID(y, b_s, gate.y, gate.col, resid, order)
 
 
 def _sharded(t, device, dim, dtype=ttnn.bfloat16):
@@ -241,7 +269,9 @@ class TtQwenJointAttention:
 
     def _rms_rope(self, x, w, freqs):  # _rope(_rms(x, w), freqs), its output-sized tail in one pass when hooked
         if RMS_ROPE is not None and freqs is not None:
-            ms = ttnn.mean(ttnn.multiply(x, x), dim=-1, keepdim=True, compute_kernel_config=self.hifi)
+            ms = None if MEAN_SQ is None else MEAN_SQ(x)  # (x * x and its mean in one pass, the same values)
+            if ms is None:
+                ms = ttnn.mean(ttnn.multiply(x, x), dim=-1, keepdim=True, compute_kernel_config=self.hifi)
             # (+ eps and rsqrt formed inside the kernel from the mean square, once per tile row)
             y = RMS_ROPE(x, ms, w, freqs, eps=self.eps)
             if y is not None:
@@ -357,6 +387,8 @@ class TtQwenJointAttention:
         mx = None
         if _precise.ENABLED and _precise.QK_ROW_MAX is not None and mask_add is None:
             mx = _precise.QK_ROW_MAX(s)  # (the QK^T kernel's own row maxima)
+        if mx is None and ROW_MAX is not None:
+            mx = ROW_MAX(s)  # (the padding read as -inf in the same pass: no FillPad op; exact)
         if mx is None:
             mx = ttnn.max(s, dim=-1, keepdim=True)
         if (
@@ -378,9 +410,12 @@ class TtQwenJointAttention:
                 e, eh, el = res  # (with EXP_ROWSUM, e = the partial row sums [.., Sq, S*32], not exp(s - max))
                 sm = ttnn.sum(e, dim=-1, keepdim=True, compute_kernel_config=self.hifi)
                 ttnn.deallocate(e)
-                o = _precise.matmul_presplit(eh, el, v)
+                o, divided = _precise.matmul_presplit(eh, el, v, sm=sm)
                 ttnn.deallocate(eh)
                 ttnn.deallocate(el)
+                if divided:  # (the halves' sum, the lo product and the division in one pass: _precise.PV_TAIL)
+                    ttnn.deallocate(sm)
+                    return o
                 o2 = ttnn.divide(o, sm)
                 ttnn.deallocate(o)
                 ttnn.deallocate(sm)
@@ -434,6 +469,16 @@ class TtQwenJointAttention:
                     b_s, b_kept = _ccl.partition(b, self.device, col_major), False
                     if BIAS_SLICE_CACHE:  # (a weight's bias slice: cut once, not per call)
                         _BIAS_SLICES[key], b_kept = (b, b_s), True
+                axes = _ccl.mesh_axes(self.device)
+                out_s = gated_resid_in_place(y, b_s, gate, resid, axes if col_major else list(reversed(axes)))
+                if out_s is not None:  # (the residual and the gate read in place: no slices / partitions, one pass)
+                    ttnn.deallocate(y)
+                    if not b_kept:
+                        ttnn.deallocate(b_s)
+                    out = gather(out_s, self.device, dim=-1)
+                    ttnn.deallocate(out_s)
+                    return out
+                gate = gate_tensor(gate)
                 g_s = _ccl.partition(gate, self.device, col_major)
                 r_s = _ccl.partition(resid, self.device, col_major)
                 yb = ttnn.add(y, b_s)
@@ -445,7 +490,7 @@ class TtQwenJointAttention:
                 ttnn.deallocate(out_s)
                 return out
             out = ttnn.add(gather(y, self.device, dim=-1), b)
-            return out if resid is None else ttnn.addcmul(resid, gate, out)
+            return out if resid is None else ttnn.addcmul(resid, gate_tensor(gate), out)
         if _precise.ENABLED:
             y = _precise.linear(x, w)
         else:
@@ -453,7 +498,7 @@ class TtQwenJointAttention:
         if self.tp > 1:
             y = _ccl.all_reduce(y, self.device)
         out = ttnn.add(y, b)
-        return out if resid is None else ttnn.addcmul(resid, gate, out)
+        return out if resid is None else ttnn.addcmul(resid, gate_tensor(gate), out)
 
     # ---- forward -------------------------------------------------------------------------------
     def __call__(
@@ -507,10 +552,27 @@ class TtQwenJointAttention:
             m = _as_tt(attention_mask, d)  # 1 = attend, 0 = masked; [B, 1, 1, S_joint]
             mask_add = ttnn.multiply(ttnn.subtract(m, 1.0), 1e30)
 
-        img = self._out(self._attend(qi, kh, kl, v, mask_add), self.img_out, r_img, g_img)
+        if not (KEY_SIDE_SHARED and _precise.ENABLED and _precise.EXACT_QK):
+            img = self._out(self._attend(qi, kh, kl, v, mask_add), self.img_out, r_img, g_img)
+            if SKIP_TXT_OUT:
+                return img, None
+            txt = self._out(self._attend(qt, kh, kl, v, mask_add), self.txt_out, r_txt, g_txt)
+            return img, txt
+        # (the image and the text queries attend over the same joint keys: the keys' side of the exact QK^T -- limbs,
+        # K-concatenated limbs -- formed by the first attention and reused by the second, freed here)
+        from models.demos.qwen_image_edit_text_encoder._stubs import attention as _te
+
+        prev, _te.B_SIDE_CACHE = _te.B_SIDE_CACHE, {}
+        try:
+            o_img = self._attend(qi, kh, kl, v, mask_add)
+            o_txt = None if SKIP_TXT_OUT else self._attend(qt, kh, kl, v, mask_add)
+        finally:
+            _te.free_b_side(_te.B_SIDE_CACHE)
+            _te.B_SIDE_CACHE = prev
+        img = self._out(o_img, self.img_out, r_img, g_img)
         if SKIP_TXT_OUT:
             return img, None
-        txt = self._out(self._attend(qt, kh, kl, v, mask_add), self.txt_out, r_txt, g_txt)
+        txt = self._out(o_txt, self.txt_out, r_txt, g_txt)
         return img, txt
 
 

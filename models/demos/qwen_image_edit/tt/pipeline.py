@@ -629,6 +629,22 @@ class TtQwenImageEditPipeline:
             (_dit_stack, "MOD_PARAMS_DIRECT", True),
             # (the scattered residual updates' bias column slices cut once per weight, not per call)
             (_dit_attention, "BIAS_SLICE_CACHE", True),
+            # (the scattered gated residual updates -- the bias add + addcmul -- as one C++ pass reading the residual and
+            # the gate in place at the chip's columns: no gate slices, no gate / residual mesh_partitions)
+            (_dit_attention, "GATED_RESID", _guard_kernel.gated_resid if self.linear_kernel else None),
+            # (the P @ V tail -- the shared product's two column halves summed, + the lo product, / the row sums -- as one
+            # C++ pass reading the halves in place: no slices, two adds and the divide fewer)
+            (_dit_precise, "PV_TAIL", _guard_kernel.pv_tail if self.linear_kernel else None),
+            # (the image and text attentions' shared keys: their exact QK^T's keys side formed once per block, its
+            # column norms only if a guarded path reads them)
+            (_dit_attention, "KEY_SIDE_SHARED", True),
+            (_te_attention, "LAZY_B_NORMS", True),
+            # (the one-product QK^T's [q hi | q hi] and [k hi | k lo] written by the limb split itself: no concats)
+            (_te_attention, "QK1_KCAT", _guard_kernel.kcat_split if self.linear_kernel else None),
+            # (the q / k norms' mean square -- x * x, its mean -- as one C++ pass: the mean's own SFPU sequence)
+            (_dit_attention, "MEAN_SQ", _guard_kernel.mean_sq if self.linear_kernel else None),
+            # (the softmax's row max with the scores' padding read as -inf in the same pass: no FillPad op)
+            (_dit_attention, "ROW_MAX", _guard_kernel.row_max if self.linear_kernel else None),
             # (formed directly as 4 by one tt-lang pass, not as 8 + their pairwise sums, and without the negation)
             (_te_attention, "LANE_SPLIT", lanes_ttl.lanes4 if self.lane_split else None),
             # (and the 4 lanes + the lo limb stacked along M: one product per weight, its row blocks summed in one pass)
