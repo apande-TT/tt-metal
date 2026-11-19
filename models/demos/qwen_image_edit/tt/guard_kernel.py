@@ -1310,6 +1310,99 @@ def split_limbs(x, limbs=2, memory_config=None):
     return tuple(outs)
 
 
+_KCAT_WRITER = f"{_DIR}/kcat_writer.cpp"
+
+
+def kcat_split(x, mode):
+    """ttnn.concat([hi, hi], -1) (mode "hh") or ttnn.concat([hi, lo], -1) (mode "hl") of split_limbs(x, 2) in one pass:
+    the same SFPU split, its two limbs written side by side into one bf16 [.., M, 2D] tensor (x's memory config, as
+    the concat puts it). x float32 interleaved tiles, D tile-aligned. None for a tensor it does not take."""
+    if mode not in ("hh", "hl"):
+        return None
+    if x.dtype != ttnn.float32 or x.layout != ttnn.TILE_LAYOUT or x.is_sharded() or len(x.shape) < 2:
+        return None
+    ps, sx = list(x.padded_shape), list(x.shape)
+    if sx[-1] % TILE or ps[-1] != sx[-1]:
+        return None
+    ct = ps[-1] // TILE
+    pages = 1
+    for d in ps[:-2]:
+        pages *= d
+    pages *= (ps[-2] // TILE) * ct
+    out = ttnn.empty(
+        sx[:-1] + [2 * sx[-1]],
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=x.device(),
+        memory_config=x.memory_config(),
+    )
+    grid = x.device().compute_with_storage_grid_size()
+    work = _cores(grid, pages)
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+    page_bf16 = _FP32_TILE_BYTES // 2
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=2 * _FP32_TILE_BYTES,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.float32, page_size=_FP32_TILE_BYTES)
+            ],
+        )
+    ] + [
+        ttnn.CBDescriptor(
+            total_size=2 * page_bf16,
+            core_ranges=cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=k, data_format=ttnn.bfloat16, page_size=page_bf16)],
+        )
+        for k in (_OUT_CB, _OUT_CB + 1)
+    ]
+    reader_cta = []
+    for t in [x] * len(_IN_CBS):
+        reader_cta.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+    reader_cta.append(1)
+    rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    addr = x.buffer_address()
+    for c, start, count in work:
+        rd[c.x][c.y] = [addr, 0, 0, 0, 0] + [count, start] + [0] * 10 + [0, 0, 0]
+        cp[c.x][c.y] = [count]
+        wr[c.x][c.y] = [out.buffer_address(), count, start]
+    compute_cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True
+    )
+    unpack = [ttnn.UnpackToDestMode.Default] * 64
+    for cb in _IN_CBS:
+        unpack[cb] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    compute_cfg.unpack_to_dest_mode = unpack
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=_READER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=reader_cta,
+            runtime_args=rd,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_SPLIT_COMPUTE,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[2],
+            runtime_args=cp,
+            config=compute_cfg,
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_KCAT_WRITER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[ct, 0 if mode == "hh" else 1] + ttnn.TensorAccessorArgs(out).get_compile_time_args(),
+            runtime_args=wr,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+    ]
+    ttnn.generic_op([x, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    return out
+
+
 _ROUND_COMPUTE = f"{_DIR}/round_bf16_compute.cpp"
 
 

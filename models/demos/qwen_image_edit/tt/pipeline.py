@@ -639,6 +639,8 @@ class TtQwenImageEditPipeline:
             # column norms only if a guarded path reads them)
             (_dit_attention, "KEY_SIDE_SHARED", True),
             (_te_attention, "LAZY_B_NORMS", True),
+            # (the one-product QK^T's [q hi | q hi] and [k hi | k lo] written by the limb split itself: no concats)
+            (_te_attention, "QK1_KCAT", _guard_kernel.kcat_split if self.linear_kernel else None),
             # (formed directly as 4 by one tt-lang pass, not as 8 + their pairwise sums, and without the negation)
             (_te_attention, "LANE_SPLIT", lanes_ttl.lanes4 if self.lane_split else None),
             # (and the 4 lanes + the lo limb stacked along M: one product per weight, its row blocks summed in one pass)

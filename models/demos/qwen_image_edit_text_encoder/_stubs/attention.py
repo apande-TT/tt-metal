@@ -419,6 +419,9 @@ QK1_DROP_REST = None
 # Optional kernel for _unguarded_qk1's product: QK_TTL(a [.., M, K], b [.., N, K], make_bt) -> float32 a @ b^T, or None
 # (ttnn); make_bt() gives b^T (formed once per attention), called only for a shape the kernel takes
 QK_TTL = None
+# Optional kernel: QK1_KCAT(x32, "hh" | "hl") -> [hi | hi] / [hi | lo] of x's 2-limb split side by side along the
+# last dim (split + concat in one pass), or None. With it _unguarded_qk1's operands are formed directly.
+QK1_KCAT = None
 # the 3-limb transposed product's (QK^T's) limb terms (i, j) to leave out, e.g. ((1, 1),): one of the three order-2
 # terms (~2^-16 of the logits each), one 128-wide block less of the K-stacked product's K
 QK_DROP_TERMS = ()
@@ -1219,6 +1222,11 @@ def split_matmul(a, b, transpose_b=False, compute_kernel_config=None, exact=True
     entry per b_rep consecutive entries of a (a's entry e uses b's entry e // b_rep) -- never materialised when the
     batched kernel takes it. b_pre: (b's limbs, b's column norms) formed earlier (b itself then unused: None)."""
     cfg = precise_config()
+    if QK1_KCAT is not None and b_pre is None and _qk1_kcat_applies(a, b, transpose_b, exact, limbs, b_rep):
+        # (the one-product QK^T's K-concatenated operands from the split directly; the keys' side cached per b)
+        y = _qk1_kcat(a, b, B_SIDE_CACHE is not None)
+        if y is not None:
+            return y
     keep_b = False
     if B_SIDE_CACHE is not None and b_pre is None and b is not None and exact and EXACT_MODE == "guarded":
         ent = B_SIDE_CACHE.get(("b", id(b), transpose_b, limbs))
@@ -1406,6 +1414,70 @@ def _unguarded_qk1(pa0, pb0, rest, keep):
     kr2, kr2_kept = _b_side(keep, "kr_fold1", [pb0] + rest_b, lambda: ttnn.concat([pb0] + rest_b, dim=-1))
     xs2 = ttnn.concat([pa0] + [pa for pa, _ in rest], dim=-1)
     if QK_TTL is not None:  # the product as one tt-lang pass against the keys' side transposed (once per attention)
+        held = []
+
+        def _krt():
+            krt, krt_kept = _b_side(keep, "kr_fold1_t", [kr2], lambda: ttnn.transpose(kr2, -2, -1))
+            if not krt_kept:
+                held.append(krt)
+            return krt
+
+        y = QK_TTL(xs2, kr2, _krt)
+        for t in held:
+            ttnn.deallocate(t)
+        if y is not None:
+            ttnn.deallocate(xs2)
+            if not kr2_kept:
+                ttnn.deallocate(kr2)
+            return y
+    pc = None if BMM_CONFIG is None else BMM_CONFIG(xs2, kr2, True)
+    y = ttnn.matmul(
+        xs2,
+        kr2,
+        transpose_b=True,
+        compute_kernel_config=precise_config(QK_STACK_FIDELITY),
+        dtype=ttnn.float32,
+        program_config=pc,
+    )
+    ttnn.deallocate(xs2)
+    if not kr2_kept:
+        ttnn.deallocate(kr2)
+    return y
+
+
+def _qk1_kcat_applies(a, b, transpose_b, exact, limbs, b_rep):
+    """split_matmul(a, b, transpose_b=True, exact, limbs=2) would reach _unguarded_qk1 with its trailing term a1 x b0
+    dropped (QK1_DROP_REST == 1): the product [a0 | a0] @ [b0 | b1]^T (see _guarded_terms / _unguarded_qk4)."""
+    if not (exact and EXACT_MODE == "guarded" and transpose_b and limbs == 2 and b_rep == 1 and b is not None):
+        return False
+    if not (QK_LANES4 and QK_LANES1 and QK_NO_GUARD and REST_KCAT and LANE_STACK is not None and QK1_DROP_REST == 1):
+        return False
+    if QK_STACK_FIDELITY == ttnn.MathFidelity.HiFi4 and not QK_NO_GUARD_HIFI4:
+        return False
+    return a.shape[-1] % 32 == 0 and b.shape[-1] == a.shape[-1]
+
+
+def _qk1_kcat(a, b, keep):
+    """_unguarded_qk1's product with its K-concatenated operands written directly by the limb split (QK1_KCAT):
+    [a0 | a0] and [b0 | b1] (the latter cached per b with keep) -- the same bytes as split + concat. None (nothing
+    formed) when the kernel does not take a or b."""
+    a32 = a if a.dtype == ttnn.float32 else ttnn.typecast(a, ttnn.float32)
+    b32 = b if b.dtype == ttnn.float32 else ttnn.typecast(b, ttnn.float32)
+    if keep and B_SIDE_CACHE is not None:
+        kr2, kr2_kept = _b_side(True, "kcat_hl", [b], lambda: QK1_KCAT(b32, "hl"))
+        if kr2 is None:
+            B_SIDE_CACHE.pop(("kcat_hl", id(b)), None)
+            return None
+    else:
+        kr2, kr2_kept = QK1_KCAT(b32, "hl"), False
+        if kr2 is None:
+            return None
+    xs2 = QK1_KCAT(a32, "hh")
+    if xs2 is None:
+        if not kr2_kept:
+            ttnn.deallocate(kr2)
+        return None
+    if QK_TTL is not None:  # (as _unguarded_qk1)
         held = []
 
         def _krt():
