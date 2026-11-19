@@ -18,6 +18,7 @@
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/pack.h"
@@ -29,12 +30,38 @@ void kernel_main() {
     const uint32_t rows = get_arg_val<uint32_t>(0);
     const uint32_t dt = get_arg_val<uint32_t>(1);
     const uint32_t h = dt / 2;
-    constexpr uint32_t cb_x = 0, cb_r = 1, cb_w = 2, cb_f = 3, cb_out = 16;
+    // from_ms: c_1 carries the row's mean square; r = rsqrt(ms + eps) (c_5: eps) is formed once per tile row into c_6
+    // with the SFPU add / rsqrt of ttnn.add / ttnn.rsqrt, and the pairs read it there
+    constexpr uint32_t from_ms = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_ms = 1, cb_eps = 5, cb_rr = 6;
+    constexpr uint32_t cb_x = 0, cb_r = from_ms ? cb_rr : 1, cb_w = 2, cb_f = 3, cb_out = 16;
     constexpr uint32_t X1 = 0, X2 = 1, R = 2, W = 3, C = 4, S = 5, T = 6, U = 7;
 
     compute_kernel_hw_startup(cb_x, cb_out);
     cb_wait_front(cb_w, dt);
+    if constexpr (from_ms) {
+        cb_wait_front(cb_eps, 1);
+    }
     for (uint32_t g = 0; g < rows; ++g) {
+        if constexpr (from_ms) {
+            cb_wait_front(cb_ms, 1);
+            cb_reserve_back(cb_rr, 1);
+            tile_regs_acquire();
+            copy_init(cb_ms);
+            copy_tile(cb_ms, 0, R);
+            copy_init(cb_eps);
+            copy_tile(cb_eps, 0, W);
+            add_binary_tile_init();
+            add_binary_tile(R, W, R);  // ms + eps
+            rsqrt_tile_init();
+            rsqrt_tile(R);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(R, cb_rr);
+            tile_regs_release();
+            cb_push_back(cb_rr, 1);
+            cb_pop_front(cb_ms, 1);
+        }
         cb_wait_front(cb_x, dt);
         cb_wait_front(cb_r, 1);
         cb_wait_front(cb_f, dt);
@@ -82,4 +109,7 @@ void kernel_main() {
         cb_pop_front(cb_f, dt);
     }
     cb_pop_front(cb_w, dt);
+    if constexpr (from_ms) {
+        cb_pop_front(cb_eps, 1);
+    }
 }

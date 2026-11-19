@@ -238,11 +238,12 @@ class TtQwenJointAttention:
     def _rms_rope(self, x, w, freqs):  # _rope(_rms(x, w), freqs), its output-sized tail in one pass when hooked
         if RMS_ROPE is not None and freqs is not None:
             ms = ttnn.mean(ttnn.multiply(x, x), dim=-1, keepdim=True, compute_kernel_config=self.hifi)
-            r = ttnn.rsqrt(ttnn.add(ms, self.eps))
-            y = RMS_ROPE(x, r, w, freqs)
+            # (+ eps and rsqrt formed inside the kernel from the mean square, once per tile row)
+            y = RMS_ROPE(x, ms, w, freqs, eps=self.eps)
             if y is not None:
-                ttnn.deallocate(r)
+                ttnn.deallocate(ms)
                 return y
+            r = ttnn.rsqrt(ttnn.add(ms, self.eps))
             return self._rope(ttnn.multiply(ttnn.multiply(x, r), w), freqs)
         return self._rope(self._rms(x, w), freqs)
 

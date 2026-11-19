@@ -1593,11 +1593,12 @@ _RR_READER = f"{_DIR}/rms_rope_reader.cpp"
 _RR_COMPUTE = f"{_DIR}/rms_rope_compute.cpp"
 
 
-def rms_rope(x, r, w, f):
+def rms_rope(x, r, w, f, eps=None):
     """The denoiser attention's q / k norm tail + rotary embedding in one pass: o = rope((x * r) * w, f) for float32
     interleaved tile tensors x [B, H, S, D], r [B, H, S, 1] (the rsqrt row factor), w [1, 1, 1, D] (the norm weight)
     and f [S, D] (the [cos | sin] half-split table): the same SFPU products, subtract and add as the ttnn spelling,
-    so bit-identical. None for operands it does not take."""
+    so bit-identical. None for operands it does not take. eps given: r is the row's MEAN SQUARE and the kernel forms
+    rsqrt(r + eps) once per tile row (the SFPU add / rsqrt of ttnn.add / ttnn.rsqrt) -- two passes fewer."""
     ts = (x, r, w, f)
     if any(t.dtype != ttnn.float32 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() for t in ts):
         return None
@@ -1613,6 +1614,8 @@ def rms_rope(x, r, w, f):
         return None
     dt = d // TILE
     st = px[-2] // TILE
+    from_ms = eps is not None
+    eps_bits = _f32_bits(eps) if from_ms else 0
     rows = px[0] * px[1] * st
     y = ttnn.empty(list(x.shape), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=x.device(),
                    memory_config=x.memory_config())
@@ -1631,14 +1634,14 @@ def rms_rope(x, r, w, f):
 
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for c, start, count in work:
-        rd[c.x][c.y] = [t.buffer_address() for t in ts] + [start, count, st, dt]
+        rd[c.x][c.y] = [t.buffer_address() for t in ts] + [start, count, st, dt, int(from_ms), eps_bits]
         cp[c.x][c.y] = [count, dt]
         wr[c.x][c.y] = [y.buffer_address(), count * dt, start * dt]
     compute_cfg = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
     )
     unpack = [ttnn.UnpackToDestMode.Default] * 64
-    for k in (0, 1, 2, 3):
+    for k in (0, 1, 2, 3, 5, 6):
         unpack[k] = ttnn.UnpackToDestMode.UnpackToDestFp32
     compute_cfg.unpack_to_dest_mode = unpack
     kernels = [
@@ -1654,7 +1657,7 @@ def rms_rope(x, r, w, f):
             kernel_source=_RR_COMPUTE,
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[],
+            compile_time_args=[int(from_ms)],
             runtime_args=cp,
             config=compute_cfg,
         ),
@@ -1668,6 +1671,8 @@ def rms_rope(x, r, w, f):
         ),
     ]
     cbs = [cb(0, 2 * dt), cb(1, 2), cb(2, dt), cb(3, 2 * dt), cb(16, 2 * dt)]
+    if from_ms:
+        cbs += [cb(5, 1), cb(6, 2)]
     ttnn.generic_op([x, r, w, f, y], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return y
 

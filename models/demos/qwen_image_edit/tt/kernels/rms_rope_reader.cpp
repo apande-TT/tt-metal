@@ -54,6 +54,9 @@ void kernel_main() {
     const uint32_t rows = get_arg_val<uint32_t>(5);
     const uint32_t st = get_arg_val<uint32_t>(6);
     const uint32_t dt = get_arg_val<uint32_t>(7);
+    // from_ms (runtime arg 8): r's slot carries the row's mean square; a tile of eps (bits, arg 9) goes into c_5 once
+    const uint32_t from_ms = get_arg_val<uint32_t>(8);
+    const uint32_t eps_bits = get_arg_val<uint32_t>(9);
 
     constexpr auto args_x = TensorAccessorArgs<0>();
     constexpr auto args_r = TensorAccessorArgs<args_x.next_compile_time_args_offset()>();
@@ -66,6 +69,15 @@ void kernel_main() {
 
     constexpr uint32_t cb_x = 0, cb_r = 1, cb_w = 2, cb_f = 3;
     constexpr uint32_t bytes = 4096;
+
+    if (from_ms) {
+        cb_reserve_back(5, 1);
+        auto* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(5));
+        for (uint32_t k = 0; k < 1024; ++k) {
+            p[k] = eps_bits;
+        }
+        cb_push_back(5, 1);
+    }
 
     // the weight's row-broadcast tiles, once
     cb_reserve_back(cb_w, dt);
