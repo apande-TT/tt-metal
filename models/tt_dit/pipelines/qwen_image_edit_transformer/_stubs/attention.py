@@ -72,6 +72,28 @@ OUT_GATHER_COL_MAJOR = True
 ATTN_SCATTER_RESID = True
 # The column-parallel out-projection's input gathered as bf16 when its linear rounds the input to bf16 anyway
 OUT_GATHER_BF16 = False
+# Optional kernel: GATED_RESID(y, b_s, mod, g_col, resid, order) -> addcmul(r_s, g_s, y + b_s) on this chip's column
+# slice with the residual and the gate (a column block of the 2-D modulation vector) read in place, or None. With it
+# the block hands the gates over as column references (gate_cols) -- no gate slices, no gate / residual partitions.
+GATED_RESID = None
+
+
+def gate_tensor(g):
+    """A gate column reference (.y, .col, .d: columns of the 2-D modulation vector) as the [B, 1, d] tensor the block
+    would have sliced; a tensor unchanged."""
+    if g is None or isinstance(g, ttnn.Tensor) or not hasattr(g, "col"):
+        return g
+    B = g.y.shape[0]
+    return ttnn.reshape(ttnn.slice(g.y, (0, g.col), (B, g.col + g.d)), (B, 1, g.d))
+
+
+def gated_resid_in_place(y, b_s, gate, resid, order):
+    """GATED_RESID for a gate column reference, or None (then the caller forms the slices)."""
+    if GATED_RESID is None or gate is None or isinstance(gate, ttnn.Tensor) or not hasattr(gate, "col"):
+        return None
+    if len(resid.shape) != 3 or resid.shape[-1] != gate.d:
+        return None
+    return GATED_RESID(y, b_s, gate.y, gate.col, resid, order)
 
 
 def _sharded(t, device, dim, dtype=ttnn.bfloat16):
@@ -434,6 +456,16 @@ class TtQwenJointAttention:
                     b_s, b_kept = _ccl.partition(b, self.device, col_major), False
                     if BIAS_SLICE_CACHE:  # (a weight's bias slice: cut once, not per call)
                         _BIAS_SLICES[key], b_kept = (b, b_s), True
+                axes = _ccl.mesh_axes(self.device)
+                out_s = gated_resid_in_place(y, b_s, gate, resid, axes if col_major else list(reversed(axes)))
+                if out_s is not None:  # (the residual and the gate read in place: no slices / partitions, one pass)
+                    ttnn.deallocate(y)
+                    if not b_kept:
+                        ttnn.deallocate(b_s)
+                    out = gather(out_s, self.device, dim=-1)
+                    ttnn.deallocate(out_s)
+                    return out
+                gate = gate_tensor(gate)
                 g_s = _ccl.partition(gate, self.device, col_major)
                 r_s = _ccl.partition(resid, self.device, col_major)
                 yb = ttnn.add(y, b_s)
@@ -445,7 +477,7 @@ class TtQwenJointAttention:
                 ttnn.deallocate(out_s)
                 return out
             out = ttnn.add(gather(y, self.device, dim=-1), b)
-            return out if resid is None else ttnn.addcmul(resid, gate, out)
+            return out if resid is None else ttnn.addcmul(resid, gate_tensor(gate), out)
         if _precise.ENABLED:
             y = _precise.linear(x, w)
         else:
@@ -453,7 +485,7 @@ class TtQwenJointAttention:
         if self.tp > 1:
             y = _ccl.all_reduce(y, self.device)
         out = ttnn.add(y, b)
-        return out if resid is None else ttnn.addcmul(resid, gate, out)
+        return out if resid is None else ttnn.addcmul(resid, gate_tensor(gate), out)
 
     # ---- forward -------------------------------------------------------------------------------
     def __call__(

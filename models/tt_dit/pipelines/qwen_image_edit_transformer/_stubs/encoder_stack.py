@@ -28,6 +28,7 @@ import torch
 
 import ttnn
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _ccl, _precise
+from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import attention as _attn_mod
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs.attention import TtQwenJointAttention
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs.feed_forward import TtQwenFeedForward
 
@@ -137,10 +138,12 @@ class _TtBlock:
         B = y.shape[0]
         d = self.dim
         if MOD_PARAMS_DIRECT and MODULATE_RAW is not None and d % 32 == 0:
-            # shift / scale stay columns of y (_ModCol), read in place by the modulate kernel; only the gates sliced
+            # shift / scale stay columns of y (_ModCol), read in place by the modulate kernel; only the gates sliced --
+            # unless the gated residual kernel reads them in place too (attention.GATED_RESID)
+            gate_cols = _attn_mod.GATED_RESID is not None
             return [
                 _ModCol(y, i * d, d)
-                if i in (0, 1, 3, 4)
+                if i in (0, 1, 3, 4) or gate_cols
                 else ttnn.reshape(ttnn.slice(y, (0, i * d), (B, (i + 1) * d)), (B, 1, d))
                 for i in range(6)
             ]

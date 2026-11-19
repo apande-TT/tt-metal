@@ -1781,6 +1781,133 @@ def modulate_raw(xc, r, scale, shift, scale_col=None, shift_col=None, inv_d=None
     return y
 
 
+_GR_READER = f"{_DIR}/gated_resid_reader.cpp"
+_GR_COMPUTE = f"{_DIR}/gated_resid_compute.cpp"
+
+
+_GR_INDEX = {}
+
+
+def _chip_index(dev, order):
+    """[1, 32] float32 tile tensor per chip whose element 0 is this chip's slice index under the mesh_partition chain
+    over `order`: a replicated [1, n * 32] row (column j = j // 32, built from a Python list -- no torch on the
+    forward path) cut by that same chain. Built once per (device, order)."""
+    key = (id(dev), tuple(order))
+    if key not in _GR_INDEX:
+        mshape = tuple(dev.shape)
+        n = 1
+        for ax in order:
+            n *= mshape[ax]
+        t = ttnn.Tensor([float(j // TILE) for j in range(n * TILE)], [1, n * TILE], ttnn.float32, ttnn.TILE_LAYOUT, dev)
+        for ax in order:
+            nxt = ttnn.mesh_partition(t, 1, ax)
+            ttnn.deallocate(t)
+            t = nxt
+        _GR_INDEX[key] = t
+    return _GR_INDEX[key]
+
+
+def gated_resid(y, b_s, mod, g_col, resid, order):
+    """ttnn.addcmul(r_s, g_s, ttnn.add(y, b_s)) -- the denoiser's gated residual update on this chip's column slice --
+    with r_s / g_s NOT formed: the residual resid [B, S, D] (replicated) and the gate (columns [g_col, g_col + D) of
+    the 2-D modulation vector mod [B, W]) are read in place at this chip's column offset, the one the mesh_partition
+    chain over the mesh axes `order` takes. One program on every chip (SPMD): the reader takes the chip's slice index
+    from a per-chip index tensor. y [B, S, C] float32, b_s the [1, C] float32 bias slice. Bit-identical; None for
+    shapes it does not take (nothing consumed)."""
+    if len(y.shape) != 3 or not _plain(y, list(y.shape)) or not _plain(resid, list(resid.shape)):
+        return None
+    if any(t.dtype != ttnn.float32 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() for t in (b_s, mod)):
+        return None
+    ps, pr = list(y.padded_shape), list(resid.padded_shape)
+    B, C, D = ps[0], ps[2], pr[2]
+    if pr[:2] != ps[:2] or list(resid.shape)[:2] != list(y.shape)[:2] or C % TILE or D % TILE or ps[1] % TILE:
+        return None
+    bsh = list(b_s.shape)
+    if list(y.shape)[2] != C or bsh[-1] != C or any(d != 1 for d in bsh[:-1]):
+        return None
+    if len(mod.shape) != 2 or mod.shape[0] != list(y.shape)[0] or g_col % TILE or g_col + D > mod.shape[1]:
+        return None
+    if list(mod.padded_shape)[-1] % TILE:
+        return None
+    dev = y.device()
+    mshape = tuple(dev.shape)
+    n = 1
+    for ax in order:
+        n *= mshape[ax]
+    if n * C != D:
+        return None
+    ct, st = C // TILE, ps[1] // TILE
+    if ct > 48:  # (two Ct-page broadcast CBs must fit L1 next to the streams)
+        return None
+    idx_t = _chip_index(dev, order)
+    n_tiles = B * st * ct
+    # (in the residual's buffer type, as addcmul(r_s, ..) puts it: the gather after it inherits it -- the residual
+    # stream stays where the gathers' L1 levers keep it)
+    out = ttnn.empty(
+        list(y.shape), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=resid.memory_config()
+    )
+    grid = dev.compute_with_storage_grid_size()
+    work = _cores(grid, n_tiles)
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=(ct if k in (1, 2) else 2) * _FP32_TILE_BYTES,  # (bias / gate: Ct row tiles each)
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=k, data_format=ttnn.float32, page_size=_FP32_TILE_BYTES)
+            ],
+        )
+        for k in (0, 1, 2, 3, _OUT_CB)
+    ]
+    compute_cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
+    )
+    unpack = [ttnn.UnpackToDestMode.Default] * 64
+    for k in range(4):
+        unpack[k] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    compute_cfg.unpack_to_dest_mode = unpack
+    ins = (y, b_s, mod, resid, idx_t)
+    reader_cta = []
+    for t in ins:
+        reader_cta.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+    reader_cta.append(ct)
+    addrs = [t.buffer_address() for t in ins]
+    g_bstride = list(mod.padded_shape)[-1] // TILE
+    rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for c, start, count in work:
+        rd[c.x][c.y] = addrs + [count, start, g_col // TILE, g_bstride, D // TILE, st]
+        cp[c.x][c.y] = [count, start, st]
+        wr[c.x][c.y] = [out.buffer_address(), count, start]
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=_GR_READER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=reader_cta,
+            runtime_args=rd,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_GR_COMPUTE,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[ct],
+            runtime_args=cp,
+            config=compute_cfg,
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_WRITER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[_OUT_CB] + ttnn.TensorAccessorArgs(out).get_compile_time_args(),
+            runtime_args=wr,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+    ]
+    ttnn.generic_op([y, b_s, mod, resid, idx_t, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    return out
+
+
 _ROW_CONCAT = f"{_DIR}/row_concat.cpp"
 
 
