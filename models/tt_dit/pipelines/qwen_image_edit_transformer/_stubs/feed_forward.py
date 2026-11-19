@@ -98,13 +98,22 @@ class TtQwenFeedForward:
     def _scattered_residual(self, r, resid, gate):
         s, ax = r
         dim = len(s.shape) - 1
-        b_s = ttnn.mesh_partition(self.b2, len(self.b2.shape) - 1, ax)
+        from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import attention as _attn
+
+        key = (id(self.b2), "ff", ax)
+        ent = _attn._BIAS_SLICES.get(key) if _attn.BIAS_SLICE_CACHE else None
+        if ent is not None and ent[0] is self.b2:
+            b_s, b_kept = ent[1], True
+        else:
+            b_s, b_kept = ttnn.mesh_partition(self.b2, len(self.b2.shape) - 1, ax), False
+            if _attn.BIAS_SLICE_CACHE:  # (the bias slice: cut once, not per call)
+                _attn._BIAS_SLICES[key], b_kept = (self.b2, b_s), True
         g_s = ttnn.mesh_partition(gate, len(gate.shape) - 1, ax)
         r_s = ttnn.mesh_partition(resid, len(resid.shape) - 1, ax)
         yb = ttnn.add(s, b_s)
         ttnn.deallocate(s)
         out_s = ttnn.addcmul(r_s, g_s, yb)
-        for t in (yb, r_s, g_s, b_s):
+        for t in (yb, r_s, g_s) + (() if b_kept else (b_s,)):
             ttnn.deallocate(t)
         out = ttnn.all_gather(out_s, dim=dim, cluster_axis=ax, num_links=1, topology=ttnn.Topology.Linear)
         ttnn.deallocate(out_s)

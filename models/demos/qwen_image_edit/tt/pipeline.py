@@ -627,6 +627,8 @@ class TtQwenImageEditPipeline:
             # (with shift / scale read in place from the modulation vector: no slices for them; its float32 output is
             # not re-cast to float32 -- encoder_stack skips a same-dtype typecast)
             (_dit_stack, "MOD_PARAMS_DIRECT", True),
+            # (the scattered residual updates' bias column slices cut once per weight, not per call)
+            (_dit_attention, "BIAS_SLICE_CACHE", True),
             # (formed directly as 4 by one tt-lang pass, not as 8 + their pairwise sums, and without the negation)
             (_te_attention, "LANE_SPLIT", lanes_ttl.lanes4 if self.lane_split else None),
             # (and the 4 lanes + the lo limb stacked along M: one product per weight, its row blocks summed in one pass)

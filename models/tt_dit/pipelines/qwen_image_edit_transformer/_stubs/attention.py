@@ -47,6 +47,10 @@ RMS_ROPE = None
 # Optional exact kernel for the joint sequence's [text, image] concat when the text length is off a tile boundary:
 # ROW_CONCAT(a, b) -> concat([a, b], dim=-2), or None (ttnn.concat then).
 ROW_CONCAT = None
+# The scattered residual updates' bias column slices kept per (bias, layout) instead of re-cut per call (also used by
+# feed_forward). The bias is kept referenced so its id stays its own.
+BIAS_SLICE_CACHE = False
+_BIAS_SLICES = {}
 # The caller discards this call's text-stream output (the last block's: the transformer's head reads only the image
 # stream): the text queries' attention and out-projection are skipped and None is returned for txt. The text keys and
 # values still enter the joint attention.
@@ -422,13 +426,20 @@ class TtQwenJointAttention:
                 x = ttnn.typecast(x, ttnn.bfloat16)
             y = _precise.linear(gather(x, self.device, dim=-1), w)
             if resid is not None and ATTN_SCATTER_RESID:
-                b_s = _ccl.partition(b, self.device, col_major)
+                key = (id(b), col_major)
+                ent = _BIAS_SLICES.get(key) if BIAS_SLICE_CACHE else None
+                if ent is not None and ent[0] is b:
+                    b_s, b_kept = ent[1], True
+                else:
+                    b_s, b_kept = _ccl.partition(b, self.device, col_major), False
+                    if BIAS_SLICE_CACHE:  # (a weight's bias slice: cut once, not per call)
+                        _BIAS_SLICES[key], b_kept = (b, b_s), True
                 g_s = _ccl.partition(gate, self.device, col_major)
                 r_s = _ccl.partition(resid, self.device, col_major)
                 yb = ttnn.add(y, b_s)
                 ttnn.deallocate(y)
                 out_s = ttnn.addcmul(r_s, g_s, yb)
-                for t in (yb, r_s, g_s, b_s):
+                for t in (yb, r_s, g_s) + (() if b_kept else (b_s,)):
                     ttnn.deallocate(t)
                 out = gather(out_s, self.device, dim=-1)
                 ttnn.deallocate(out_s)
