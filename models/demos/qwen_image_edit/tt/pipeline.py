@@ -604,6 +604,9 @@ class TtQwenImageEditPipeline:
             (_dit_attention, "OUT_GATHER_BF16", True),
             # (the q / k norms' tail + rotary embedding -- x * r, * w, the half products, sub / add, concat -- one pass)
             (_dit_attention, "RMS_ROPE", _guard_kernel.rms_rope if self.linear_kernel else None),
+            # (the joint k / v concat -- text length off a tile boundary -- spliced in one pass, not untilize x2 +
+            # concat + tilize)
+            (_dit_attention, "ROW_CONCAT", _guard_kernel.row_concat if self.linear_kernel else None),
             # (the modulate kernel fed its raw operands: broadcasts and 1 + scale inside it, no ones multiplies / staging)
             (_dit_stack, "MODULATE_RAW", _guard_kernel.modulate_raw if self.weight_lane_split else None),
             # (with shift / scale read in place from the modulation vector: no slices for them)

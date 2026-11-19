@@ -44,6 +44,9 @@ HEAD_SPLIT = None
 # Optional fused kernel for the q / k norm tail + rotary embedding: RMS_ROPE(x, r, w, freqs) -> _rope((x * r) * w,
 # freqs) bit-identical, or None for operands it does not take.
 RMS_ROPE = None
+# Optional exact kernel for the joint sequence's [text, image] concat when the text length is off a tile boundary:
+# ROW_CONCAT(a, b) -> concat([a, b], dim=-2), or None (ttnn.concat then).
+ROW_CONCAT = None
 # The caller discards this call's text-stream output (the last block's: the transformer's head reads only the image
 # stream): the text queries' attention and out-projection are skipped and None is returned for txt. The text keys and
 # values still enter the joint attention.
@@ -481,8 +484,10 @@ class TtQwenJointAttention:
         kt = self._rms_rope(hkt, self.nw_txt_k, txt_f)
 
         # Joint sequence order is [text, image].
-        k = ttnn.concat([kt, ki], dim=2)
-        v = ttnn.concat([vt, vi], dim=2)
+        k = None if ROW_CONCAT is None else ROW_CONCAT(kt, ki)
+        k = ttnn.concat([kt, ki], dim=2) if k is None else k
+        v = None if ROW_CONCAT is None else ROW_CONCAT(vt, vi)
+        v = ttnn.concat([vt, vi], dim=2) if v is None else v
         kh, kl = (k, None) if _precise.ENABLED else self._split(k)
 
         mask_add = None

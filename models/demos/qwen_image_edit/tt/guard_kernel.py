@@ -1680,6 +1680,64 @@ def modulate_raw(xc, r, scale, shift, scale_col=None, shift_col=None):
     return y
 
 
+_ROW_CONCAT = f"{_DIR}/row_concat.cpp"
+
+
+def row_concat(a, b):
+    """ttnn.concat([a, b], dim=-2) for float32 interleaved tile tensors a [.., La, D], b [.., Lb, D] (same leading
+    dims) whose join La is off a tile boundary -- where ttnn untilizes, concatenates and re-tilizes -- as one
+    data-movement pass that splices the rows tile by tile (padding rows 0.0, as ttnn's re-tilize writes). Exact.
+    None for operands it does not take (an aligned join: ttnn concatenates tiles directly)."""
+    ts = (a, b)
+    if any(t.dtype != ttnn.float32 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() for t in ts):
+        return None
+    sa, sb = list(a.shape), list(b.shape)
+    pa, pb = list(a.padded_shape), list(b.padded_shape)
+    if len(sa) < 2 or len(sa) != len(sb) or sa[:-2] != sb[:-2] or sa[-1] != sb[-1] or sa[-1] % TILE:
+        return None
+    if pa[:-2] != sa[:-2] or pb[:-2] != sb[:-2] or pa[-1] != sa[-1] or pb[-1] != sb[-1]:
+        return None
+    la, lb, d = sa[-2], sb[-2], sa[-1]
+    if la % TILE == 0:
+        return None
+    e = 1
+    for x in sa[:-2]:
+        e *= x
+    y = ttnn.empty(sa[:-2] + [la + lb, d], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=a.device(),
+                   memory_config=a.memory_config())
+    lyt = list(y.padded_shape)[-2] // TILE
+    dt = d // TILE
+    n_tiles = e * lyt * dt
+    grid = a.device().compute_with_storage_grid_size()
+    work = _cores(grid, n_tiles)
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=4 * _FP32_TILE_BYTES,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.float32, page_size=_FP32_TILE_BYTES)
+            ],
+        )
+    ]
+    rd = ttnn.RuntimeArgs()
+    for c, start, count in work:
+        rd[c.x][c.y] = [a.buffer_address(), b.buffer_address(), y.buffer_address(), start, count, la, lb,
+                        pa[-2] // TILE, pb[-2] // TILE, lyt, dt]
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=_ROW_CONCAT,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[x for t in (a, b, y) for x in ttnn.TensorAccessorArgs(t).get_compile_time_args()],
+            runtime_args=rd,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+    ]
+    ttnn.generic_op([a, b, y], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    return y
+
+
 _SW_READER = f"{_DIR}/small_w_mm_reader.cpp"
 _SW_COMPUTE = f"{_DIR}/small_w_mm_compute.cpp"
 _SW_MAX_W_TILES = 96  # the whole weight in each core's L1: 96 bf16 tiles (192 KB) beside the row and output blocks
