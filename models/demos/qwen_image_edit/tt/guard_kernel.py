@@ -1908,6 +1908,94 @@ def gated_resid(y, b_s, mod, g_col, resid, order):
     return out
 
 
+_PT_READER = f"{_DIR}/pv_tail_reader.cpp"
+_PT_COMPUTE = f"{_DIR}/pv_tail_compute.cpp"
+
+
+def pv_tail(hl, lo, sm):
+    """ttnn.divide(ttnn.add(ttnn.add(hl[.., :D], hl[.., D:]), lo), sm) in one pass with hl's halves read in place (no
+    slices): hl [.., M, 2D], lo [.., M, D], sm [.., M, 1] float32 interleaved tiles. binary_ng's SFPU add / div in
+    ttnn's order, sm's column broadcast filled as binary_ng's reader does: bit-identical. The output in hl's memory
+    config (where the slices -- and the adds / divide after them -- put it). None for shapes it does not take."""
+    ts = (hl, lo, sm)
+    if any(t.dtype != ttnn.float32 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() for t in ts):
+        return None
+    ph, pl, ps = list(hl.padded_shape), list(lo.padded_shape), list(sm.padded_shape)
+    sh, sl, ss = list(hl.shape), list(lo.shape), list(sm.shape)
+    if len(ph) < 2 or not (len(ph) == len(pl) == len(ps)) or ph[:-1] != pl[:-1] or ph[:-1] != ps[:-1]:
+        return None
+    if sh[:-1] != sl[:-1] or sh[:-1] != ss[:-1] or ss[-1] != 1 or ps[-1] != TILE:
+        return None
+    d = sl[-1]
+    if d % TILE or sh[-1] != 2 * d or pl[-1] != d or ph[-1] != 2 * d or ph[-2] % TILE:
+        return None
+    ct = d // TILE
+    rows = 1
+    for v in ph[:-1]:
+        rows *= v
+    n_tiles = rows // TILE * ct
+    dev = hl.device()
+    out = ttnn.empty(sl, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=hl.memory_config())
+    grid = dev.compute_with_storage_grid_size()
+    work = _cores(grid, n_tiles)
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=2 * _FP32_TILE_BYTES,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=k, data_format=ttnn.float32, page_size=_FP32_TILE_BYTES)
+            ],
+        )
+        for k in (0, 1, 2, 3, _OUT_CB)
+    ]
+    compute_cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
+    )
+    unpack = [ttnn.UnpackToDestMode.Default] * 64
+    for k in range(4):
+        unpack[k] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    compute_cfg.unpack_to_dest_mode = unpack
+    reader_cta = []
+    for t in ts:
+        reader_cta.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+    reader_cta.append(ct)
+    addrs = [t.buffer_address() for t in ts]
+    rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for c, start, count in work:
+        rd[c.x][c.y] = addrs + [count, start]
+        cp[c.x][c.y] = [count]
+        wr[c.x][c.y] = [out.buffer_address(), count, start]
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=_PT_READER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=reader_cta,
+            runtime_args=rd,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_PT_COMPUTE,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[],
+            runtime_args=cp,
+            config=compute_cfg,
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_WRITER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[_OUT_CB] + ttnn.TensorAccessorArgs(out).get_compile_time_args(),
+            runtime_args=wr,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+    ]
+    ttnn.generic_op([hl, lo, sm, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    return out
+
+
 _ROW_CONCAT = f"{_DIR}/row_concat.cpp"
 
 

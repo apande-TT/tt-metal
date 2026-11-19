@@ -400,9 +400,12 @@ class TtQwenJointAttention:
                 e, eh, el = res  # (with EXP_ROWSUM, e = the partial row sums [.., Sq, S*32], not exp(s - max))
                 sm = ttnn.sum(e, dim=-1, keepdim=True, compute_kernel_config=self.hifi)
                 ttnn.deallocate(e)
-                o = _precise.matmul_presplit(eh, el, v)
+                o, divided = _precise.matmul_presplit(eh, el, v, sm=sm)
                 ttnn.deallocate(eh)
                 ttnn.deallocate(el)
+                if divided:  # (the halves' sum, the lo product and the division in one pass: _precise.PV_TAIL)
+                    ttnn.deallocate(sm)
+                    return o
                 o2 = ttnn.divide(o, sm)
                 ttnn.deallocate(o)
                 ttnn.deallocate(sm)
