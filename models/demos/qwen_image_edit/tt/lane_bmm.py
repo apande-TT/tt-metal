@@ -170,7 +170,9 @@ def lane_program(
     cfg = ttnn.ComputeConfigDescriptor()
     cfg.math_fidelity = ttnn.MathFidelity.HiFi4 if fidelity is None else fidelity
     cfg.fp32_dest_acc_en = True
-    cfg.dst_full_sync_en = True  # 8 float32 DEST tiles: lane_bmm.cpp batches 7 lane products per group
+    # 8 float32 DEST tiles for the lane paths (lane_bmm.cpp batches 7 lane products per group); the one-lane path needs
+    # only its R <= 4 row tiles, so it runs half-sync: the pack of one column overlaps the products of the next
+    cfg.dst_full_sync_en = not (n_lanes == 1 and R <= 4)
     cfg.math_approx_mode = False
     acc = []
     for t in (pa[0], pa[1], pb[0], pb[1], diag):

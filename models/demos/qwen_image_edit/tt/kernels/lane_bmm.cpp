@@ -39,6 +39,8 @@ void kernel_main() {
     constexpr uint32_t R = get_compile_time_arg_val(7);
     static_assert(lanes == 1 || R == 1, "row groups only on the one-lane path");
     static_assert(R <= 8, "one float32 DEST tile per row");
+    // (lane_program runs the one-lane path with R <= 4 half-sync: its R row tiles fit one float32 DEST half, so the
+    // packer drains one column while the next column's products run)
     // float32 DEST tiles beside the sum: 7 with the full-sync DEST (lane_program sets dst_full_sync_en)
     constexpr uint32_t group = 7;
 
