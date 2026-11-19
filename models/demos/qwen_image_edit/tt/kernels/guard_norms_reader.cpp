@@ -10,7 +10,7 @@
 // Output tile i = (batch, r, c) with i = batch * Mt * Nt + r * Nt + c; a's page batch * a_bstride + r, b's
 // page batch * b_bstride + c (a stride 0 broadcasts that norm over the batch).
 // Compile-time: ex, dn, nn, lo, a, b accessor args. Runtime: addr ex, dn, nn, lo, a, b, count, start, Mt, Nt,
-// a_bstride, b_bstride.
+// a_bstride, b_bstride, then addr lo2 (c_6, read only when the has_lo2 compile-time flag is set).
 
 #include <cstdint>
 
@@ -61,6 +61,7 @@ void kernel_main() {
     const uint32_t nt = get_arg_val<uint32_t>(9);
     const uint32_t a_bstride = get_arg_val<uint32_t>(10);
     const uint32_t b_bstride = get_arg_val<uint32_t>(11);
+    const uint32_t addr_lo2 = get_arg_val<uint32_t>(12);
 
     constexpr auto args_ex = TensorAccessorArgs<0>();
     constexpr auto args_dn = TensorAccessorArgs<args_ex.next_compile_time_args_offset()>();
@@ -73,11 +74,14 @@ void kernel_main() {
     const auto s_nn = TensorAccessor(args_nn, addr_nn);
     const auto s_lo = TensorAccessor(args_lo, addr_lo);
     const auto s_a = TensorAccessor(args_a, addr_a);
+    constexpr auto args_lo2 = TensorAccessorArgs<args_b.next_compile_time_args_offset()>();
     const auto s_b = TensorAccessor(args_b, addr_b);
+    const auto s_lo2 = TensorAccessor(args_lo2, addr_lo2);
     // 0: no negated-input product (the tail takes dn where the guard trips); nn's slot is never read
-    constexpr uint32_t has_nn = get_compile_time_arg_val(args_b.next_compile_time_args_offset());
+    constexpr uint32_t has_nn = get_compile_time_arg_val(args_lo2.next_compile_time_args_offset());
+    constexpr uint32_t has_lo2 = get_compile_time_arg_val(args_lo2.next_compile_time_args_offset() + 1);
 
-    constexpr uint32_t cb_ex = 0, cb_dn = 1, cb_nn = 2, cb_a = 3, cb_lo = 4, cb_b = 5;
+    constexpr uint32_t cb_ex = 0, cb_dn = 1, cb_nn = 2, cb_a = 3, cb_lo = 4, cb_b = 5, cb_lo2 = 6;
     constexpr uint32_t bytes = 4096;
     const uint32_t per_batch = mt * nt;
 
@@ -104,6 +108,10 @@ void kernel_main() {
         }
         cb_reserve_back(cb_lo, 1);
         noc_async_read(s_lo.get_noc_addr(i), get_write_ptr(cb_lo), bytes);
+        if constexpr (has_lo2) {
+            cb_reserve_back(cb_lo2, 1);
+            noc_async_read(s_lo2.get_noc_addr(i), get_write_ptr(cb_lo2), bytes);
+        }
         cb_reserve_back(cb_b, 1);
         const uint32_t l1_b = get_write_ptr(cb_b);
         const uint32_t pb = bt * b_bstride + c;
@@ -122,6 +130,9 @@ void kernel_main() {
             cb_push_back(cb_nn, 1);
         }
         cb_push_back(cb_lo, 1);
+        if constexpr (has_lo2) {
+            cb_push_back(cb_lo2, 1);
+        }
         cb_push_back(cb_b, 1);
     }
 }

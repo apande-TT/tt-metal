@@ -409,6 +409,10 @@ _V_SPLIT = [
 PV_SHARE = False
 
 
+# shard rung try: matmul_presplit's lo-limb product's B (v hi) staged in L1 when at most this many bytes (0: DRAM)
+PV_LO_B_L1_MAX_BYTES = 0
+
+
 def matmul_presplit(ah, al, b):
     """_matmul3(a, b) for an a already split into (ah, al); b's limbs formed once per b (the query chunks of one
     attention share v) and kept until the next b."""
@@ -433,6 +437,15 @@ def matmul_presplit(ah, al, b):
         t_h = ttnn.slice(hl, [0] * len(shape), shape[:-1] + [d])
         t_l = ttnn.slice(hl, [0] * (len(shape) - 1) + [d], shape)
         ttnn.deallocate(hl)
+        if PV_LO_B_L1_MAX_BYTES:  # (the lo product's B -- v's hi limb -- staged in L1 for this product only)
+            nb = 2
+            for x in bh.padded_shape:
+                nb *= x
+            if nb <= PV_LO_B_L1_MAX_BYTES:
+                b1 = ttnn.to_memory_config(bh, ttnn.L1_MEMORY_CONFIG)
+                lo = mm(al, b1)
+                ttnn.deallocate(b1)
+                return ttnn.add(ttnn.add(t_h, t_l), lo)
         return ttnn.add(ttnn.add(t_h, t_l), mm(al, bh))
     return ttnn.add(ttnn.add(mm(ah, bh), mm(ah, bl)), mm(al, bh))
 

@@ -5,7 +5,7 @@
 // guard_tail_compute.cpp with its tolerance formed in DST from the two broadcast norm tiles:
 //
 //     tol = a * b                      (c_3: a's column-broadcast tile, held for a whole tile row; c_5: b's row tile)
-//     y = where(|ex - dn| > tol, median(ex, dn, -nn), ex) + lo
+//     y = where(|ex - dn| > tol, median(ex, dn, -nn), ex) + lo  [+ lo2]
 //
 // tol is the same SFPU float32 multiply ttnn's binary_ng makes for the [.., M, 1] x [.., 1, N] outer product, on
 // the same values, so y is bit-identical to guard_tail fed that product.
@@ -32,7 +32,9 @@ void kernel_main() {
     const uint32_t nt = get_arg_val<uint32_t>(2);
     // 0: no negated-input product -- where the guard trips the tail takes dn (the dense product) for ex
     constexpr uint32_t has_nn = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_ex = 0, cb_dn = 1, cb_nn = 2, cb_a = 3, cb_lo = 4, cb_b = 5, cb_out = 16;
+    // 1: a second trailing product (c_6) added after lo, as guard_tail_compute.cpp's lo2
+    constexpr uint32_t has_lo2 = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_ex = 0, cb_dn = 1, cb_nn = 2, cb_a = 3, cb_lo = 4, cb_b = 5, cb_lo2 = 6, cb_out = 16;
     constexpr uint32_t EX = 0, DN = 1, NN = 2, TOL = 3, LO = 4, FAR = 5, TMP = 6, BN = 7;
 
     compute_kernel_hw_startup(cb_ex, cb_out);
@@ -47,6 +49,9 @@ void kernel_main() {
             cb_wait_front(cb_nn, 1);
         }
         cb_wait_front(cb_lo, 1);
+        if constexpr (has_lo2) {
+            cb_wait_front(cb_lo2, 1);
+        }
         cb_wait_front(cb_b, 1);
         cb_reserve_back(cb_out, 1);
 
@@ -93,6 +98,12 @@ void kernel_main() {
         }
         add_binary_tile_init();
         add_binary_tile(EX, LO, EX);  // + lo
+        if constexpr (has_lo2) {
+            copy_init(cb_lo2);
+            copy_tile(cb_lo2, 0, LO);  // (lo's register reused: lo is spent)
+            add_binary_tile_init();
+            add_binary_tile(EX, LO, EX);  // + lo2
+        }
         tile_regs_commit();
 
         tile_regs_wait();
@@ -106,6 +117,9 @@ void kernel_main() {
             cb_pop_front(cb_nn, 1);
         }
         cb_pop_front(cb_lo, 1);
+        if constexpr (has_lo2) {
+            cb_pop_front(cb_lo2, 1);
+        }
         cb_pop_front(cb_b, 1);
         if (i + 1 == start + count || c + 1 == nt) {
             cb_pop_front(cb_a, 1);

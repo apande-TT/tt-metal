@@ -41,6 +41,16 @@ from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _ccl, _pr
 # Optional kernel for the head split of one projection: HEAD_SPLIT(x, heads, None, parts=1) -> x [B, S, H * D] as
 # [B, H, S, D] (the reshape + permute below), and with merge=True the inverse; None for a tensor it does not take.
 HEAD_SPLIT = None
+# Optional fused kernel for the q / k norm tail + rotary embedding: RMS_ROPE(x, r, w, freqs) -> _rope((x * r) * w,
+# freqs) bit-identical, or None for operands it does not take.
+RMS_ROPE = None
+# Optional exact kernel for the joint sequence's [text, image] concat when the text length is off a tile boundary:
+# ROW_CONCAT(a, b) -> concat([a, b], dim=-2), or None (ttnn.concat then).
+ROW_CONCAT = None
+# The scattered residual updates' bias column slices kept per (bias, layout) instead of re-cut per call (also used by
+# feed_forward). The bias is kept referenced so its id stays its own.
+BIAS_SLICE_CACHE = False
+_BIAS_SLICES = {}
 # The caller discards this call's text-stream output (the last block's: the transformer's head reads only the image
 # stream): the text queries' attention and out-projection are skipped and None is returned for txt. The text keys and
 # values still enter the joint attention.
@@ -229,6 +239,18 @@ class TtQwenJointAttention:
         r = ttnn.rsqrt(ttnn.add(ms, self.eps))
         return ttnn.multiply(ttnn.multiply(x, r), w)
 
+    def _rms_rope(self, x, w, freqs):  # _rope(_rms(x, w), freqs), its output-sized tail in one pass when hooked
+        if RMS_ROPE is not None and freqs is not None:
+            ms = ttnn.mean(ttnn.multiply(x, x), dim=-1, keepdim=True, compute_kernel_config=self.hifi)
+            # (+ eps and rsqrt formed inside the kernel from the mean square, once per tile row)
+            y = RMS_ROPE(x, ms, w, freqs, eps=self.eps)
+            if y is not None:
+                ttnn.deallocate(ms)
+                return y
+            r = ttnn.rsqrt(ttnn.add(ms, self.eps))
+            return self._rope(ttnn.multiply(ttnn.multiply(x, r), w), freqs)
+        return self._rope(self._rms(x, w), freqs)
+
     def _rope(self, x, freqs):  # x [B, Hl, S, D] half-split; freqs [S, D] = [cos | sin]
         if freqs is None:
             return x
@@ -404,13 +426,20 @@ class TtQwenJointAttention:
                 x = ttnn.typecast(x, ttnn.bfloat16)
             y = _precise.linear(gather(x, self.device, dim=-1), w)
             if resid is not None and ATTN_SCATTER_RESID:
-                b_s = _ccl.partition(b, self.device, col_major)
+                key = (id(b), col_major)
+                ent = _BIAS_SLICES.get(key) if BIAS_SLICE_CACHE else None
+                if ent is not None and ent[0] is b:
+                    b_s, b_kept = ent[1], True
+                else:
+                    b_s, b_kept = _ccl.partition(b, self.device, col_major), False
+                    if BIAS_SLICE_CACHE:  # (a weight's bias slice: cut once, not per call)
+                        _BIAS_SLICES[key], b_kept = (b, b_s), True
                 g_s = _ccl.partition(gate, self.device, col_major)
                 r_s = _ccl.partition(resid, self.device, col_major)
                 yb = ttnn.add(y, b_s)
                 ttnn.deallocate(y)
                 out_s = ttnn.addcmul(r_s, g_s, yb)
-                for t in (yb, r_s, g_s, b_s):
+                for t in (yb, r_s, g_s) + (() if b_kept else (b_s,)):
                     ttnn.deallocate(t)
                 out = gather(out_s, self.device, dim=-1)
                 ttnn.deallocate(out_s)
@@ -461,14 +490,16 @@ class TtQwenJointAttention:
             hqi, hki, vi = self._heads(pqi), self._heads(pki), self._heads(pvi)
             pqt, pkt, pvt = self._projs(ehs, (self.txt_q, self.txt_k, self.txt_v), (f32, f32, vdt))
             hqt, hkt, vt = self._heads(pqt), self._heads(pkt), self._heads(pvt)
-        qi = self._rope(self._rms(hqi, self.nw_img_q), img_f)
-        ki = self._rope(self._rms(hki, self.nw_img_k), img_f)
-        qt = self._rope(self._rms(hqt, self.nw_txt_q), txt_f)
-        kt = self._rope(self._rms(hkt, self.nw_txt_k), txt_f)
+        qi = self._rms_rope(hqi, self.nw_img_q, img_f)
+        ki = self._rms_rope(hki, self.nw_img_k, img_f)
+        qt = self._rms_rope(hqt, self.nw_txt_q, txt_f)
+        kt = self._rms_rope(hkt, self.nw_txt_k, txt_f)
 
         # Joint sequence order is [text, image].
-        k = ttnn.concat([kt, ki], dim=2)
-        v = ttnn.concat([vt, vi], dim=2)
+        k = None if ROW_CONCAT is None else ROW_CONCAT(kt, ki)
+        k = ttnn.concat([kt, ki], dim=2) if k is None else k
+        v = None if ROW_CONCAT is None else ROW_CONCAT(vt, vi)
+        v = ttnn.concat([vt, vi], dim=2) if v is None else v
         kh, kl = (k, None) if _precise.ENABLED else self._split(k)
 
         mask_add = None

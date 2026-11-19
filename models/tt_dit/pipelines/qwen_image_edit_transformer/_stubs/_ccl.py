@@ -132,7 +132,12 @@ def all_reduce(y, device):
     if r is not None:
         part2, ax = r
         out = ttnn.all_gather(
-            part2, dim=len(part2.shape) - 1, cluster_axis=ax, num_links=1, topology=ttnn.Topology.Linear
+            part2,
+            dim=len(part2.shape) - 1,
+            cluster_axis=ax,
+            num_links=1,
+            topology=ttnn.Topology.Linear,
+            **_l1_kw(part2, device, ax, GATHER_ALL_L1_MAX_BYTES),
         )
         ttnn.deallocate(part2)
         return out
@@ -143,8 +148,10 @@ def all_reduce(y, device):
 
 def all_gather(y, device, dim=-1):
     dim = dim % len(y.shape)
-    for ax in mesh_axes(device):
-        y = ttnn.all_gather(y, dim=dim, cluster_axis=ax, num_links=1, topology=ttnn.Topology.Linear)
+    axes = mesh_axes(device)
+    for i, ax in enumerate(axes):
+        kw = _l1_kw(y, device, ax, GATHER_ALL_L1_MAX_BYTES) if i == len(axes) - 1 else {}
+        y = ttnn.all_gather(y, dim=dim, cluster_axis=ax, num_links=1, topology=ttnn.Topology.Linear, **kw)
     return y
 
 
@@ -165,6 +172,18 @@ def partition(y, device, col_major=False):
 
 # The column-major gathers' result in L1 when it is at most this many bytes per chip (0: DRAM, the input's config)
 GATHER_L1_MAX_BYTES = 0
+# ... and the other gathers' (row-major all_gather, the all_reduce's final gather, _gather_sum's partials)
+GATHER_ALL_L1_MAX_BYTES = 0
+
+
+def _l1_kw(y, device, ax, limit):
+    """{memory_config: L1} for an all_gather of y over mesh axis ax whose result is at most `limit` bytes per chip."""
+    if not limit:
+        return {}
+    vol = 4 if y.dtype == ttnn.float32 else 2
+    for d in y.padded_shape:
+        vol *= d
+    return {"memory_config": ttnn.L1_MEMORY_CONFIG} if vol * tuple(device.shape)[ax] <= limit else {}
 
 
 def all_gather_col_major(y, device, dim=-1):

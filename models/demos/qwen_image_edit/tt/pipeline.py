@@ -26,10 +26,13 @@ import torch
 
 import ttnn
 from models.demos.qwen_image_edit.tt import inputs as I
+from models.demos.qwen_image_edit.tt import guard_kernel as _guard_kernel
 from models.demos.qwen_image_edit.tt import lanes_ttl, qk_ttl, round_ttl, square_ttl
 from models.demos.qwen_image_edit.tt.guard_kernel import (
     _col_masks,
     batched_matmul,
+    kcat_qk_cpp,
+    bias_resid_add,
     exp_split,
     guard_tail,
     guard_tail_norms,
@@ -53,10 +56,13 @@ from models.demos.qwen_image_edit.tt.text_encoder import TtQwenTextEncoder
 from models.demos.qwen_image_edit.tt.transformer import TtQwenImageTransformer
 from models.demos.qwen_image_edit.tt.vae import TtQwenVAE
 from models.demos.qwen_image_edit_text_encoder._stubs import attention as _te_attention
+from models.demos.qwen_image_edit_text_encoder._stubs import encoder_stack as _te_stack
 from models.demos.qwen_image_edit_text_encoder._stubs import layer as _te_layer
 from models.demos.qwen_image_edit_text_encoder._stubs import vision_transformer_pretrained_model as _vision_tower
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _ccl as _dit_ccl
+from models.tt_dit.models.vae import vae_wan2_1 as _wan_vae
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _precise as _dit_precise
+from models.tt_dit.pipelines.qwen_image_edit_vae._stubs import qwen_image_r_m_s as _vae_rms
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import attention as _dit_attention
 from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import encoder_stack as _dit_stack
 from models.tt_dit.pipelines.qwen_image_edit_vae._stubs import _batch_split as _vae_batch_split
@@ -125,6 +131,13 @@ def _bmm_long_k(p, q):
             fuse_batch=False,
         )
     return _BMM_2D[key]
+
+
+def _round_bf16(t):
+    """The VAE exact convs' hi-limb rounding in one pass: the tt-lang kernel for a tile-aligned row count, else (the
+    convs' halo-padded rows, 100620 of them, off a tile boundary) the C++ pass over the padded tiles."""
+    y = round_ttl.round_bf16(t)
+    return y if y is not None else _guard_kernel.round_bf16(t)
 
 
 def bmm_config_2d(p, q, transpose_b=False):
@@ -254,10 +267,11 @@ class TtQwenImageEditPipeline:
                 _te_attention._qk_masks4(device, k, ttnn.bfloat16)
             # (and the 4-lane column masks of the C++ masked products, made here rather than by a stage's first call)
             _col_masks(device, 4)
+            _col_masks(device, 1)  # (the plain C++ linear's one all-ones lane, made at build)
         # likewise the VAE encoder's exact-conv vote tail (~8 float32 passes per conv) while it encodes
         self.vote_tail = vote_tail if precise else None
         # and its hi limbs' bf16 rounding, one pass instead of two typecasts
-        self.round_bf16 = round_ttl.round_bf16 if precise else None
+        self.round_bf16 = _round_bf16 if precise else None
         if precise:
             round_ttl.prepare(device)
         pick = lambda v: layers if v is None else v  # noqa: E731
@@ -273,7 +287,9 @@ class TtQwenImageEditPipeline:
         )
         # The VAE encoder / decoder are not homogeneous repeats (every level changes channels and
         # resolution), so a depth cap leaves them whole.
-        self.vae = TtQwenVAE(device, self.hf.vae, tracker=tracker, image_hw=image_hw)
+        # (their conv3d weights laid out on the host -- the same bytes as prepare_conv3d_weights, no device ops at load)
+        with self._hook(_wan_vae, "HOST_WEIGHT_PREP", True):
+            self.vae = TtQwenVAE(device, self.hf.vae, tracker=tracker, image_hw=image_hw)
         self._trace = {}
         self._active_stage = None
         self.stage_times = {}
@@ -331,7 +347,8 @@ class TtQwenImageEditPipeline:
             "B_LIMB_L1": bool(self.bmm_config),
         }
         if exact_only:
-            for name in ("LO_FIDELITY", "NN_FIDELITY", "SPLIT_LIMBS"):
+            # (the one-pass limb split stays: the VAE's float32 inputs split by one C++ pass, not 4 ttnn ops each)
+            for name in ("LO_FIDELITY", "NN_FIDELITY"):
                 del hooks[name]
         with contextlib.ExitStack() as stack:
             for name, fn in hooks.items():
@@ -385,6 +402,11 @@ class TtQwenImageEditPipeline:
             "B_REP_FOLD",
             True,
         ), self._hook(
+            # (and the precise RMS norms' + eps, rsqrt and two multiplies after the mean square in one C++ pass)
+            _te_stack,
+            "NORM_MS",
+            _guard_kernel.norm_ms if self.linear_kernel else None,
+        ), self._hook(
             # (and the hand 2D linear configs' odd per-core tile counts rounded to even ones: the LM's 245 row tiles
             # as 32 per core, not 31 -- a prime per_core_M forced 1-row output blocks that re-streamed the weight)
             _te_attention,
@@ -417,6 +439,16 @@ class TtQwenImageEditPipeline:
             "QK_LANES4",
             True,
         ), self._hook(
+            # (the all_to_all reduces' slice sums written to L1 when small: the residual add reads them back)
+            _guard_kernel,
+            "SUM_PARTS_L1_MAX_BYTES",
+            8 * 1024 * 1024,
+        ), self._hook(
+            # (and the MLP's bias + residual adds on that slice as one C++ pass, the bias row blocks kept in L1)
+            _te_stack,
+            "BIAS_RESID_ADD",
+            bias_resid_add if self.linear_kernel else None,
+        ), self._hook(
             # (and the vision linears' lead limb as ONE plain product, as the LM's and the denoiser's -- in place of
             # their weight-side lanes too; with the tower's 3 limbs, lead, mid and lo as three dense products) ...
             _te_attention,
@@ -431,6 +463,19 @@ class TtQwenImageEditPipeline:
             _vision_tower,
             "PLAIN_EXCLUDE_BLOCKS",
             frozenset(),
+        ), self._hook(
+            # (the attention P @ V guarded tail's tolerance a_norm x b_norm formed inside the C++ tail, as the denoiser's,
+            # with its two trailing limb products: no output-sized tol pass, one fewer output-sized read: cpp rung)
+            _te_attention,
+            "GUARD_TAIL_NORMS",
+            guard_tail_norms if self.fused_tail else None,
+        ), self._hook(
+            _te_attention, "GUARD_NORMS_LO2", True
+        ), self._hook(
+            # (the q / k padded rotary embedding -- rotate_half_padded's slices / neg / concat and the products -- one pass)
+            _te_attention,
+            "ROPE_PAD",
+            _guard_kernel.rope_pad if self.linear_kernel else None,
         ):
             return self.text_encoder.encode_vision(up.te)
 
@@ -442,6 +487,11 @@ class TtQwenImageEditPipeline:
         with self._hook(
             _te_attention, "BMM_KERNEL", self.bmm_kernel
         ), self._fused_tail(), self._encoder_extras(), self._hook(
+            # (the all_to_all reduces' slice sums written to L1 when small, as the vision tower's)
+            _guard_kernel,
+            "SUM_PARTS_L1_MAX_BYTES",
+            8 * 1024 * 1024,
+        ), self._hook(
             _te_layer, "DOWN_LANE_FIDELITY", ttnn.MathFidelity.HiFi3
         ), self._hook(
             # (and the LM linears' lead limb as ONE plain product, as the denoiser's: [lead; lo], 2 row blocks, not 5)
@@ -458,6 +508,11 @@ class TtQwenImageEditPipeline:
             _te_layer,
             "LEAD_ONLY_GATHER",
             True,
+        ), self._hook(
+            # (the q / k rotary embedding -- rotate_half's slices / neg / concat and the three products -- one pass)
+            _te_layer,
+            "ROPE_ROT",
+            _guard_kernel.rope_rot if self.linear_kernel else None,
         ):
             return self.text_encoder.encode_text(up.te, image_embeds)
 
@@ -467,6 +522,21 @@ class TtQwenImageEditPipeline:
         # (and the precise convs' exact-lane sums without their vote: no plain / negated conv runs, no vote tail)
         with self._hook(_vae_resident, "VOTE_TAIL", self.vote_tail), self._hook(
             _vae_resident, "ROUND_BF16", self.round_bf16
+        ), self._hook(
+            # (and the convs' row-major padded input rounded in place of layout: no tilize / untilize around it)
+            _vae_resident,
+            "ROUND_BF16_RM",
+            _guard_kernel.round_bf16_rm if self.round_bf16 else None,
+        ), self._hook(
+            # (and the precise RMS norms' tail -- x * r, * scale, silu -- as one C++ pass)
+            _vae_rms,
+            "NORM_TAIL",
+            _guard_kernel.norm_tail if self.round_bf16 else None,
+        ), self._hook(
+            # (and the single-frame feature cache holding the activation itself, not a whole-tensor copy of it)
+            _wan_vae,
+            "CACHE_TAIL_ALIAS",
+            True,
         ), self._hook(_vae_resident, "EXACT_NO_VOTE", True), self._hook(
             _te_attention, "LINEAR_KERNEL", self.linear_kernel
         ), self._hook(
@@ -474,6 +544,11 @@ class TtQwenImageEditPipeline:
             _vae_attention,
             "QK_KCAT",
             True,
+        ), self._hook(
+            # (that product by the C++ 2-D split linear: cpp rung try)
+            _vae_attention,
+            "QK_KCAT_KERNEL",
+            kcat_qk_cpp if self.lane_split else None,
         ), self._fused_tail(
             exact_only=True
         ):
@@ -542,6 +617,18 @@ class TtQwenImageEditPipeline:
             (_te_attention, "INPUT_DROP_LO", True),
             # (so the out-projection's input is gathered as bf16: the same values, half the link bytes)
             (_dit_attention, "OUT_GATHER_BF16", True),
+            # (the q / k norms' tail + rotary embedding -- x * r, * w, the half products, sub / add, concat -- one pass)
+            (_dit_attention, "RMS_ROPE", _guard_kernel.rms_rope if self.linear_kernel else None),
+            # (the joint k / v concat -- text length off a tile boundary -- spliced in one pass, not untilize x2 +
+            # concat + tilize)
+            (_dit_attention, "ROW_CONCAT", _guard_kernel.row_concat if self.linear_kernel else None),
+            # (the modulate kernel fed its raw operands: broadcasts and 1 + scale inside it, no ones multiplies / staging)
+            (_dit_stack, "MODULATE_RAW", _guard_kernel.modulate_raw if self.weight_lane_split else None),
+            # (with shift / scale read in place from the modulation vector: no slices for them; its float32 output is
+            # not re-cast to float32 -- encoder_stack skips a same-dtype typecast)
+            (_dit_stack, "MOD_PARAMS_DIRECT", True),
+            # (the scattered residual updates' bias column slices cut once per weight, not per call)
+            (_dit_attention, "BIAS_SLICE_CACHE", True),
             # (formed directly as 4 by one tt-lang pass, not as 8 + their pairwise sums, and without the negation)
             (_te_attention, "LANE_SPLIT", lanes_ttl.lanes4 if self.lane_split else None),
             # (and the 4 lanes + the lo limb stacked along M: one product per weight, its row blocks summed in one pass)
@@ -555,6 +642,8 @@ class TtQwenImageEditPipeline:
             (_te_attention, "LANE_MASKED_BIAS", True),
             # (the softmax's exp(s - max) and the P @ V limb split of it in one C++ pass; v's limbs once per attention)
             (_dit_precise, "EXP_SPLIT", exp_split if self.fused_tail else None),
+            # (and the P @ V lo product's B, v's hi limb, staged in L1 per product when <= 3 MB: shard rung try)
+            (_dit_precise, "PV_LO_B_L1_MAX_BYTES", 3 * 1024 * 1024),
             # (and its P @ V's two products of the hi limb as one against [v hi | v lo]: the probabilities read once)
             (_dit_precise, "PV_SHARE", True),
             # (and the softmax's row sum formed inside that pass as per-chunk partial sums: e itself never written)
@@ -571,6 +660,10 @@ class TtQwenImageEditPipeline:
             (_dit_precise, "QK_ROW_MAX", qk_ttl.take_row_max if self.lane_split else None),
             # (the out-projection's gathered input in L1 when small: the traced 512-row case)
             (_dit_ccl, "GATHER_L1_MAX_BYTES", 4 * 1024 * 1024),
+            # (and the other gathers -- the all_reduce's final gather of the updated residual -- when <= 8 MB)
+            (_dit_ccl, "GATHER_ALL_L1_MAX_BYTES", 8 * 1024 * 1024),
+            # (and the all_to_all reduces' slice sums written to L1 when small, as the vision tower's)
+            (_guard_kernel, "SUM_PARTS_L1_MAX_BYTES", 8 * 1024 * 1024),
         )
         with contextlib.ExitStack() as stack:
             for module, name, fn in hooks:
@@ -660,6 +753,21 @@ class TtQwenImageEditPipeline:
         # (and the precise convs' exact-lane sums without their vote: no plain / negated conv runs, no vote tail)
         with self._hook(_vae_resident, "VOTE_TAIL", self.vote_tail), self._hook(
             _vae_resident, "ROUND_BF16", self.round_bf16
+        ), self._hook(
+            # (and the convs' row-major padded input rounded in place of layout: no tilize / untilize around it)
+            _vae_resident,
+            "ROUND_BF16_RM",
+            _guard_kernel.round_bf16_rm if self.round_bf16 else None,
+        ), self._hook(
+            # (and the precise RMS norms' tail -- x * r, * scale, silu -- as one C++ pass)
+            _vae_rms,
+            "NORM_TAIL",
+            _guard_kernel.norm_tail if self.round_bf16 else None,
+        ), self._hook(
+            # (and the single-frame feature cache holding the activation itself, not a whole-tensor copy of it)
+            _wan_vae,
+            "CACHE_TAIL_ALIAS",
+            True,
         ), self._hook(_vae_resident, "EXACT_NO_VOTE", True), self._hook(
             _te_attention, "LINEAR_KERNEL", self.linear_kernel
         ), self._hook(
@@ -671,6 +779,17 @@ class TtQwenImageEditPipeline:
             _vae_attention,
             "QK_KCAT",
             True,
+        ), self._hook(
+            # (that product by the C++ 2-D split linear: cpp rung try)
+            _vae_attention,
+            "QK_KCAT_KERNEL",
+            kcat_qk_cpp if self.lane_split else None,
+        ), self._hook(
+            # (its attention in 128 MB score chunks: 2048 query rows per pass over k's 512 tiles, 8 passes, not 22 --
+            # the C++ QK^T re-reads k's limbs once per pass and row group, so the passes are its DRAM cost)
+            _dit_precise,
+            "CHUNK_ROWS_BYTES",
+            128 * 1024 * 1024,
         ), self._fused_tail(
             exact_only=True
         ):

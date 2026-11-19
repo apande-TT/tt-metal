@@ -30,6 +30,11 @@ def _mesh_shape(device):
     return shape if len(shape) == 2 else (1, 1)
 
 
+# Optional fused kernel for the precise norm's tail: NORM_TAIL(x, r, scale, silu) -> silu((x * r) * scale) (silu when
+# the flag is set) bit-identical to the ttnn passes below, or None for operands it does not take.
+NORM_TAIL = None
+
+
 class TtQwenImageRMSNorm(ResidentPort):
     BODY_ATTR = "norm"  # inside encoder3d/decoder3d the port is entered via forward_sharded
 
@@ -65,15 +70,22 @@ class TtQwenImageRMSNorm(ResidentPort):
         if layout != ttnn.TILE_LAYOUT:
             x3 = ttnn.to_layout(x3, ttnn.TILE_LAYOUT)
         ss = ttnn.sum(ttnn.multiply(x3, x3), dim=-1, keepdim=True, compute_kernel_config=self._cfg32)
-        y = ttnn.multiply(x3, ttnn.rsqrt(ttnn.maximum(ss, 1e-24)))  # F.normalize eps = 1e-12 on the norm
-        if self._scale32 is not None:
-            y = ttnn.multiply(y, self._scale32)
-        if self._bias32 is not None:
-            y = ttnn.add(y, self._bias32)
+        rf = ttnn.rsqrt(ttnn.maximum(ss, 1e-24))  # F.normalize eps = 1e-12 on the norm
         act = body.fused_activation
         if act is not None:
             assert act == ttnn.UnaryOpType.SILU, f"fused activation {act} not handled in precise mode"
-            y = ttnn.silu(y)
+        y = None
+        if NORM_TAIL is not None and self._scale32 is not None and self._bias32 is None:
+            # (x * r) * scale [-> silu] in one pass: the same SFPU products and silu
+            y = NORM_TAIL(x3, rf, self._scale32, act is not None)
+        if y is None:
+            y = ttnn.multiply(x3, rf)
+            if self._scale32 is not None:
+                y = ttnn.multiply(y, self._scale32)
+            if self._bias32 is not None:
+                y = ttnn.add(y, self._bias32)
+            if act is not None:
+                y = ttnn.silu(y)
         if layout != ttnn.TILE_LAYOUT:
             y = ttnn.to_layout(y, layout)
         return ttnn.reshape(y, shape)

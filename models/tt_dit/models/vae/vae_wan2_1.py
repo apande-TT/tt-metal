@@ -32,6 +32,7 @@ from ...utils.conv3d import (
     conv_pad_width,
     count_convs,
     get_conv3d_config,
+    prepare_conv3d_weights_host,
 )
 from ...utils.substate import pop_substate, rename_substate
 from ...utils.tensor import (
@@ -47,6 +48,18 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 CACHE_T = 2
+
+
+# The feature cache's tail x[:, t_start:] when t_start <= 0 is all of x: with CACHE_TAIL_ALIAS the cache holds x itself
+# (nothing writes x in place afterwards) instead of a full copy -- a single-frame (T = 1) VAE pass made one
+# activation-sized copy per cached conv. Off by default.
+CACHE_TAIL_ALIAS = False
+
+
+def _cache_tail(x_BTHWC, t_start):
+    if CACHE_TAIL_ALIAS and t_start <= 0:
+        return x_BTHWC
+    return x_BTHWC[:, t_start:, :, :, :]
 
 
 def _get_w_mask(cache, x_BTHWC, logical_w, parallel_config, mesh_device, dtype):
@@ -291,6 +304,10 @@ class WanAttentionBlock(Module):
         return ttnn.add(out_BTHWC, residual_BTHWC)
 
 
+# Prepare the conv3d weights on the host (bit-identical layout, no device ops at load); off: the device op
+HOST_WEIGHT_PREP = False
+
+
 class WanCausalConv3d(Module):
     def __init__(
         self,
@@ -374,11 +391,18 @@ class WanCausalConv3d(Module):
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if "weight" in state:
-            weight_tt = ttnn.from_torch(state["weight"], dtype=self.dtype, pad_value=0)
-            prepared = ttnn.experimental.prepare_conv3d_weights(
-                weight_tensor=weight_tt, C_in_block=self.conv_config.C_in_block, device=self.mesh_device
+            host = (
+                prepare_conv3d_weights_host(state["weight"], self.dtype, self.conv_config.C_in_block)
+                if HOST_WEIGHT_PREP
+                else None
             )
-            state["weight"] = local_device_to_torch(prepared)
+            if host is None:
+                weight_tt = ttnn.from_torch(state["weight"], dtype=self.dtype, pad_value=0)
+                prepared = ttnn.experimental.prepare_conv3d_weights(
+                    weight_tensor=weight_tt, C_in_block=self.conv_config.C_in_block, device=self.mesh_device
+                )
+                host = local_device_to_torch(prepared)
+            state["weight"] = host
         if "bias" in state:
             state["bias"] = state["bias"].reshape(1, -1)
 
@@ -634,7 +658,7 @@ class WanResidualBlock(Module):
             # Prepare to cache the current activation for future use
             idx = feat_idx[0]
             t_start = x_BTHWC.shape[1] - CACHE_T
-            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            cache_x_BTHWC = _cache_tail(x_BTHWC, t_start)
             if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
                 # Current activation is too short, so append the cached activation as well
                 cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
@@ -653,7 +677,7 @@ class WanResidualBlock(Module):
             # Prepare to cache the current activation for future use
             idx = feat_idx[0]
             t_start = x_BTHWC.shape[1] - CACHE_T
-            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            cache_x_BTHWC = _cache_tail(x_BTHWC, t_start)
             if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
                 # Current activation is too short, so append the cached activation as well
                 cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
@@ -835,11 +859,18 @@ class WanConv2d(Module):
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if "weight" in state:
-            weight_tt = ttnn.from_torch(state["weight"].unsqueeze(2), dtype=self.dtype, pad_value=0)
-            prepared = ttnn.experimental.prepare_conv3d_weights(
-                weight_tensor=weight_tt, C_in_block=self.conv_config.C_in_block, device=self.mesh_device
+            host = (
+                prepare_conv3d_weights_host(state["weight"].unsqueeze(2), self.dtype, self.conv_config.C_in_block)
+                if HOST_WEIGHT_PREP
+                else None
             )
-            state["weight"] = local_device_to_torch(prepared)
+            if host is None:
+                weight_tt = ttnn.from_torch(state["weight"].unsqueeze(2), dtype=self.dtype, pad_value=0)
+                prepared = ttnn.experimental.prepare_conv3d_weights(
+                    weight_tensor=weight_tt, C_in_block=self.conv_config.C_in_block, device=self.mesh_device
+                )
+                host = local_device_to_torch(prepared)
+            state["weight"] = host
         if "bias" in state:
             state["bias"] = state["bias"].reshape(1, -1)
 
@@ -1026,7 +1057,7 @@ class WanResample(Module):
                         feat_cache[idx] = "Rep"
                 else:
                     t_start = x_BTHWC.shape[1] - CACHE_T
-                    cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+                    cache_x_BTHWC = _cache_tail(x_BTHWC, t_start)
                     is_rep = isinstance(feat_cache[idx], str) and feat_cache[idx] == "Rep"
                     assert not (
                         isinstance(feat_cache[idx], str) and not is_rep
@@ -1380,7 +1411,7 @@ class WanDecoder3d(Module):
         if feat_cache is not None:
             idx = feat_idx[0]
             t_start = x_BTHWC.shape[1] - CACHE_T
-            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            cache_x_BTHWC = _cache_tail(x_BTHWC, t_start)
             if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
                 # Current activation is too short, so append the cached activation as well
                 cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
@@ -1406,7 +1437,7 @@ class WanDecoder3d(Module):
         if feat_cache is not None:
             idx = feat_idx[0]
             t_start = x_BTHWC.shape[1] - CACHE_T
-            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            cache_x_BTHWC = _cache_tail(x_BTHWC, t_start)
             if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
                 # Current activation is too short, so append the cached activation as well
                 cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
@@ -1768,7 +1799,7 @@ class WanEncoder3D(Module):
         if feat_cache is not None:
             idx = feat_idx[0]
             t_start = x_BTHWC.shape[1] - CACHE_T
-            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            cache_x_BTHWC = _cache_tail(x_BTHWC, t_start)
             if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
                 # Current activation is too short, so append the cached activation as well
                 cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
@@ -1809,7 +1840,7 @@ class WanEncoder3D(Module):
         if feat_cache is not None:
             idx = feat_idx[0]
             t_start = x_BTHWC.shape[1] - CACHE_T
-            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            cache_x_BTHWC = _cache_tail(x_BTHWC, t_start)
             if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
                 # Current activation is too short, so append the cached activation as well
                 cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)

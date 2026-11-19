@@ -700,6 +700,25 @@ def _walk_conv3d_modules(module: Module):
         yield from _walk_conv3d_modules(child)
 
 
+def prepare_conv3d_weights_host(weight: torch.Tensor, dtype, C_in_block: int, alignment: int = 32):
+    """ttnn.experimental.prepare_conv3d_weights (groups=1) on the host: the same [O, I, kD, kH, kW] -> [-1, O]
+    layout, bit for bit, without the device ops (to_device, two permutes, pad, read back). The weight is rounded to
+    `dtype` by ttnn's own host conversion first, as the device path's from_torch does. None where it does not apply
+    (C_in_block 0: the device op picks a hardware-dependent default)."""
+    if not C_in_block or weight.dim() != 5:
+        return None
+    w = ttnn.to_torch(ttnn.from_torch(weight, dtype=dtype, pad_value=0))
+    w = w.permute(2, 3, 4, 1, 0)  # kD, kH, kW, C_in, O
+    c = w.shape[3]
+    if c % alignment:
+        w = torch.nn.functional.pad(w, (0, 0, 0, alignment - c % alignment))
+    kd, kh, kw, c_al, o = w.shape
+    if c_al % C_in_block:
+        return None
+    w = w.reshape(kd, kh, kw, c_al // C_in_block, C_in_block, o).permute(3, 0, 1, 2, 4, 5)
+    return w.reshape(-1, o).contiguous()
+
+
 def conv3d_blocking_hash(module: Module) -> str:
     """Build a cache key suffix from the per-conv weight-prep state of all conv3d layers.
 

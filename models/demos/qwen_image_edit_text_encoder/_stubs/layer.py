@@ -48,6 +48,11 @@ def _t(lin):
     return lin.weight.detach().float().t().contiguous()
 
 
+# Optional fused kernel for _forward_precise's rotary embedding: ROPE_ROT(t, cos, sin) -> add(multiply(t, cos),
+# multiply(rotate_half(t), sin)) bit-identical (output in DRAM), or None for operands it does not take.
+ROPE_ROT = None
+
+
 def rotate_half_matrix(d):
     half = d // 2
     r = np.zeros((d, d), dtype=np.float32)
@@ -222,6 +227,9 @@ class TtTextAttention:
         sin = tt_sin if tt_sin.dtype == ttnn.float32 else ttnn.typecast(tt_sin, ttnn.float32)
 
         def _rope(t):
+            y = None if ROPE_ROT is None else ROPE_ROT(t, cos, sin)
+            if y is not None:
+                return y
             return ttnn.add(
                 ttnn.multiply(t, cos), ttnn.multiply(rotate_half(t), sin), memory_config=ttnn.DRAM_MEMORY_CONFIG
             )

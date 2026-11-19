@@ -38,6 +38,27 @@ SUMSQ = None
 # r = 1/std across a tile [B, S, 32] and s = 1 + scale, h = shift down a tile [B, 32, D]; None for shapes it does not
 # take. One pass instead of the multiply, multiply, add passes over the [B, S, D] float32 stream.
 MODULATE = None
+# Optional: MODULATE fed the raw operands (r [B, S, 1], scale / shift [B, 1, D]) -- guard_kernel.modulate_raw.
+MODULATE_RAW = None
+# _mod_params hands shift / scale to the modulate kernel as columns of the modulation vector (no slices).
+MOD_PARAMS_DIRECT = False
+
+
+class _ModCol:
+    """Column block [col, col + d) of the 2-D modulation vector y [B, 6 * dim]: one of shift / scale, unsliced."""
+
+    def __init__(self, y, col, d):
+        self.y, self.col, self.d = y, col, d
+
+
+def _col_tensor(t):
+    """A _ModCol as the [B, 1, d] tensor _mod_params would have sliced; anything else unchanged."""
+    if not isinstance(t, _ModCol):
+        return t
+    B = t.y.shape[0]
+    return ttnn.reshape(ttnn.slice(t.y, (0, t.col), (B, t.col + t.d)), (B, 1, t.d))
+
+
 _ONES = {}
 
 
@@ -115,6 +136,14 @@ class _TtBlock:
         y = self._gather(y)  # [B, 6*dim] (column shards concatenate in order)
         B = y.shape[0]
         d = self.dim
+        if MOD_PARAMS_DIRECT and MODULATE_RAW is not None and d % 32 == 0:
+            # shift / scale stay columns of y (_ModCol), read in place by the modulate kernel; only the gates sliced
+            return [
+                _ModCol(y, i * d, d)
+                if i in (0, 1, 3, 4)
+                else ttnn.reshape(ttnn.slice(y, (0, i * d), (B, (i + 1) * d)), (B, 1, d))
+                for i in range(6)
+            ]
         return [ttnn.reshape(ttnn.slice(y, (0, i * d), (B, (i + 1) * d)), (B, 1, d)) for i in range(6)]
 
     def _ln(self, x):  # LayerNorm without affine, float32
@@ -127,7 +156,32 @@ class _TtBlock:
             var = ttnn.mean(ttnn.multiply(xc, xc), dim=-1, keepdim=True, compute_kernel_config=self.hifi)
         return ttnn.multiply(xc, ttnn.rsqrt(ttnn.add(var, self.eps)))
 
+    def _modulate_cols(self, x, shift, scale):
+        """_modulate's MODULATE_RAW path with shift / scale read in place from the modulation vector's columns."""
+        if not (isinstance(shift, _ModCol) and isinstance(scale, _ModCol) and shift.y is scale.y):
+            return None
+        if MODULATE is None or SUMSQ is None or len(x.shape) != 3:
+            return None
+        mu = ttnn.mean(x, dim=-1, keepdim=True, compute_kernel_config=self.hifi)
+        xc = ttnn.subtract(x, mu)
+        ss = SUMSQ(xc)
+        if ss is None:
+            ttnn.deallocate(xc)
+            return None
+        # (the 1/std -- ss / D, + eps, rsqrt -- formed inside the kernel, once per tile row)
+        y = MODULATE_RAW(
+            xc, ss, scale.y, shift.y, scale_col=scale.col, shift_col=shift.col, inv_d=1.0 / xc.shape[-1], eps=self.eps
+        )
+        for t in (xc, ss):
+            ttnn.deallocate(t)
+        return y
+
     def _modulate(self, x, shift, scale):
+        if isinstance(shift, _ModCol) or isinstance(scale, _ModCol):
+            y = self._modulate_cols(x, shift, scale)
+            if y is not None:
+                return y
+            shift, scale = _col_tensor(shift), _col_tensor(scale)
         if MODULATE is not None and len(x.shape) == 3:
             mu = ttnn.mean(x, dim=-1, keepdim=True, compute_kernel_config=self.hifi)
             xc = ttnn.subtract(x, mu)
@@ -136,6 +190,15 @@ class _TtBlock:
                 var = ttnn.multiply(ss, 1.0 / xc.shape[-1])
             else:
                 var = ttnn.mean(ttnn.multiply(xc, xc), dim=-1, keepdim=True, compute_kernel_config=self.hifi)
+            if MODULATE_RAW is not None and len(scale.shape) == 3 and len(shift.shape) == 3:
+                # (the broadcasts and 1 + scale formed inside the kernel: no ones multiplies, add or L1 staging)
+                rr = ttnn.rsqrt(ttnn.add(var, self.eps))  # [B, S, 1]
+                y = MODULATE_RAW(xc, rr, scale, shift)
+                if y is not None:
+                    for t in (xc, rr):
+                        ttnn.deallocate(t)
+                    return y
+                ttnn.deallocate(rr)
             ones_r, ones_c = _ones(x.device())
             r = ttnn.multiply(ttnn.rsqrt(ttnn.add(var, self.eps)), ones_r)  # [B, S, 32]
             s = ttnn.multiply(ttnn.add(scale, 1.0), ones_c)  # [B, 32, D]
@@ -152,8 +215,10 @@ class _TtBlock:
         t_sh1, t_sc1, t_g1, t_sh2, t_sc2, t_g2 = self._mod_params(silu_temb, self.txt_mod)
 
         mdt = ttnn.float32 if _precise.ENABLED else ttnn.bfloat16
-        img_m = ttnn.typecast(self._modulate(img, i_sh1, i_sc1), mdt)
-        txt_m = ttnn.typecast(self._modulate(txt, t_sh1, t_sc1), mdt)
+        img_m, txt_m = self._modulate(img, i_sh1, i_sc1), self._modulate(txt, t_sh1, t_sc1)
+        # (a float32 -> float32 typecast is a full copy: only cast when the dtype changes)
+        img_m = img_m if img_m.dtype == mdt else ttnn.typecast(img_m, mdt)
+        txt_m = txt_m if txt_m.dtype == mdt else ttnn.typecast(txt_m, mdt)
         # (the attention's gated residual updates x + g * y inside its call: on the out-projections' output columns
         # before their gathers -- attention.ATTN_SCATTER_RESID)
         img, txt_new = self.attn(
