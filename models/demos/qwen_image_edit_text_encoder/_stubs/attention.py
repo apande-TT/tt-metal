@@ -1223,7 +1223,9 @@ def split_matmul(a, b, transpose_b=False, compute_kernel_config=None, exact=True
     if B_SIDE_CACHE is not None and b_pre is None and b is not None and exact and EXACT_MODE == "guarded":
         ent = B_SIDE_CACHE.get(("b", id(b), transpose_b, limbs))
         if ent is None or ent[0] is not b:
-            ent = (b, split_bf16(b, limbs), _col_norms(b, transpose_b, cache=False))
+            # (with LAZY_B_NORMS the column norms are formed only by a path that reads them: the guarded tail; the
+            # one-product unguarded QK^T never does)
+            ent = (b, split_bf16(b, limbs), None if LAZY_B_NORMS else _col_norms(b, transpose_b, cache=False))
             B_SIDE_CACHE[("b", id(b), transpose_b, limbs)] = ent
         b_pre, keep_b = (ent[1], ent[2]), True
     pa_all = split_bf16(a, limbs)
@@ -1602,6 +1604,10 @@ def _guarded_terms(mm, terms, a, b, transpose_b, b_rep=1, b_norm=None, keep_b=Fa
         ttnn.deallocate(pb0_l1)
     if b_norm is None:
         b_norm = _col_norms(b, transpose_b, cache=False)
+        if keep_b and LAZY_B_NORMS:  # (formed once per cached b: kept with its limbs for the next row chunks)
+            for ck, ent in list(B_SIDE_CACHE.items()):
+                if ck[:3] == ("b", id(b), transpose_b) and ent[0] is b and ent[2] is None:
+                    B_SIDE_CACHE[ck] = (ent[0], ent[1], b_norm)
     if b_rep > 1:  # b's per-entry norms to a's entries (small)
         b_norm = _repeat_entries(b_norm, b_rep)
     y = _guarded(ex, dn, nn, _norm_last(a), b_norm, *first)
@@ -1991,3 +1997,6 @@ NORMS_L1 = False
 # a dict that keeps b's limbs and column norms, its K-repeated lead limb and its K-concatenated trailing limbs from
 # the first chunk for the rest (None = formed per call). Its owner frees it with free_b_side when the chunks are done.
 B_SIDE_CACHE = None
+# split_matmul's cached b side: its column norms formed on first use (not with the limbs), so the unguarded QK^T paths
+# that never read them skip the norm / transpose passes
+LAZY_B_NORMS = False

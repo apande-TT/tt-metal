@@ -635,6 +635,10 @@ class TtQwenImageEditPipeline:
             # (the P @ V tail -- the shared product's two column halves summed, + the lo product, / the row sums -- as one
             # C++ pass reading the halves in place: no slices, two adds and the divide fewer)
             (_dit_precise, "PV_TAIL", _guard_kernel.pv_tail if self.linear_kernel else None),
+            # (the image and text attentions' shared keys: their exact QK^T's keys side formed once per block, its
+            # column norms only if a guarded path reads them)
+            (_dit_attention, "KEY_SIDE_SHARED", True),
+            (_te_attention, "LAZY_B_NORMS", True),
             # (formed directly as 4 by one tt-lang pass, not as 8 + their pairwise sums, and without the negation)
             (_te_attention, "LANE_SPLIT", lanes_ttl.lanes4 if self.lane_split else None),
             # (and the 4 lanes + the lo limb stacked along M: one product per weight, its row blocks summed in one pass)

@@ -72,6 +72,8 @@ OUT_GATHER_COL_MAJOR = True
 ATTN_SCATTER_RESID = True
 # The column-parallel out-projection's input gathered as bf16 when its linear rounds the input to bf16 anyway
 OUT_GATHER_BF16 = False
+# The image and text attentions of one block share the keys' side of their exact QK^T (one B_SIDE_CACHE over both)
+KEY_SIDE_SHARED = False
 # Optional kernel: GATED_RESID(y, b_s, mod, g_col, resid, order) -> addcmul(r_s, g_s, y + b_s) on this chip's column
 # slice with the residual and the gate (a column block of the 2-D modulation vector) read in place, or None. With it
 # the block hands the gates over as column references (gate_cols) -- no gate slices, no gate / residual partitions.
@@ -542,10 +544,27 @@ class TtQwenJointAttention:
             m = _as_tt(attention_mask, d)  # 1 = attend, 0 = masked; [B, 1, 1, S_joint]
             mask_add = ttnn.multiply(ttnn.subtract(m, 1.0), 1e30)
 
-        img = self._out(self._attend(qi, kh, kl, v, mask_add), self.img_out, r_img, g_img)
+        if not (KEY_SIDE_SHARED and _precise.ENABLED and _precise.EXACT_QK):
+            img = self._out(self._attend(qi, kh, kl, v, mask_add), self.img_out, r_img, g_img)
+            if SKIP_TXT_OUT:
+                return img, None
+            txt = self._out(self._attend(qt, kh, kl, v, mask_add), self.txt_out, r_txt, g_txt)
+            return img, txt
+        # (the image and the text queries attend over the same joint keys: the keys' side of the exact QK^T -- limbs,
+        # K-concatenated limbs -- formed by the first attention and reused by the second, freed here)
+        from models.demos.qwen_image_edit_text_encoder._stubs import attention as _te
+
+        prev, _te.B_SIDE_CACHE = _te.B_SIDE_CACHE, {}
+        try:
+            o_img = self._attend(qi, kh, kl, v, mask_add)
+            o_txt = None if SKIP_TXT_OUT else self._attend(qt, kh, kl, v, mask_add)
+        finally:
+            _te.free_b_side(_te.B_SIDE_CACHE)
+            _te.B_SIDE_CACHE = prev
+        img = self._out(o_img, self.img_out, r_img, g_img)
         if SKIP_TXT_OUT:
             return img, None
-        txt = self._out(self._attend(qt, kh, kl, v, mask_add), self.txt_out, r_txt, g_txt)
+        txt = self._out(o_txt, self.txt_out, r_txt, g_txt)
         return img, txt
 
 
