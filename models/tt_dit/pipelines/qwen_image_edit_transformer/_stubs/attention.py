@@ -46,6 +46,8 @@ HEAD_SPLIT = None
 RMS_ROPE = None
 # Optional kernel: MEAN_SQ(x) -> ttnn.mean(ttnn.multiply(x, x), dim=-1, keepdim=True) in one pass (bit-identical), or None
 MEAN_SQ = None
+# Optional kernel: ROW_MAX(s) -> ttnn.max(s, dim=-1, keepdim=True) in one pass (bit-identical), or None
+ROW_MAX = None
 # Optional exact kernel for the joint sequence's [text, image] concat when the text length is off a tile boundary:
 # ROW_CONCAT(a, b) -> concat([a, b], dim=-2), or None (ttnn.concat then).
 ROW_CONCAT = None
@@ -385,6 +387,8 @@ class TtQwenJointAttention:
         mx = None
         if _precise.ENABLED and _precise.QK_ROW_MAX is not None and mask_add is None:
             mx = _precise.QK_ROW_MAX(s)  # (the QK^T kernel's own row maxima)
+        if mx is None and ROW_MAX is not None:
+            mx = ROW_MAX(s)  # (the padding read as -inf in the same pass: no FillPad op; exact)
         if mx is None:
             mx = ttnn.max(s, dim=-1, keepdim=True)
         if (
