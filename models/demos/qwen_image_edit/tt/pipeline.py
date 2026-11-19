@@ -402,6 +402,11 @@ class TtQwenImageEditPipeline:
             "B_REP_FOLD",
             True,
         ), self._hook(
+            # (and the precise RMS norms' + eps, rsqrt and two multiplies after the mean square in one C++ pass)
+            _te_stack,
+            "NORM_MS",
+            _guard_kernel.norm_ms if self.linear_kernel else None,
+        ), self._hook(
             # (and the hand 2D linear configs' odd per-core tile counts rounded to even ones: the LM's 245 row tiles
             # as 32 per core, not 31 -- a prime per_core_M forced 1-row output blocks that re-streamed the weight)
             _te_attention,

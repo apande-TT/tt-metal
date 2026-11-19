@@ -65,6 +65,11 @@ BIAS_RESID_ADD = None
 _BIAS_SEEN = set()
 
 
+# Optional fused kernel for the precise RMS norm after its mean square: NORM_MS(x, ms, w, eps) -> (x * rsqrt(ms +
+# eps)) * w bit-identical (in DRAM), or None for operands it does not take.
+NORM_MS = None
+
+
 class TtRMSNorm:
     def __init__(self, device, torch_module, pair=None):
         """pair: a second norm module whose weight goes on mesh row 1 (row-staged layers)."""
@@ -111,6 +116,10 @@ class TtRMSNorm:
             sq = ttnn.multiply(x32, x32, memory_config=mem)
             ms = ttnn.mean(sq, dim=-1, keepdim=True, compute_kernel_config=self.compute_cfg)
             ttnn.deallocate(sq)
+            out = None if NORM_MS is None else NORM_MS(x32, ms, self._ensure_w32(), self.eps)
+            if out is not None:  # (+ eps, rsqrt and both multiplies in one pass)
+                ttnn.deallocate(ms)
+                return out
             xr = ttnn.multiply(x32, ttnn.rsqrt(ttnn.add(ms, self.eps)), memory_config=mem)
             out = ttnn.multiply(xr, self._ensure_w32(), memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(xr)

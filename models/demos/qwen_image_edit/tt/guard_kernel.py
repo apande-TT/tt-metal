@@ -1498,6 +1498,97 @@ def norm_tail(x, r, s, silu):
     return y
 
 
+def _f32_bits(v):
+    import struct
+
+    return struct.unpack("<I", struct.pack("<f", float(v)))[0]
+
+
+_NM_READER = f"{_DIR}/norm_ms_reader.cpp"
+_NM_COMPUTE = f"{_DIR}/norm_ms_compute.cpp"
+
+
+def norm_ms(x, ms, s, eps):
+    """(x * rsqrt(ms + eps)) * s -- the precise RMS norm after its mean square ms [.., M, 1] -- in one pass (the row
+    factor formed once per tile row with the SFPU add / rsqrt of ttnn.add / ttnn.rsqrt, then the two multiplies):
+    bit-identical, output in DRAM. None for operands it does not take."""
+    r = ms
+    ts = (x, r, s)
+    if any(len(t.shape) < 2 for t in ts):
+        return None
+    if any(t.dtype != ttnn.float32 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() for t in ts):
+        return None
+    px, pr, pss = list(x.padded_shape), list(r.padded_shape), list(s.padded_shape)
+    if len(px) < 2 or len(pr) != len(px) or pr[:-1] != px[:-1] or pr[-1] != TILE or r.shape[-1] != 1:
+        return None
+    if pss[-1] != px[-1] or s.shape[-1] != x.shape[-1] or pss[-2] != TILE or s.shape[-2] != 1:
+        return None
+    for d in pss[:-2]:
+        if d != 1:
+            return None
+    ct = px[-1] // TILE
+    rows = 1
+    for d in px[:-2]:
+        rows *= d
+    rows *= px[-2] // TILE
+    n_tiles = rows * ct
+    y = ttnn.empty(list(x.shape), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=x.device(),
+                   memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    grid = x.device().compute_with_storage_grid_size()
+    work = _cores(grid, n_tiles)
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+
+    def cb(index):
+        return ttnn.CBDescriptor(
+            total_size=2 * _FP32_TILE_BYTES,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.float32, page_size=_FP32_TILE_BYTES)
+            ],
+        )
+
+    rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for c, start, count in work:
+        rd[c.x][c.y] = [x.buffer_address(), r.buffer_address(), s.buffer_address(), count, start, 0, ct, _f32_bits(eps)]
+        cp[c.x][c.y] = [count, start, ct]
+        wr[c.x][c.y] = [y.buffer_address(), count, start]
+    compute_cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
+    )
+    unpack = [ttnn.UnpackToDestMode.Default] * 64
+    for k in (0, 1, 2, 3, 4):
+        unpack[k] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    compute_cfg.unpack_to_dest_mode = unpack
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=_NM_READER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[a for t in ts for a in ttnn.TensorAccessorArgs(t).get_compile_time_args()],
+            runtime_args=rd,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_NM_COMPUTE,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[0],
+            runtime_args=cp,
+            config=compute_cfg,
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=_WRITER,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[_OUT_CB] + ttnn.TensorAccessorArgs(y).get_compile_time_args(),
+            runtime_args=wr,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+    ]
+    ttnn.generic_op([x, r, s, y], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=[cb(0), cb(1), cb(2), cb(3), cb(4), cb(16)]))
+    return y
+
+
 _RR_READER = f"{_DIR}/rms_rope_reader.cpp"
 _RR_COMPUTE = f"{_DIR}/rms_rope_compute.cpp"
 
