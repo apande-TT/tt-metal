@@ -49,7 +49,6 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/circular_buffer.h"
 
-constexpr uint32_t cb_s = 0;     // logits, streamed by the reader
 constexpr uint32_t cb_mask = 1;  // the Wt mask tiles of the current batch (row 0 valid)
 constexpr uint32_t cb_x = 2;     // the row's Wt tiles: x, then e
 constexpr uint32_t cb_mx = 3;    // row max (column 0 valid)
@@ -59,6 +58,19 @@ constexpr uint32_t cb_out = 16;  // probabilities (or with `split` their bf16 hi
 constexpr uint32_t cb_lo = 17;   // split: bf16(p - float32(hi))
 constexpr uint32_t cb_mxb = 26;  // bcast_col(mx) of the current row (float32)
 constexpr uint32_t cb_rcp = 25;  // 1 / bcast_col(den) of the current row (float32)
+constexpr uint32_t cb_tok = 27;  // packer -> unpacker token: the in-place packs into cb_x have landed
+
+// cb_x has one producer, the reader (the packer's push would overwrite the reader's count): the compute kernel
+// rewrites the row's tiles in place (pack_tile<true> at the tile's index; the packer's write pointer stays at
+// the buffer's base, where every row starts as the buffer is exactly Wt tiles) and then pushes a token through
+// cb_tok, which the unpacker waits for before it reads the rewritten tiles.
+inline void packs_landed() {
+    CircularBuffer tok(cb_tok);
+    tok.reserve_back(1);
+    tok.push_back(1);
+    tok.wait_front(1);
+    tok.pop_front(1);
+}
 
 // The accurate fp32 reduce W of compute_kernel_lib::reduce (REDUCE_ROW, SFPU path, WaitUpfront indexing):
 // DST 0 = tile 0, then DST 1 = tile wt folded into DST 0, then the intra-tile row reduce; packed with the
@@ -136,13 +148,12 @@ void kernel_main() {
     constexpr uint32_t neg_inf_bits = 0xFF800000u;       // FillPad value of ttnn.max (-inf)
     constexpr uint32_t zero_bits = 0x00000000u;          // FillPad value of ttnn.sum (0.0)
 
-    CircularBuffer in(cb_s);
     CircularBuffer x(cb_x);
     CircularBuffer mx(cb_mx);
     CircularBuffer den(cb_den);
     CircularBuffer out(cb_out);
 
-    compute_kernel_hw_startup(cb_s, cb_out);
+    compute_kernel_hw_startup(cb_x, cb_out);
     if constexpr (num_pad > 0) {
         CircularBuffer pad(cb_pad);
         pad.wait_front(num_pad);
@@ -151,7 +162,7 @@ void kernel_main() {
     uint32_t mask_key = 0xFFFFFFFF;
     for (uint32_t r = start_row; r < start_row + num_rows; ++r) {
         if constexpr (split) {  // the previous row's limb packs / bf16 unpacks left other formats configured
-            reconfig_data_format(cb_s, cb_s);
+            reconfig_data_format(cb_x, cb_x);
             pack_reconfig_data_format(cb_x);
         }
         const bool bottom = h_mod != 0 && r % Ht == Ht - 1;
@@ -173,16 +184,16 @@ void kernel_main() {
                 mask_key = key;
             }
         }
-        for (uint32_t wt = 0; wt < Wt; ++wt) {
-            in.wait_front(1);
-            x.reserve_back(1);
+        // the reader streams s straight into cb_x; with a mask or padding each tile is rewritten in place
+        for (uint32_t wt = 0; (has_mask || num_pad > 0) && wt < Wt; ++wt) {
+            x.wait_front(wt + 1);
             tile_regs_acquire();
             if constexpr (has_mask) {
                 unary_bcast_init<ckernel::BroadcastType::ROW>(cb_mask);
                 unary_bcast<ckernel::BroadcastType::ROW>(cb_mask, wt, 1);
             }
-            copy_init(cb_s);
-            copy_tile(cb_s, 0, 0);
+            copy_init(cb_x);
+            copy_tile(cb_x, wt, 0);
             if constexpr (has_mask) {
                 add_binary_tile_init();
                 add_binary_tile<ckernel::DstRoundingMode::NearestEven>(0, 1, 0);
@@ -194,10 +205,11 @@ void kernel_main() {
             }
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile(res, cb_x);
+            pack_tile<true>(res, cb_x, wt);
             tile_regs_release();
-            x.push_back(1);
-            in.pop_front(1);
+        }
+        if constexpr (has_mask || num_pad > 0) {
+            packs_landed();
         }
 
         // mx = max over the row's Wt tiles
@@ -223,32 +235,27 @@ void kernel_main() {
         // no padding: two tiles per DEST acquire (DST 0 / 1 and 2 / 3), each init and broadcast once per pair; the
         // same ops per tile
         for (uint32_t wt = 0; num_pad == 0 && Wt % 2 == 0 && wt < Wt; wt += 2) {
-            x.wait_front(2);
             tile_regs_acquire();
             unary_bcast_init<ckernel::BroadcastType::COL>(cb_mx);
             unary_bcast<ckernel::BroadcastType::COL>(cb_mx, 0, 1);
             unary_bcast<ckernel::BroadcastType::COL>(cb_mx, 0, 3);
             copy_init(cb_x);
-            copy_tile(cb_x, 0, 0);
-            copy_tile(cb_x, 1, 2);
+            copy_tile(cb_x, wt, 0);
+            copy_tile(cb_x, wt + 1, 2);
             sub_exp_tile_init();  // exp(x - mx) in one SFPU pass per tile (sub_exp.h)
             sub_exp_tile(0, 1, 0);
             sub_exp_tile(2, 3, 2);
             tile_regs_commit();
-            x.pop_front(2);
-            x.reserve_back(2);
             tile_regs_wait();
-            pack_tile(0, cb_x);
-            pack_tile(2, cb_x);
+            pack_tile<true>(0, cb_x, wt);
+            pack_tile<true>(2, cb_x, wt + 1);
             tile_regs_release();
-            x.push_back(2);
         }
         for (uint32_t wt = 0; !(num_pad == 0 && Wt % 2 == 0) && wt < Wt; ++wt) {
-            x.wait_front(1);
             tile_regs_acquire();
             copy_init(cb_x);  // cb_mxb and cb_x are both float32 unpacked to DEST
             copy_tile(cb_mxb, 0, 1);
-            copy_tile(cb_x, 0, 0);
+            copy_tile(cb_x, wt, 0);
             sub_exp_tile_init();  // exp(x - mx) in one SFPU pass (sub_exp.h)
             sub_exp_tile(0, 1, 0);
             uint32_t res = 0;
@@ -257,13 +264,11 @@ void kernel_main() {
                 res = 2;
             }
             tile_regs_commit();
-            x.pop_front(1);
-            x.reserve_back(1);
             tile_regs_wait();
-            pack_tile(res, cb_x);
+            pack_tile<true>(res, cb_x, wt);
             tile_regs_release();
-            x.push_back(1);
         }
+        packs_landed();
         mx.pop_front(1);
         {
             CircularBuffer mxb(cb_mxb);

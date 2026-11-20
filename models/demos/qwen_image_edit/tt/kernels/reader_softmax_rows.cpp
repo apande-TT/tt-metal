@@ -33,7 +33,7 @@ void kernel_main() {
     constexpr auto s_args = TensorAccessorArgs<8>();
     constexpr auto mask_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
 
-    constexpr uint32_t cb_s = 0;
+    constexpr uint32_t cb_s = 2;  // the compute kernel's row buffer (Wt tiles), filled directly
     constexpr uint32_t cb_mask = 1;
     constexpr uint32_t cb_pad = 5;
     const uint32_t page = get_local_cb_interface(cb_s).fifo_page_size;
