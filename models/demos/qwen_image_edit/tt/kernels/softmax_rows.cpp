@@ -232,26 +232,29 @@ void kernel_main() {
             mxb.push_back(1);
             mxb.wait_front(1);
         }
-        // no padding: two tiles per DEST acquire (DST 0 / 1 and 2 / 3), each init and broadcast once per pair; the
-        // same ops per tile
-        for (uint32_t wt = 0; num_pad == 0 && Wt % 2 == 0 && wt < Wt; wt += 2) {
+        // no padding: G = 3 (or 2) tiles per DEST acquire (DST 0 .. G - 1), all against one copy of the row's
+        // bcast_col(mx) tile (cb_mxb, an exact copy) in DST G, under one copy init; the same ops per tile
+        constexpr uint32_t G = Wt % 3 == 0 ? 3 : 2;
+        constexpr bool grouped = num_pad == 0 && Wt % G == 0;
+        for (uint32_t wt = 0; grouped && wt < Wt; wt += G) {
             tile_regs_acquire();
-            unary_bcast_init<ckernel::BroadcastType::COL>(cb_mx);
-            unary_bcast<ckernel::BroadcastType::COL>(cb_mx, 0, 1);
-            unary_bcast<ckernel::BroadcastType::COL>(cb_mx, 0, 3);
-            copy_init(cb_x);
-            copy_tile(cb_x, wt, 0);
-            copy_tile(cb_x, wt + 1, 2);
+            copy_init(cb_x);  // cb_mxb and cb_x are both float32 unpacked to DEST
+            copy_tile(cb_mxb, 0, G);
+            for (uint32_t g = 0; g < G; ++g) {
+                copy_tile(cb_x, wt + g, g);
+            }
             sub_exp_tile_init();  // exp(x - mx) in one SFPU pass per tile (sub_exp.h)
-            sub_exp_tile(0, 1, 0);
-            sub_exp_tile(2, 3, 2);
+            for (uint32_t g = 0; g < G; ++g) {
+                sub_exp_tile(g, G, g);
+            }
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile<true>(0, cb_x, wt);
-            pack_tile<true>(2, cb_x, wt + 1);
+            for (uint32_t g = 0; g < G; ++g) {
+                pack_tile<true>(g, cb_x, wt + g);
+            }
             tile_regs_release();
         }
-        for (uint32_t wt = 0; !(num_pad == 0 && Wt % 2 == 0) && wt < Wt; ++wt) {
+        for (uint32_t wt = 0; !grouped && wt < Wt; ++wt) {
             tile_regs_acquire();
             copy_init(cb_x);  // cb_mxb and cb_x are both float32 unpacked to DEST
             copy_tile(cb_mxb, 0, 1);
