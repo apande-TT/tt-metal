@@ -5,7 +5,7 @@
 // Reader of the exact-lane batched products (lane_bmm.cpp, exact_qk.cpp). Streams, for this core's work units:
 //   cb 2: the n_diag diagonal 0/1 lane tiles (pattern p, lane r, K tile kt -> tile (p * 8 + r) * Kt + kt), once;
 //   per unit (batch b, row tile mt, output columns [nt0, nt1)):
-//     cb 0: a's row block of both limbs (limb i, K tile kt -> i * Kt + kt);
+//     cb 0: a's row block(s) of both limbs (limb i, row r, K tile kt -> (i * R + r) * Kt + kt);
 //     cb 1: per output column nt, b's column block of both limbs (limb j, K tile kt -> j * Kt + kt),
 //           read as b[nt, kt] tiles when transpose_b (the matmul transposes within the tile).
 
@@ -68,13 +68,14 @@ void kernel_main() {
         const uint32_t nt0 = c * csize;
         const uint32_t nt1 = nt0 + csize < Nt ? nt0 + csize : Nt;
 
-        // row r of the unit: both limbs at (r * 2 + i) * Kt + kt
+        // row r of the unit, limb i at (i * R + r) * Kt + kt (limb-major: each limb's R x Kt block is the row-major in0
+        // block lane_bmm.cpp's matmul_block reads)
         da.reserve_back(R * 2 * Kt);
         for (uint32_t r = 0; r < R; ++r) {
             const uint32_t a_base = (rb + r) * Kt;
             for (uint32_t kt = 0; kt < Kt; ++kt) {
-                noc.async_read(a0, da, page, {.page_id = a_base + kt}, {.offset_bytes = (r * 2 * Kt + kt) * page});
-                noc.async_read(a1, da, page, {.page_id = a_base + kt}, {.offset_bytes = (r * 2 * Kt + Kt + kt) * page});
+                noc.async_read(a0, da, page, {.page_id = a_base + kt}, {.offset_bytes = (r * Kt + kt) * page});
+                noc.async_read(a1, da, page, {.page_id = a_base + kt}, {.offset_bytes = ((R + r) * Kt + kt) * page});
             }
         }
         noc.async_read_barrier();

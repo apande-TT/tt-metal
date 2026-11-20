@@ -67,20 +67,21 @@ void kernel_main() {
             // one lane: its copy is a itself, so each row's three limb products (hi.hi, hi.lo, lo.hi over all K
             // tiles) accumulate straight from the a limbs into that row's float32 DEST tile, every b column shared
             // by the unit's R rows -- no copies, fill or SFPU adds, one matmul init per unit
+            // the R rows as one R x 1 block per (term, K tile): matmul_block unpacks the b tile once for all R rows
+            // (limb i's rows at (i * R + r) * Kt + kt, row stride Kt); each row's DEST tile r still accumulates its
+            // products in the same (term, K tile) order as one matmul_tiles per product
             a.wait_front(R * 2 * Kt);
             pack_reconfig_data_format(cb_out);
-            matmul_init(cb_a, cb_b, transpose_b);
+            matmul_block_init(cb_a, cb_b, transpose_b, 1, R, Kt);
             for (uint32_t nt = nt0; nt < nt1; ++nt) {
                 b.wait_front(2 * Kt);
                 out.reserve_back(R);
                 tile_regs_acquire();
-                for (uint32_t r = 0; r < R; ++r) {
-                    for (uint32_t s = 0; s < 3; ++s) {
-                        const uint32_t i = s == 2 ? 1 : 0;
-                        const uint32_t j = s == 1 ? 1 : 0;
-                        for (uint32_t kt = 0; kt < Kt; ++kt) {
-                            matmul_tiles(cb_a, cb_b, (r * 2 + i) * Kt + kt, j * Kt + kt, r);
-                        }
+                for (uint32_t s = 0; s < 3; ++s) {
+                    const uint32_t i = s == 2 ? 1 : 0;
+                    const uint32_t j = s == 1 ? 1 : 0;
+                    for (uint32_t kt = 0; kt < Kt; ++kt) {
+                        matmul_block(cb_a, cb_b, i * R * Kt + kt, j * Kt + kt, 0, transpose_b, 1, R, Kt);
                     }
                 }
                 tile_regs_commit();
