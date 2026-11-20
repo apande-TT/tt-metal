@@ -57,6 +57,7 @@ constexpr uint32_t cb_den = 4;   // row sum (column 0 valid)
 constexpr uint32_t cb_pad = 5;   // padding masks (1.0 in the padding): right, bottom, corner (those present)
 constexpr uint32_t cb_out = 16;  // probabilities (or with `split` their bf16 hi limb), drained by the writer
 constexpr uint32_t cb_lo = 17;   // split: bf16(p - float32(hi))
+constexpr uint32_t cb_mxb = 26;  // bcast_col(mx) of the current row (float32)
 constexpr uint32_t cb_rcp = 25;  // 1 / bcast_col(den) of the current row (float32)
 
 // The accurate fp32 reduce W of compute_kernel_lib::reduce (REDUCE_ROW, SFPU path, WaitUpfront indexing):
@@ -205,6 +206,20 @@ void kernel_main() {
 
         // e = exp(x - bcast_col(mx)), padding <- 0, each e tile in its x tile's place
         mx.wait_front(1);
+        {
+            // bcast_col(mx) made once per row into cb_mxb (an exact float32 copy), copied per tile below
+            CircularBuffer mxb(cb_mxb);
+            mxb.reserve_back(1);
+            tile_regs_acquire();
+            unary_bcast_init<ckernel::BroadcastType::COL>(cb_mx);
+            unary_bcast<ckernel::BroadcastType::COL>(cb_mx, 0, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_mxb);
+            tile_regs_release();
+            mxb.push_back(1);
+            mxb.wait_front(1);
+        }
         // no padding: two tiles per DEST acquire (DST 0 / 1 and 2 / 3), each init and broadcast once per pair; the
         // same ops per tile
         for (uint32_t wt = 0; num_pad == 0 && Wt % 2 == 0 && wt < Wt; wt += 2) {
@@ -231,9 +246,8 @@ void kernel_main() {
         for (uint32_t wt = 0; !(num_pad == 0 && Wt % 2 == 0) && wt < Wt; ++wt) {
             x.wait_front(1);
             tile_regs_acquire();
-            unary_bcast_init<ckernel::BroadcastType::COL>(cb_mx);
-            unary_bcast<ckernel::BroadcastType::COL>(cb_mx, 0, 1);
-            copy_init(cb_x);
+            copy_init(cb_x);  // cb_mxb and cb_x are both float32 unpacked to DEST
+            copy_tile(cb_mxb, 0, 1);
             copy_tile(cb_x, 0, 0);
             sub_exp_tile_init();  // exp(x - mx) in one SFPU pass (sub_exp.h)
             sub_exp_tile(0, 1, 0);
@@ -251,6 +265,10 @@ void kernel_main() {
             x.push_back(1);
         }
         mx.pop_front(1);
+        {
+            CircularBuffer mxb(cb_mxb);
+            mxb.pop_front(1);
+        }
 
         // den = sum over the row's Wt e tiles
         x.wait_front(Wt);

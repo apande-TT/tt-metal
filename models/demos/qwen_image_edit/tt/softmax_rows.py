@@ -52,7 +52,7 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
     batch = next(b for b in (4, 2, 1) if Wt % b == 0)  # logit tiles per reader barrier
     split = split_mem is not None
     page = 4096  # one float32 tile
-    pages = [(0, 2 * batch), (2, Wt), (3, 1), (4, 1), (25, 1)]  # s stream, x / e row, max, sum, 1 / sum
+    pages = [(0, 2 * batch), (2, Wt), (3, 1), (4, 1), (25, 1), (26, 1)]  # s stream, x / e row, max, sum, 1 / sum, bcast max
     pages += (
         [(17, 2)] if split else [(16, 4)]
     )  # split: lo (hi on 16, both bf16 below); else out (two pairs)
@@ -116,7 +116,7 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
     cfg.fp32_dest_acc_en = True
     cfg.math_approx_mode = False
     modes = [ttnn.UnpackToDestMode.Default] * 32
-    for i in (0, 1, 2, 3, 4, 5, 25):
+    for i in (0, 1, 2, 3, 4, 5, 25, 26):
         modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
     kernels = [
