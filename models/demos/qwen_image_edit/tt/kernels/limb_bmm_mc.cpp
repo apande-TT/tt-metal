@@ -1,0 +1,74 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Compute of the multicast precise limb batched matmul (limb_bmm.fused_limb_bmm_mcast):
+// y = ah @ bh + ah @ bl + al @ bh in float32. Per round this core owns R output tile rows x all Nt columns
+// (R * Nt <= 8: full-sync float32 DEST). Each output tile has ONE DEST accumulator that its three products
+// accumulate into, K tile by K tile, over the whole K (HiFi4); K arrives in chunks of KC tiles:
+//   cb 0 (this core's reader, from DRAM): row j: ah[kk] at (2 * j) * KC + kk, al[kk] at (2 * j + 1) * KC + kk;
+//   cb 1 (multicast by the group's sender): bh[kk, nt] at kk * Nt + nt, bl[kk, nt] at (KC + kk) * Nt + nt.
+// The round's R * Nt tiles are packed once at the end (tile j * Nt + nt).
+
+#include <cstdint>
+
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/eltwise_unary/fill.h"
+#include "api/compute/matmul.h"
+#include "api/compute/pack.h"
+#include "api/compute/reg_api.h"
+#include "api/dataflow/circular_buffer.h"
+
+void kernel_main() {
+    constexpr uint32_t Kt = get_compile_time_arg_val(0);
+    constexpr uint32_t Nt = get_compile_time_arg_val(1);
+    constexpr uint32_t R = get_compile_time_arg_val(2);
+    constexpr uint32_t KC = get_compile_time_arg_val(3);
+    constexpr uint32_t rounds = get_compile_time_arg_val(4);
+
+    constexpr uint32_t cb_a = 0;
+    constexpr uint32_t cb_b = 1;
+    constexpr uint32_t cb_out = 16;
+    CircularBuffer a(cb_a);
+    CircularBuffer b(cb_b);
+    CircularBuffer out(cb_out);
+
+    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_a, cb_b, cb_out);
+
+    for (uint32_t r = 0; r < rounds; ++r) {
+        tile_regs_acquire();
+        fill_tile_init();
+        for (uint32_t d = 0; d < R * Nt; ++d) {
+            fill_tile(d, 0.0f);
+        }
+        matmul_init(cb_a, cb_b, 0);
+        for (uint32_t k0 = 0; k0 < Kt; k0 += KC) {
+            a.wait_front(2 * R * KC);
+            b.wait_front(2 * KC * Nt);
+            for (uint32_t j = 0; j < R; ++j) {
+                const uint32_t ah = 2 * j * KC;
+                const uint32_t al = ah + KC;
+                for (uint32_t nt = 0; nt < Nt; ++nt) {
+                    const uint32_t d = j * Nt + nt;
+                    for (uint32_t kk = 0; kk < KC; ++kk) {
+                        const uint32_t bh = kk * Nt + nt;
+                        matmul_tiles(cb_a, cb_b, ah + kk, bh, d);             // ah @ bh
+                        matmul_tiles(cb_a, cb_b, ah + kk, KC * Nt + bh, d);   // ah @ bl
+                        matmul_tiles(cb_a, cb_b, al + kk, bh, d);             // al @ bh
+                    }
+                }
+            }
+            a.pop_front(2 * R * KC);
+            b.pop_front(2 * KC * Nt);
+        }
+        tile_regs_commit();
+        out.reserve_back(R * Nt);
+        tile_regs_wait();
+        for (uint32_t d = 0; d < R * Nt; ++d) {
+            pack_tile(d, cb_out);
+        }
+        tile_regs_release();
+        out.push_back(R * Nt);
+    }
+}

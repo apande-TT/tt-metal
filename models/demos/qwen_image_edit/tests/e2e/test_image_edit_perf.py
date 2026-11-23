@@ -58,7 +58,7 @@ _TRACE_REGION = resolve_trace_region(DEVICE_PARAMS["trace_region_size"])
 
 
 def _open_perf_mesh():
-    """Open exactly as the demo does (mesh.open_mesh: FABRIC_1D_RING + MeshShape), at the resolved shape."""
+    """Open exactly as the demo does (mesh.open_mesh: FABRIC_1D + MeshShape), at the resolved shape."""
     params = {}
     if _PERF_TRACE:
         params["trace_region_size"] = _TRACE_REGION

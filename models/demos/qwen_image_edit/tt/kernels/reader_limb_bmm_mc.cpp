@@ -1,0 +1,94 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Receiver reader of the multicast precise limb batched matmul (limb_bmm_mc.cpp). Round r (first_round + i) of
+// this core: batch bt = r / rpb, output tile rows [r0, r0 + R) with r0 = ((r % rpb) * C + core_index) * R.
+// Per K chunk (KC tiles) it reads this core's rows of both a limbs from DRAM into cb 0 (row j: ah[kk] at
+// (2 * j) * KC + kk, al[kk] at (2 * j + 1) * KC + kk), then takes the chunk of both b limbs that the group's
+// sender multicasts into cb 1 (credit protocol of reader_limb_linear.cpp: one credit counter per cb 1 slot).
+
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/noc_semaphore.h"
+#include "api/tensor/noc_traits.h"
+#include "hostdevcommon/common_values.hpp"
+
+void kernel_main() {
+    const uint32_t ah_addr = get_arg_val<uint32_t>(0);
+    const uint32_t al_addr = get_arg_val<uint32_t>(1);
+    const uint32_t first_round = get_arg_val<uint32_t>(2);
+    const uint32_t core_index = get_arg_val<uint32_t>(3);
+    const uint32_t sender_x = get_arg_val<uint32_t>(4);
+    const uint32_t sender_y = get_arg_val<uint32_t>(5);
+
+    constexpr uint32_t Mt = get_compile_time_arg_val(0);
+    constexpr uint32_t Kt = get_compile_time_arg_val(1);
+    constexpr uint32_t Nt = get_compile_time_arg_val(2);
+    constexpr uint32_t R = get_compile_time_arg_val(3);
+    constexpr uint32_t KC = get_compile_time_arg_val(4);
+    constexpr uint32_t rounds = get_compile_time_arg_val(5);
+    constexpr uint32_t rpb = get_compile_time_arg_val(6);  // rounds per batch item
+    constexpr uint32_t C = get_compile_time_arg_val(7);    // cores per group
+    constexpr auto ah_args = TensorAccessorArgs<8>();
+    constexpr auto al_args = TensorAccessorArgs<ah_args.next_compile_time_args_offset()>();
+    constexpr uint32_t sem_base = al_args.next_compile_time_args_offset();
+    constexpr uint32_t credit0_id = get_compile_time_arg_val(sem_base);
+    constexpr uint32_t credit1_id = get_compile_time_arg_val(sem_base + 1);
+    constexpr uint32_t credit2_id = get_compile_time_arg_val(sem_base + 2);
+    constexpr uint32_t receiver_sem_id = get_compile_time_arg_val(sem_base + 3);
+
+    constexpr uint32_t cb_a = 0;
+    constexpr uint32_t cb_b = 1;
+    const uint32_t page = get_local_cb_interface(cb_a).fifo_page_size;
+    const auto ah = TensorAccessor(ah_args, ah_addr);
+    const auto al = TensorAccessor(al_args, al_addr);
+
+    Noc noc;
+    DataflowBuffer da(cb_a);
+    DataflowBuffer db(cb_b);
+    Semaphore<> receiver_sem(receiver_sem_id);
+    const uint32_t credit_ids[3] = {credit0_id, credit1_id, credit2_id};
+
+    constexpr uint32_t slots = 3;  // cb 1 holds three chunks
+    constexpr uint32_t chunk = 2 * KC * Nt;
+    constexpr uint32_t cpr = Kt / KC;  // chunks per round
+    constexpr uint32_t total = rounds * cpr;
+    uint32_t granted = 0;
+    uint32_t got = 0;
+    auto grant = [&]() {
+        while (granted < total && granted < got + slots) {
+            db.reserve_back((granted - got + 1) * chunk);
+            Semaphore<>(credit_ids[granted % slots]).up(noc, sender_x, sender_y, 1);
+            ++granted;
+        }
+    };
+    grant();
+    for (uint32_t i = 0; i < rounds; ++i) {
+        const uint32_t r = first_round + i;
+        const uint32_t bt = r / rpb;
+        const uint32_t r0 = ((r % rpb) * C + core_index) * R;
+        for (uint32_t c = 0; c < cpr; ++c) {
+            const uint32_t k0 = c * KC;
+            da.reserve_back(2 * R * KC);
+            for (uint32_t j = 0; j < R; ++j) {
+                const uint32_t base = (bt * Mt + r0 + j) * Kt + k0;
+                for (uint32_t kk = 0; kk < KC; ++kk) {
+                    noc.async_read(ah, da, page, {.page_id = base + kk}, {.offset_bytes = (2 * j * KC + kk) * page});
+                    noc.async_read(
+                        al, da, page, {.page_id = base + kk}, {.offset_bytes = ((2 * j + 1) * KC + kk) * page});
+                }
+            }
+            noc.async_read_barrier();
+            da.push_back(2 * R * KC);
+
+            receiver_sem.wait_min(got + 1);  // the sender has delivered chunk `got`
+            db.push_back(chunk);
+            ++got;
+            grant();
+        }
+    }
+    // the sender's last count has landed: leave the semaphore at 0 for the next program on this core
+    receiver_sem.set(0);
+}

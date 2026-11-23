@@ -152,3 +152,170 @@ def fused_limb_bmm(ah, al, bh, bl, mem, k_tiles=None):
     ]
     ttnn.generic_op(list(ts) + [out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return out
+
+
+# fused_limb_bmm_mcast: b tiles per multicast chunk (both limbs) at most this many
+MCAST_CHUNK_TILES = 40
+# at most this many rounds per core (the group sender's own outputs wait in cb 16 until its multicasts are done)
+_MCAST_MAX_ROUNDS = 4
+
+
+def _mcast_plan(batch, m_t, n_t, grid):
+    """(R, gw, gh, groups, rounds per group) for fused_limb_bmm_mcast, or None. A round = one batch item's b streamed
+    once to a gw x gh group, each of its C = gw * gh cores forming R output rows x all n_t columns (R * n_t <= 8, the
+    full-sync float32 DEST). Fewest rounds per group first (the compute), then the largest groups (fewest b reads)."""
+    R = 8 // n_t if n_t <= 8 else 0
+    while R > 1 and m_t % R:
+        R -= 1
+    if R < 1:
+        return None
+    units = m_t // R  # row blocks per batch item
+    best = None
+    for gw in range(1, grid.x + 1):
+        for gh in range(1, grid.y + 1):
+            c = gw * gh
+            if c < 2 or units % c:
+                continue
+            total = batch * (units // c)
+            max_groups = (grid.x // gw) * (grid.y // gh)
+            groups = max(g for g in range(1, min(max_groups, total) + 1) if total % g == 0)
+            rpg = total // groups
+            if rpg > _MCAST_MAX_ROUNDS:
+                continue
+            key = (rpg, -c)
+            if best is None or key < best[0]:
+                best = (key, (R, gw, gh, groups, rpg))
+    return None if best is None else best[1]
+
+
+def fused_limb_bmm_mcast(ah, al, bh, bl, mem):
+    """(ah @ bh + ah @ bl) + al @ bh in float32 [..., M, N] for operands whose K is too long for fused_limb_bmm: one
+    C++ program in which every core forms R output rows x all N columns, all three products in one float32 DEST
+    accumulator per output tile over the whole K (the sum order of a single accumulator, as fused_limb_bmm's KC
+    variant), a's rows streamed from DRAM once in K chunks, and b streamed from DRAM ONCE per group of cores
+    sharing a batch item and multicast to all of them (the group's first core sends, loopback), instead of every
+    core re-reading all of b. None when the operands do not fit it."""
+    ts = (ah, al, bh, bl)
+    if any(t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() for t in ts):
+        return None
+    a_s, b_s = [int(v) for v in ah.padded_shape], [int(v) for v in bh.padded_shape]
+    if [int(v) for v in al.padded_shape] != a_s or [int(v) for v in bl.padded_shape] != b_s:
+        return None
+    if len(a_s) < 3 or a_s[:-2] != b_s[:-2] or a_s[-1] != b_s[-2]:
+        return None
+    m_t, k_t, n_t = a_s[-2] // _TILE, a_s[-1] // _TILE, b_s[-1] // _TILE
+    batch = math.prod(a_s[:-2])
+    device = ah.device()
+    grid = device.compute_with_storage_grid_size()
+    plan = _mcast_plan(batch, m_t, n_t, grid)
+    if plan is None:
+        return None
+    R, gw, gh, groups, rpg = plan
+    C = gw * gh
+    rpb = (m_t // R) // C  # rounds per batch item
+    kc = max(d for d in range(1, k_t + 1) if k_t % d == 0 and 2 * d * n_t <= MCAST_CHUNK_TILES) if n_t <= MCAST_CHUNK_TILES // 2 else 0
+    if kc == 0:
+        return None
+    chunk = 2 * kc * n_t
+    if (2 * 2 * R * kc + 2 * 3 * chunk) * 2048 + rpg * R * n_t * 4096 > 900 * 1024:
+        return None
+
+    out_shape = list(ah.shape)[:-1] + [int(bh.shape[-1])]
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape), ttnn.float32, ttnn.TILE_LAYOUT, device, mem)
+
+    nx = grid.x // gw
+    rects = []  # (rect CoreRange, sender CoreCoord) per group
+    for g in range(groups):
+        x0, y0 = (g % nx) * gw, (g // nx) * gh
+        rects.append(ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x0 + gw - 1, y0 + gh - 1)))
+    all_cores = ttnn.CoreRangeSet(rects)
+    sender_cores = ttnn.CoreRangeSet([ttnn.CoreRange(r.start, r.start) for r in rects])
+    others = []
+    for r in rects:
+        if gh > 1:
+            others.append(ttnn.CoreRange(ttnn.CoreCoord(r.start.x, r.start.y + 1), r.end))
+        if gw > 1:
+            others.append(ttnn.CoreRange(ttnn.CoreCoord(r.start.x + 1, r.start.y), ttnn.CoreCoord(r.end.x, r.start.y)))
+    other_cores = ttnn.CoreRangeSet(others)
+
+    def _cb(index, dtype, page, n):
+        return ttnn.CBDescriptor(
+            total_size=n * page,
+            core_ranges=all_cores,  # one layout on every core: the multicast lands at the sender's cb 1 address
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)],
+        )
+
+    cbs = [
+        _cb(0, ttnn.bfloat16, 2048, 2 * 2 * R * kc),  # a chunks, double-buffered
+        _cb(1, ttnn.bfloat16, 2048, 3 * chunk),  # three b chunk slots (multicast destination)
+        _cb(2, ttnn.bfloat16, 2048, 3 * chunk),  # the sender's three staging slots
+        _cb(16, ttnn.float32, 4096, rpg * R * n_t),
+    ]
+    # 0..2: per-slot b credits (receivers -> sender); 3: delivered-chunk count; 4: the sender's count staging
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_cores, initial_value=0) for i in range(5)]
+    rd_rt, wr_s, wr_o = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for g, rect in enumerate(rects):
+        sender_phys = device.worker_core_from_logical_core(rect.start)
+        start = device.worker_core_from_logical_core(rect.start)
+        end = device.worker_core_from_logical_core(rect.end)
+        for y in range(rect.start.y, rect.end.y + 1):
+            for x in range(rect.start.x, rect.end.x + 1):
+                ci = (y - rect.start.y) * gw + (x - rect.start.x)
+                rd_rt[x][y] = [ah.buffer_address(), al.buffer_address(), g * rpg, ci, sender_phys.x, sender_phys.y]
+                # NOC 1 (the writer's): the multicast runs from the rectangle's far corner to its near one
+                wr = wr_s if ci == 0 else wr_o
+                wr[x][y] = [out.buffer_address(), g * rpg, ci, bh.buffer_address(), bl.buffer_address()] + [
+                    end.x,
+                    end.y,
+                    start.x,
+                    start.y,
+                ]
+
+    ct = [m_t, k_t, n_t, R, kc, rpg, rpb, C]
+    sem_ids = [0, 1, 2, 3, 4]
+    rd_ct = ct + list(ttnn.TensorAccessorArgs(ah).get_compile_time_args())
+    rd_ct += list(ttnn.TensorAccessorArgs(al).get_compile_time_args()) + sem_ids
+    acc_w = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    acc_w += list(ttnn.TensorAccessorArgs(bh).get_compile_time_args())
+    acc_w += list(ttnn.TensorAccessorArgs(bl).get_compile_time_args())
+
+    cfg = ttnn.ComputeConfigDescriptor()
+    cfg.math_fidelity = ttnn.MathFidelity.HiFi4
+    cfg.fp32_dest_acc_en = True
+    cfg.math_approx_mode = False
+    cfg.dst_full_sync_en = True
+    cfg.unpack_to_dest_mode = [ttnn.UnpackToDestMode.Default] * 32
+
+    def _writer(cores, is_sender, wr_rt):
+        return ttnn.KernelDescriptor(
+            kernel_source=os.path.join(_KERNELS, "writer_limb_bmm_mc.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=ct + [int(is_sender)] + acc_w + sem_ids,
+            runtime_args=wr_rt,
+            config=ttnn.WriterConfigDescriptor(),
+        )
+
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=os.path.join(_KERNELS, "reader_limb_bmm_mc.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=all_cores,
+            compile_time_args=rd_ct,
+            runtime_args=rd_rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        _writer(sender_cores, True, wr_s),
+        ttnn.KernelDescriptor(
+            kernel_source=os.path.join(_KERNELS, "limb_bmm_mc.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=all_cores,
+            compile_time_args=[k_t, n_t, R, kc, rpg],
+            runtime_args=ttnn.RuntimeArgs(),
+            config=cfg,
+        ),
+    ]
+    if others:
+        kernels.insert(2, _writer(other_cores, False, wr_o))
+    ttnn.generic_op(list(ts) + [out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
+    return out

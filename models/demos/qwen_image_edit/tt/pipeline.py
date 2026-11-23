@@ -53,7 +53,7 @@ from models.demos.qwen_image_edit.tt.exact_qk import fused_exact_qk
 from models.demos.qwen_image_edit.tt.inputs import EditConfig, EncodedInputs, encode_inputs
 from models.demos.qwen_image_edit.tt.joint_heads import fused_joint_heads
 from models.demos.qwen_image_edit.tt.lane_bmm import fused_lane_bmm
-from models.demos.qwen_image_edit.tt.limb_bmm import fused_limb_bmm
+from models.demos.qwen_image_edit.tt.limb_bmm import fused_limb_bmm, fused_limb_bmm_mcast
 from models.demos.qwen_image_edit.tt.limb_linear import fused_limb_linear
 from models.demos.qwen_image_edit.tt.limb_split import fused_gelu_split_bf16, fused_split_bf16, fused_split_merge_heads
 from models.demos.qwen_image_edit.tt.ln_rows import fused_ln_modulate
@@ -187,6 +187,9 @@ def _exact_qk(pa, pb, lanes_per_pattern):
 # the three limb products as stock batched matmuls on ttnn's 2-D multicast layout with a wide K block (_mcast_limb_bmm)
 # instead of the default config's in0_block_w = 1 (one multicast round per K tile)
 MCAST_LIMB_BMM = True
+# before that, one C++ program (limb_bmm.fused_limb_bmm_mcast): a read once, b multicast once per group of cores
+# sharing a batch item, all three products in one float32 DEST accumulator per output tile
+FUSED_LIMB_BMM_MCAST = True
 # with a narrow N (the attention's P @ V, D = 128: 4 of the 8 grid columns) ah @ bh and ah @ bl as one product against
 # [bh | bl]: twice the grid columns and one read of ah
 MCAST_LIMB_BMM_PAIR_N = True
@@ -276,6 +279,8 @@ def _mcast_limb_bmm(ah, al, bh, bl):
 def _limb_matmul(ah, al, bh, bl):
     """_precise.MATMUL_FN: fused_limb_bmm, else (MCAST_LIMB_BMM) _mcast_limb_bmm, else None (the stub's ttnn ops)."""
     y = fused_limb_bmm(ah, al, bh, bl, ttnn.DRAM_MEMORY_CONFIG)
+    if y is None and FUSED_LIMB_BMM_MCAST:
+        y = fused_limb_bmm_mcast(ah, al, bh, bl, ttnn.DRAM_MEMORY_CONFIG)
     if y is None and MCAST_LIMB_BMM:
         y = _mcast_limb_bmm(ah, al, bh, bl)
     return y
