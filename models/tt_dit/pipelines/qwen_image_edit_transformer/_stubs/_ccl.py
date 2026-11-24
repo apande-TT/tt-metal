@@ -162,6 +162,9 @@ A2A_RECV_L1_BYTES = 0
 # optional replacement for the all_to_all itself (DRAM-received case): a callable (y4, n, cluster_axis) -> the same
 # [n * lead0, ...] tensor, or None to fall back to ttnn.experimental.all_to_all_async_generic
 A2A_FN = None
+# optional replacement for the whole all_to_all + local block sum (DRAM-received case): a callable (y4, n, cluster_axis)
+# -> this device's summed [1, ...] slice along dim 2 (e.g. a ring reduce_scatter), or None to use the all_to_all
+A2A_RS_FN = None
 
 
 # optional replacement for the all_to_all reduce's local sum of its n source blocks: a callable
@@ -266,7 +269,9 @@ def _a2a_sum(y, ax, n, bias=None, gated=None):
     for v in shape:
         nbytes *= v
     recv_l1 = 0 < nbytes <= A2A_RECV_L1_BYTES
-    g = A2A_FN(y4, n, ax) if A2A_FN is not None and d == 2 and not recv_l1 else None
+    g = A2A_RS_FN(y4, n, ax) if A2A_RS_FN is not None and d == 2 and not recv_l1 else None
+    nsum = 1 if g is not None else n  # source blocks left to sum locally (1: already reduced)
+    g = g if g is not None else A2A_FN(y4, n, ax) if A2A_FN is not None and d == 2 and not recv_l1 else None
     g = (
         g
         if g is not None
@@ -280,7 +285,7 @@ def _a2a_sum(y, ax, n, bias=None, gated=None):
         )
     )
     part = list(g.shape)
-    part[0] //= n
+    part[0] //= nsum
     gated_done = False
     kw = {"memory_config": ttnn.L1_MEMORY_CONFIG} if A2A_SUM_L1 else {}
     out = None
@@ -291,17 +296,17 @@ def _a2a_sum(y, ax, n, bias=None, gated=None):
     residual = gated.residual.t if local else gated.residual if gated is not None else None
     if gated is not None and A2A_GATED_SUM_FN is not None:
         mem = ttnn.DRAM_MEMORY_CONFIG if keep else kw.get("memory_config", ttnn.DRAM_MEMORY_CONFIG)
-        out = A2A_GATED_SUM_FN(g, n, part, mem, bias, gated.gate, residual, d, ax)
+        out = A2A_GATED_SUM_FN(g, nsum, part, mem, bias, gated.gate, residual, d, ax)
     if out is not None:  # the sum, bias and gated residual update in one pass
         ttnn.deallocate(g)
         gated_done = True
     elif bias is not None:
-        out = A2A_SUM_BIAS_FN(g, n, part, kw.get("memory_config", ttnn.DRAM_MEMORY_CONFIG), bias)
+        out = A2A_SUM_BIAS_FN(g, nsum, part, kw.get("memory_config", ttnn.DRAM_MEMORY_CONFIG), bias)
     elif A2A_SUM_FN is not None:
-        out = A2A_SUM_FN(g, n, part, kw.get("memory_config", ttnn.DRAM_MEMORY_CONFIG))
+        out = A2A_SUM_FN(g, nsum, part, kw.get("memory_config", ttnn.DRAM_MEMORY_CONFIG))
     else:
         out = None
-        for i in range(n):
+        for i in range(nsum):
             p = ttnn.slice(g, [i * part[0], 0, 0, 0], [(i + 1) * part[0]] + part[1:], **kw)
             out = p if out is None else ttnn.add(out, p, **kw)
     if not gated_done:
