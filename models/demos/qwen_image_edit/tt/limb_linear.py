@@ -195,7 +195,9 @@ def fused_limb_linear(
         start = device.worker_core_from_logical_core(ttnn.CoreCoord(x0, 0))
         end = device.worker_core_from_logical_core(ttnn.CoreCoord(x0 + gw - 1, rect_rows - 1))
         for si, sender in enumerate(sg):
-            sd_rt[si][sender.x][sender.y] = [w.buffer_address(), start.x, start.y, end.x, end.y, g * n_g]
+            # odd senders multicast on NOC 1, whose rectangle runs from the other corner
+            a_, b_ = (end, start) if si % 2 else (start, end)
+            sd_rt[si][sender.x][sender.y] = [w.buffer_address(), a_.x, a_.y, b_.x, b_.y, g * n_g]
 
     cfg = ttnn.ComputeConfigDescriptor()
     cfg.math_fidelity = fidelity
@@ -217,8 +219,10 @@ def fused_limb_linear(
             core_ranges=sender_cores_s[si],
             compile_time_args=sd_ct + list(sem_ids[si]) + [si, n_send],
             runtime_args=sd_rt[si],
-            # NOC 0: the multicast rectangle runs from its (start) to its (end) corner
-            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+            # even senders on NOC 0, odd ones on NOC 1 (the two weight streams' DRAM reads and multicasts on both NOCs)
+            config=ttnn.DataMovementConfigDescriptor(
+                processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1 if si % 2 else ttnn.NOC.NOC_0
+            ),
         )
         for si in range(n_send)
     ]
