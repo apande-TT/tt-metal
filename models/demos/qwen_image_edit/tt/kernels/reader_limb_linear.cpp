@@ -36,6 +36,8 @@ void kernel_main() {
     constexpr uint32_t receiver_sem_id = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 1);
     constexpr uint32_t slot1_sem_id = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 2);
     constexpr uint32_t slot2_sem_id = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 3);
+    // the lo limb is known zero: only hi is read (its half of cb 0 is left as is; the compute skips its product)
+    constexpr bool hi_only = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 4) != 0;
 
     constexpr uint32_t cb_a = 0;
     constexpr uint32_t cb_w = 1;
@@ -75,8 +77,14 @@ void kernel_main() {
             for (uint32_t kt = 0; kt < Kt; ++kt) {
                 const uint32_t id = (row0 + r) * Kt + kt;
                 noc.async_read(hi, da, page, {.page_id = id}, {.offset_bytes = (r * Kt + kt) * page});
-                noc.async_read(
-                    lo, da, page, {.page_id = id + lo_off, .offset_bytes = lo_byte}, {.offset_bytes = ((mb + r) * Kt + kt) * page});
+                if constexpr (!hi_only) {
+                    noc.async_read(
+                        lo,
+                        da,
+                        page,
+                        {.page_id = id + lo_off, .offset_bytes = lo_byte},
+                        {.offset_bytes = ((mb + r) * Kt + kt) * page});
+                }
             }
         }
         noc.async_read_barrier();

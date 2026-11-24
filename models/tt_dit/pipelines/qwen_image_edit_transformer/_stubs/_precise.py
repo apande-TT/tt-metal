@@ -63,6 +63,9 @@ LIMB_LINEAR_FN = None
 # LIMB_LINEAR_FN that also adds a float32 bias in the same pass: (hi, lo, w, bias_rows [32, N]) -> (hi@w + lo@w) + bias,
 # or None when it cannot (the caller then adds the bias separately); None: the bias is always a separate add
 LIMB_LINEAR_BIAS_FN = None
+# ids of persistent lo limbs known to be all zero (e.g. encoder_stack.GATHER_HI_ONLY's): a fused limb linear may skip
+# reading them and their product (hi @ w + 0 is hi @ w exactly)
+ZERO_LO = set()
 # the exact QK^T's q / k limbs split straight into L1 for EXACT_QK_FN (its reader re-reads k's rows per q row block);
 # False: in the input's memory (DRAM)
 EXACT_QK_LIMBS_L1 = False

@@ -182,6 +182,7 @@ class _TtBlock:
                     device=self.device,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
+                _precise.ZERO_LO.add(id(_ZERO_LO[key]))
             parts = (hi_full, _ZERO_LO[key])
         elif GATHER_PACKED:
             # stacked [2, ...] limbs gather along the slice dim one further in; paired ones are laid out like x

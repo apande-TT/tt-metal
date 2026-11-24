@@ -56,8 +56,11 @@ def fused_limb_linear(
     heads_out: (q, k, v, row_off) -- head-major float32 [B, H, J, D] tensors and this projection's first joint row: the
     output's [q | k | v] column blocks (N = 3 H D) are written there (rows from row_off) and q is returned. full_dest:
     DEST in full-sync mode (8 float32 tiles): output blocks twice as wide, fewer weight chunks per K pass."""
+    from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _precise
+
     packed = lo is None
     paired = packed and hi.dtype == ttnn.float32
+    hi_only = not packed and id(lo) in _precise.ZERO_LO  # lo known zero: hi @ w only (not read, no product)
     if packed:
         lo = hi
     if w.dtype != ttnn.bfloat16 or (not paired and (hi.dtype != ttnn.bfloat16 or lo.dtype != ttnn.bfloat16)):
@@ -80,6 +83,7 @@ def fused_limb_linear(
     device = hi.device()
     grid = device.compute_with_storage_grid_size()
     cols = grid.x
+
     # column groups: a wide output (K < N) splits its columns over the grid columns, each grid column taking its
     # own slice of the weight from its own sender, so a core's work (and the weight it is sent) shrinks with N;
     # a long-K one (K >= N) is one group, every core taking whole output rows
@@ -189,7 +193,7 @@ def fused_limb_linear(
             kernel_source=os.path.join(_KERNELS, "reader_limb_linear.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=compute_cores,
-            compile_time_args=rd_ct + [0, 1, 2, 3],
+            compile_time_args=rd_ct + [0, 1, 2, 3, int(hi_only)],
             runtime_args=rd_rt,
             config=ttnn.ReaderConfigDescriptor(),
         ),
@@ -223,7 +227,7 @@ def fused_limb_linear(
             kernel_source=os.path.join(_KERNELS, "limb_linear.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=compute_cores,
-            compile_time_args=[k_t, n_g, mb, nb, kc, units, int(bias_rows is not None)],
+            compile_time_args=[k_t, n_g, mb, nb, kc, units, int(bias_rows is not None), int(hi_only)],
             runtime_args=ttnn.RuntimeArgs(),
             config=cfg,
         ),

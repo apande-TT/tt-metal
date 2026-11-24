@@ -31,6 +31,7 @@ void kernel_main() {
     constexpr uint32_t kc = get_compile_time_arg_val(4);
     constexpr uint32_t units = get_compile_time_arg_val(5);
     constexpr bool has_bias = get_compile_time_arg_val(6) != 0;
+    constexpr bool hi_only = get_compile_time_arg_val(7) != 0;  // lo is known zero: hi @ w only (hi @ w + 0 exactly)
 
     constexpr uint32_t cb_a = 0;
     constexpr uint32_t cb_w = 1;
@@ -55,15 +56,19 @@ void kernel_main() {
                     for (uint32_t r = 0; r < mb; ++r) {
                         for (uint32_t c = 0; c < nb; ++c) {
                             matmul_tiles(cb_a, cb_w, r * Kt + kt, kk * nb + c, r * nb + c);
-                            matmul_tiles(cb_a, cb_w, (mb + r) * Kt + kt, kk * nb + c, lo_dst + r * nb + c);
+                            if constexpr (!hi_only) {
+                                matmul_tiles(cb_a, cb_w, (mb + r) * Kt + kt, kk * nb + c, lo_dst + r * nb + c);
+                            }
                         }
                     }
                 }
                 w.pop_front(kc * nb);
             }
-            add_binary_tile_init();
-            for (uint32_t i = 0; i < mb * nb; ++i) {
-                add_binary_tile<ckernel::DstRoundingMode::NearestEven>(i, lo_dst + i, i);
+            if constexpr (!hi_only) {
+                add_binary_tile_init();
+                for (uint32_t i = 0; i < mb * nb; ++i) {
+                    add_binary_tile<ckernel::DstRoundingMode::NearestEven>(i, lo_dst + i, i);
+                }
             }
             if constexpr (has_bias) {
                 bias.wait_front(nb);
