@@ -24,6 +24,10 @@ _TILE = 32
 _DEST_TILES = 4
 # L1 bytes per core for the resident rows of both limbs (460 KB: K up to 3680, the text encoder's 3584)
 _ROWS_L1_BYTES = 460 * 1024
+# a row count whose work units split evenly over only part of the grid (e.g. 256 row tiles: 4 of 7 grid rows) runs on
+# every compute row instead, the last round's surplus cores computing a padding unit that is not written (False: the
+# largest evenly dividing rectangle)
+PAD_UNITS = False
 
 
 def _largest_divisor(n, cap):
@@ -108,8 +112,11 @@ def fused_limb_linear(
     rect_rows = _rect_rows(gw)
     if rect_rows == 0:
         return None
+    total_units = rows // mb  # work units (mb row tiles each) of every group
+    if PAD_UNITS and -(-total_units // ((grid.y - 1) * gw)) < total_units // (rect_rows * gw):  # fewer rounds
+        rect_rows = grid.y - 1
     n_cores = rect_rows * gw  # per group
-    units = rows // mb // n_cores
+    units = -(-(rows // mb) // n_cores)  # rounds (the last may be part padding)
 
     out_shape = list(hi.shape)[1 if packed and not paired else 0 : -1] + [int(w.shape[-1])]
     heads_rt = [0] * 8
@@ -193,7 +200,7 @@ def fused_limb_linear(
             kernel_source=os.path.join(_KERNELS, "reader_limb_linear.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=compute_cores,
-            compile_time_args=rd_ct + [0, 1, 2, 3, int(hi_only)],
+            compile_time_args=rd_ct + [0, 1, 2, 3, int(hi_only), total_units],
             runtime_args=rd_rt,
             config=ttnn.ReaderConfigDescriptor(),
         ),
@@ -210,7 +217,8 @@ def fused_limb_linear(
                 a
                 for t in (heads_out[:3] if heads_out is not None else (out,) * 3)
                 for a in ttnn.TensorAccessorArgs(t).get_compile_time_args()
-            ],
+            ]
+            + [total_units],
             runtime_args=wr_rt,
             config=ttnn.WriterConfigDescriptor(),
         ),

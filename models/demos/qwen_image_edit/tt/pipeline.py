@@ -481,6 +481,9 @@ class QwenImageEditTT:
         # every one as whole output rows per core from one weight stream: the wide ones' (K < N: attention out, FF
         # down) per-grid-column groups measured 2x slower for the same work (512 x 1536 x 3072: 8.5 vs FF up's 4.1 ms)
         # in up to 256 KB weight chunks: a quarter of the sender / receivers handshakes of 64 KB ones
+        from models.demos.qwen_image_edit.tt import limb_linear as _limb_linear
+
+        _limb_linear.PAD_UNITS = True  # every compute grid row, the last round's surplus cores on padding units
         _tr_precise.LIMB_LINEAR_FN = lambda hi, lo, w: fused_limb_linear(
             hi, lo, w, ttnn.DRAM_MEMORY_CONFIG, wide_groups=False, chunk_tiles=128, full_dest=True
         )

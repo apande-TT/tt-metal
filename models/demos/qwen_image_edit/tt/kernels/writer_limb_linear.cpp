@@ -33,6 +33,8 @@ void kernel_main() {
     constexpr auto q_args = TensorAccessorArgs<b_args.next_compile_time_args_offset() + 1>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
+    // real work units (a padding unit past them is computed but not written)
+    constexpr uint32_t total_units = get_compile_time_arg_val(v_args.next_compile_time_args_offset());
 
     constexpr uint32_t cb_out = 16;
     const uint32_t page = get_local_cb_interface(cb_out).fifo_page_size;
@@ -62,7 +64,7 @@ void kernel_main() {
                 dbias.push_back(nb);
             }
             dout.wait_front(mb * nb);
-            for (uint32_t r = 0; r < mb; ++r) {
+            for (uint32_t r = 0; r < (first_unit + i * unit_stride < total_units ? mb : 0); ++r) {
                 for (uint32_t c = 0; c < nb; ++c) {
                     const uint32_t col = n0 + nblk * nb + c;
                     if constexpr (heads) {

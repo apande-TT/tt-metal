@@ -38,6 +38,8 @@ void kernel_main() {
     constexpr uint32_t slot2_sem_id = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 3);
     // the lo limb is known zero: only hi is read (its half of cb 0 is left as is; the compute skips its product)
     constexpr bool hi_only = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 4) != 0;
+    // real work units (the last round may hold padding units past them: they read unit 0's rows, never written)
+    constexpr uint32_t total_units = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 5);
 
     constexpr uint32_t cb_a = 0;
     constexpr uint32_t cb_w = 1;
@@ -71,7 +73,8 @@ void kernel_main() {
     };
     grant();
     for (uint32_t i = 0; i < units; ++i) {
-        const uint32_t row0 = (first_unit + i * unit_stride) * mb;
+        const uint32_t unit = first_unit + i * unit_stride;
+        const uint32_t row0 = (unit < total_units ? unit : 0) * mb;
         da.reserve_back(2 * mb * Kt);
         for (uint32_t r = 0; r < mb; ++r) {
             for (uint32_t kt = 0; kt < Kt; ++kt) {
