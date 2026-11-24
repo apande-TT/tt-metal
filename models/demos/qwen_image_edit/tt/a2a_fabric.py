@@ -184,3 +184,27 @@ def fabric_all_to_all(y4, n, cluster_axis):
                 prog.kernels[2].runtime_args[c.x][c.y].extend(conn + [0] if f else [0] + conn)
             mesh_prog[ttnn.MeshCoordinateRange(coord(me, other), coord(me, other))] = prog
     return ttnn.generic_op([y4, out], mesh_prog)
+
+
+def ring_reduce_scatter(y4, n, cluster_axis):
+    """y4 [1, B, R, W] float32 TILE partials -> this device's float32 sum of rows k * R / n .. (k + 1) * R / n
+    ([1, B, R / n, W]) as one ring reduce_scatter (each link carries (n - 1) / 2n of the tensor instead of the
+    all_to_all's multi-hop blocks); None when the shape or fabric does not fit. The partials are summed in ring
+    order rather than source order, so the result is not bit-identical to the all_to_all + block sum."""
+    shape = [int(v) for v in y4.shape]
+    if len(shape) != 4 or shape[0] != 1 or shape[2] % (32 * n) or y4.dtype != ttnn.float32 or y4.is_sharded():
+        return None
+    if ttnn.get_fabric_config() != ttnn.FabricConfig.FABRIC_1D_RING:
+        return None
+    cfg = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+    )
+    return ttnn.reduce_scatter(
+        y4,
+        dim=2,
+        cluster_axis=cluster_axis,
+        num_links=LINKS,
+        topology=ttnn.Topology.Ring,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        compute_kernel_config=cfg,
+    )

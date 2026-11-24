@@ -41,7 +41,7 @@ import torch
 import ttnn
 from models.demos.qwen_image_edit.mesh import DEVICE_PARAMS, MESH_SHAPE  # noqa: F401 (re-exported)
 from models.demos.qwen_image_edit.tt import rms_rows as _rms_rows
-from models.demos.qwen_image_edit.tt.a2a_fabric import fabric_all_to_all
+from models.demos.qwen_image_edit.tt.a2a_fabric import fabric_all_to_all, ring_reduce_scatter
 from models.demos.qwen_image_edit.tt.block_sum import (
     fused_block_sum,
     fused_block_sum_bias,
@@ -459,6 +459,8 @@ class QwenImageEditTT:
         _tr_ccl.A2A_GATED_SUM_FN = fused_block_sum_gated  # with the local sum, bias and update as one C++ program
         _tr_ccl.A2A_RECV_L1_BYTES = 32 * 1024 * 1024  # the text stream's received partials (25 MB) in L1
         _tr_ccl.A2A_FN = fabric_all_to_all  # the image stream's all_to_all itself as a C++ fabric kernel
+        # structural: the image stream's all_to_all + block sum as one ring reduce_scatter (less link traffic)
+        _tr_ccl.A2A_RS_FN = ring_reduce_scatter
         # the image stream stays each device's token slice between the blocks' updates: its LN + modulation runs on
         # the slice and only the modulated activation's bf16 limbs are gathered, not the float32 residual
         _tr_ccl.KEEP_SLICES = True

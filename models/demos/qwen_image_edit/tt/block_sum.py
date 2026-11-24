@@ -169,7 +169,7 @@ def fused_block_sum_gated(g, n, part, mem, bias_rows, gate, residual, split_dim,
     gate = gate if has_gate else residual  # the reader's (unused) gate accessor
     Wt, Rt, Rt_loc = W // 32, S // 32, s_loc // 32
     # the residual is the device's own slice: its tile rows (split_dim 2) or its batch items (split_dim 1)
-    local = n > 1 and S == s_loc and B == b_loc
+    local = S == s_loc and B == b_loc  # (with n = 1 too: an already reduced slice)
     device = g.device()
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(part), ttnn.float32, ttnn.TILE_LAYOUT, device, mem)
     n_tiles = _tiles(out)
