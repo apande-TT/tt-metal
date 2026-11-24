@@ -207,7 +207,9 @@ def _mcast_config(m_t, k_t, n_t, grid):
     if m_t % pm or n_t % pn:
         return None
     # in0 / in1 double-buffered bf16 blocks + the float32 output / partials
-    ibw = max(d for d in _divisors(k_t) if d <= 12 and (2 * pm * d + 2 * d * pn) * 2048 + 2 * pm * pn * 4096 <= 256 * 1024)
+    ibw = max(
+        d for d in _divisors(k_t) if d <= 12 and (2 * pm * d + 2 * d * pn) * 2048 + 2 * pm * pn * 4096 <= 256 * 1024
+    )
     sw = max(d for d in _divisors(pn) if d <= 4)
     sh = max(d for d in _divisors(pm) if d * sw <= 4)
     return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
@@ -258,7 +260,9 @@ def _mcast_limb_bmm(ah, al, bh, bl):
     from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _precise as _tr_precise
 
     cfg = _tr_precise.precise_config()
-    mm = lambda p, q, c=pc: ttnn.matmul(p, q, program_config=c, compute_kernel_config=cfg, dtype=ttnn.float32)  # noqa: E731
+    mm = lambda p, q, c=pc: ttnn.matmul(
+        p, q, program_config=c, compute_kernel_config=cfg, dtype=ttnn.float32
+    )  # noqa: E731
     if pc2 is not None:
         y2 = mm(ah, _paired_b(bh, bl), pc2)
         y_s = [int(v) for v in y2.shape]  # logical: the slices match the separate products' shapes
@@ -514,6 +518,7 @@ class QwenImageEditTT:
         _tr_stack.TABLE_ROWS = True  # the modulation tables as [B, dim] rows the kernels index (no reshape per table)
         _tr_stack.MOD_GATHER_L1 = True  # with the modulation's gather in L1 while its tables are sliced out
         _tr_stack.GATHER_PACKED = True  # a sliced stream's limbs stacked in one tensor: one all_gather, not two
+        _tr_stack.GATHER_HI_ONLY = True  # only the hi limb is gathered (half the bytes); the lo limb is zero
         from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import timestep_embedding as _tr_temb
 
         _tr_temb.LIMBS_L1 = True  # the timestep MLP's activation limbs in L1

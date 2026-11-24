@@ -74,6 +74,10 @@ MOD_GATHER_L1 = False
 # a sliced stream's MODULATE_FN(..., split=True, packed=True) writes its limbs stacked in one tensor, gathered by one
 # all_gather and read from there by the fused limb linears (_precise.PackedLimbs); False: two limb tensors, two gathers
 GATHER_PACKED = False
+# a sliced stream's modulated activation gathered as its bf16 hi limb only (half the fabric bytes); the lo limb read
+# by the limb linears is a persistent zero tensor (bf16 activation precision); False: both limbs gathered
+GATHER_HI_ONLY = False
+_ZERO_LO = {}
 # with SHARE_TEMB_LIMBS: temb's limbs stacked as row blocks (_precise.StackedLimbs): each modulation linear one matmul
 STACK_TEMB_LIMBS = False
 
@@ -152,7 +156,7 @@ class _TtBlock:
         if not (MODULATE_FN is not None and MODULATE_SPLIT and _precise.ENABLED and SKIP_SAME_CAST):
             return None
         scale1 = ttnn.add(scale, 1.0)
-        kw = {"packed": True} if GATHER_PACKED else {}
+        kw = {"packed": True} if GATHER_PACKED and not GATHER_HI_ONLY else {}
         if x.dim == 0 and int(shift.shape[0]) > 1:  # a slice of the batch items: their own modulation rows
             if len(shift.shape) == 2:  # whole [B, dim] tables, each device reading its own items' rows
                 kw["batch_split"] = (int(x.shape[0]) // int(x.t.shape[0]), x.axis)
@@ -164,7 +168,22 @@ class _TtBlock:
             return None
         y, limbs = r
         ttnn.deallocate(y)
-        if GATHER_PACKED:
+        if GATHER_HI_ONLY:
+            hi, lo = limbs
+            hi_full = x.gather_part(hi)
+            ttnn.deallocate(hi)
+            ttnn.deallocate(lo)
+            key = (tuple(hi_full.padded_shape), hi_full.dtype)
+            if key not in _ZERO_LO:
+                _ZERO_LO[key] = ttnn.zeros(
+                    hi_full.shape,
+                    dtype=hi_full.dtype,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+            parts = (hi_full, _ZERO_LO[key])
+        elif GATHER_PACKED:
             # stacked [2, ...] limbs gather along the slice dim one further in; paired ones are laid out like x
             parts = _precise.PackedLimbs(x.gather_part(limbs, lead=0 if limbs.dtype == ttnn.float32 else 1))
             ttnn.deallocate(limbs)
