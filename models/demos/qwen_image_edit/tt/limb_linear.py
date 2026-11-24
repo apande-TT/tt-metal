@@ -28,6 +28,9 @@ _ROWS_L1_BYTES = 460 * 1024
 # every compute row instead, the last round's surplus cores computing a padding unit that is not written (False: the
 # largest evenly dividing rectangle)
 PAD_UNITS = False
+# weight sender cores per column group (each multicasts every SENDERS-th chunk from its own core, so the weight
+# stream's DRAM reads and multicasts run on SENDERS cores in parallel); 1 where a group is one grid column wide
+SENDERS = 1
 
 
 def _largest_divisor(n, cap):
@@ -46,6 +49,7 @@ def fused_limb_linear(
     chunk_tiles=32,
     heads_out=None,
     full_dest=False,
+    senders=None,
 ):
     """hi, lo: bf16 TILE [..., M, K] limbs; w: bf16 TILE [K, N]. -> float32 [..., M, N] = hi @ w + lo @ w in `mem`,
     or None when the shapes do not fit the kernel (the caller then runs the stock matmuls). wide_groups=False: a
@@ -59,7 +63,8 @@ def fused_limb_linear(
     chunk_tiles: weight tiles per multicast chunk (each chunk is one sender / receivers handshake).
     heads_out: (q, k, v, row_off) -- head-major float32 [B, H, J, D] tensors and this projection's first joint row: the
     output's [q | k | v] column blocks (N = 3 H D) are written there (rows from row_off) and q is returned. full_dest:
-    DEST in full-sync mode (8 float32 tiles): output blocks twice as wide, fewer weight chunks per K pass."""
+    DEST in full-sync mode (8 float32 tiles): output blocks twice as wide, fewer weight chunks per K pass. senders:
+    weight sender cores per column group (None: SENDERS)."""
     from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _precise
 
     packed = lo is None
@@ -135,10 +140,13 @@ def fused_limb_linear(
     lo_off = rows * k_t if packed and not paired else 0  # lo's first page in the stacked tensor
     lo_byte = 2048 if paired else 0  # lo's byte offset in a paired page
     rect = ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(cols - 1, rect_rows - 1))
-    senders = [ttnn.CoreCoord(g * gw, rect_rows) for g in range(groups)]
+    n_send = senders or SENDERS
+    n_send = n_send if gw >= n_send else 1
+    # senders[g][s]: group g's sender s, on the row below the compute rectangle
+    senders = [[ttnn.CoreCoord(g * gw + s * (gw // n_send), rect_rows) for s in range(n_send)] for g in range(groups)]
     compute_cores = ttnn.CoreRangeSet([rect])
-    sender_cores = ttnn.CoreRangeSet([ttnn.CoreRange(s, s) for s in senders])
-    all_cores = ttnn.CoreRangeSet([rect] + [ttnn.CoreRange(s, s) for s in senders])
+    sender_cores_s = [ttnn.CoreRangeSet([ttnn.CoreRange(sg[s], sg[s]) for sg in senders]) for s in range(n_send)]
+    all_cores = ttnn.CoreRangeSet([rect] + [ttnn.CoreRange(c, c) for sg in senders for c in sg])
 
     def _cb(index, dtype, page, n):
         return ttnn.CBDescriptor(
@@ -154,12 +162,16 @@ def fused_limb_linear(
     ]
     if bias_rows is not None:
         cbs.append(_cb(2, ttnn.float32, 4096, 2 * nb))
-    # 0, 2, 3: per-slot weight credits (receivers -> sender); 1: delivered-chunk count (sender -> receivers)
-    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_cores, initial_value=0) for i in (0, 1, 2, 3)]
-    rd_rt, wr_rt, sd_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    for g, sender in enumerate(senders):
+    # sender 0: 0, 2, 3 per-slot weight credits (receivers -> sender), 1 its delivered-chunk count (sender ->
+    # receivers); sender 1: 4, 5, 6 credits, 7 its count
+    sem_ids = [(0, 1, 2, 3), (4, 7, 5, 6)][:n_send]
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_cores, initial_value=0) for ids in sem_ids for i in ids]
+    rd_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    sd_rt = [ttnn.RuntimeArgs() for _ in range(n_send)]
+    for g, sg in enumerate(senders):
         x0 = g * gw
-        sender_phys = device.worker_core_from_logical_core(sender)
+        sender_phys = device.worker_core_from_logical_core(sg[0])
+        s1_phys = device.worker_core_from_logical_core(sg[-1])
         for y in range(rect_rows):
             for x in range(x0, x0 + gw):
                 first = y * gw + x - x0
@@ -171,6 +183,8 @@ def fused_limb_linear(
                     sender_phys.y,
                     lo_off,
                     lo_byte,
+                    s1_phys.x,
+                    s1_phys.y,
                 ]
                 wr_rt[x][y] = [
                     out.buffer_address(),
@@ -180,7 +194,8 @@ def fused_limb_linear(
                 ] + heads_rt
         start = device.worker_core_from_logical_core(ttnn.CoreCoord(x0, 0))
         end = device.worker_core_from_logical_core(ttnn.CoreCoord(x0 + gw - 1, rect_rows - 1))
-        sd_rt[sender.x][sender.y] = [w.buffer_address(), start.x, start.y, end.x, end.y, g * n_g]
+        for si, sender in enumerate(sg):
+            sd_rt[si][sender.x][sender.y] = [w.buffer_address(), start.x, start.y, end.x, end.y, g * n_g]
 
     cfg = ttnn.ComputeConfigDescriptor()
     cfg.math_fidelity = fidelity
@@ -195,12 +210,24 @@ def fused_limb_linear(
     rd_ct += list(ttnn.TensorAccessorArgs(hi).get_compile_time_args())
     rd_ct += list(ttnn.TensorAccessorArgs(lo).get_compile_time_args())
     sd_ct = [k_t, n_t, n_g, nb, kc, units, n_cores] + list(ttnn.TensorAccessorArgs(w).get_compile_time_args())
+    sender_kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=os.path.join(_KERNELS, "sender_limb_linear.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=sender_cores_s[si],
+            compile_time_args=sd_ct + list(sem_ids[si]) + [si, n_send],
+            runtime_args=sd_rt[si],
+            # NOC 0: the multicast rectangle runs from its (start) to its (end) corner
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+        )
+        for si in range(n_send)
+    ]
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=os.path.join(_KERNELS, "reader_limb_linear.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=compute_cores,
-            compile_time_args=rd_ct + [0, 1, 2, 3, int(hi_only), total_units],
+            compile_time_args=rd_ct + [0, 1, 2, 3, int(hi_only), total_units, n_send, 4, 7, 5, 6],
             runtime_args=rd_rt,
             config=ttnn.ReaderConfigDescriptor(),
         ),
@@ -223,15 +250,6 @@ def fused_limb_linear(
             config=ttnn.WriterConfigDescriptor(),
         ),
         ttnn.KernelDescriptor(
-            kernel_source=os.path.join(_KERNELS, "sender_limb_linear.cpp"),
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=sender_cores,
-            compile_time_args=sd_ct + [0, 1, 2, 3],
-            runtime_args=sd_rt,
-            # NOC 0: the multicast rectangle runs from its (start) to its (end) corner
-            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
-        ),
-        ttnn.KernelDescriptor(
             kernel_source=os.path.join(_KERNELS, "limb_linear.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=compute_cores,
@@ -239,7 +257,7 @@ def fused_limb_linear(
             runtime_args=ttnn.RuntimeArgs(),
             config=cfg,
         ),
-    ]
+    ] + sender_kernels
     prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
     outs = list(heads_out[:3]) if heads_out is not None else [out]
     io = [hi] + ([] if packed else [lo]) + [w] + ([] if bias_rows is None else [bias_rows]) + outs

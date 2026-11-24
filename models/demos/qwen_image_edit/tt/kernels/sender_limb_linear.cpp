@@ -38,6 +38,10 @@ void kernel_main() {
     constexpr uint32_t receiver_sem_id = get_compile_time_arg_val(w_args.next_compile_time_args_offset() + 1);
     constexpr uint32_t slot1_sem_id = get_compile_time_arg_val(w_args.next_compile_time_args_offset() + 2);
     constexpr uint32_t slot2_sem_id = get_compile_time_arg_val(w_args.next_compile_time_args_offset() + 3);
+    // this core is sender s_idx of n_send: it streams chunks s_idx, s_idx + n_send, ... (its own credit counters and
+    // delivered count; the receivers track each sender's count)
+    constexpr uint32_t s_idx = get_compile_time_arg_val(w_args.next_compile_time_args_offset() + 4);
+    constexpr uint32_t n_send = get_compile_time_arg_val(w_args.next_compile_time_args_offset() + 5);
 
     constexpr uint32_t cb_w = 1;
     const uint32_t page = get_local_cb_interface(cb_w).fifo_page_size;
@@ -72,14 +76,19 @@ void kernel_main() {
             }
         }
     };
-    read_chunk(0);
-    for (uint32_t i = 0; i < total; ++i) {
+    static_assert(n_send == 1 || n_send == 2, "slot / sender pairs repeat every slots * n_send chunks");
+    if (s_idx < total) {
+        read_chunk(s_idx);
+    }
+    uint32_t sent = 0;  // chunks this core has delivered
+    for (uint32_t i = s_idx; i < total; i += n_send) {
         noc.async_read_barrier();   // chunk i has landed
-        noc.async_write_barrier();  // the multicasts so far (chunk i - 1 and older) have left L1
-        if (i + 1 < total) {
-            read_chunk(i + 1);  // into chunk i - 2's slot
+        noc.async_write_barrier();  // this core's multicasts so far have left L1
+        if (i + n_send < total) {
+            read_chunk(i + n_send);  // into a slot none of this core's in-flight multicasts uses
         }
-        credit[i % slots].wait_min(num_dests * (i / slots + 1));  // every receiver has freed chunk i's slot
+        // every receiver has freed chunk i's slot: this (sender, slot) pair's use i / (slots * n_send)
+        credit[i % slots].wait_min(num_dests * (i / (slots * n_send) + 1));
         const uint32_t addr = base + (i % slots) * chunk_bytes;
         const MulticastEndpoint mcast_dst;
         noc.async_write_multicast(
@@ -93,7 +102,7 @@ void kernel_main() {
 #ifdef ARCH_BLACKHOLE
         noc.async_writes_flushed();
 #endif
-        receiver_sem.set(i + 1);  // the previous count's multicast has left L1 (write barrier above)
+        receiver_sem.set(++sent);  // the previous count's multicast has left L1 (write barrier above)
         receiver_sem.set_multicast(noc, x_start, y_start, x_end, y_end, num_dests);
     }
     noc.async_write_barrier();

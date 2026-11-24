@@ -487,7 +487,7 @@ class QwenImageEditTT:
 
         _limb_linear.PAD_UNITS = True  # every compute grid row, the last round's surplus cores on padding units
         _tr_precise.LIMB_LINEAR_FN = lambda hi, lo, w: fused_limb_linear(
-            hi, lo, w, ttnn.DRAM_MEMORY_CONFIG, wide_groups=False, chunk_tiles=128, full_dest=True
+            hi, lo, w, ttnn.DRAM_MEMORY_CONFIG, wide_groups=False, chunk_tiles=128, full_dest=True, senders=2
         )
         # and a column-parallel one's float32 bias added in that same pass (no separate bias add over the output)
         # a one-tile-row one (the timestep MLP's, no whole rows to deal over the grid) takes the grid-column groups
@@ -501,6 +501,9 @@ class QwenImageEditTT:
             chunk_tiles=128,
             heads_out=_tr_precise.HEADS_OUT,
             full_dest=True,  # 8 float32 DEST tiles: 4-column output blocks
+            # two weight sender cores alternating chunks: twice the weight stream rate (the text encoder's short
+            # limb linears measured slower with them: text_encode +33 ms)
+            senders=2,
         ) or _one_row_limb_linear(hi, lo, w, bias_rows)
         _tr_precise.MATMUL_PRODUCTS_L1 = True  # the attention P @ V limb products and their partial sum in L1
         _tr_precise.MATMUL_A_L1 = True  # and P's bf16 limbs split straight into L1 for them

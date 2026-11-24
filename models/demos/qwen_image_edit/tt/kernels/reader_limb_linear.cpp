@@ -22,6 +22,8 @@ void kernel_main() {
     const uint32_t sender_y = get_arg_val<uint32_t>(4);
     const uint32_t lo_off = get_arg_val<uint32_t>(5);  // lo's page offset (both limbs in one stacked tensor; else 0)
     const uint32_t lo_byte = get_arg_val<uint32_t>(6);  // lo's byte offset in hi's page (limbs paired per page; else 0)
+    const uint32_t sender1_x = get_arg_val<uint32_t>(7);  // the second weight sender (n_send == 2)
+    const uint32_t sender1_y = get_arg_val<uint32_t>(8);
 
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
     constexpr uint32_t Nt = get_compile_time_arg_val(1);
@@ -40,6 +42,12 @@ void kernel_main() {
     constexpr bool hi_only = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 4) != 0;
     // real work units (the last round may hold padding units past them: they read unit 0's rows, never written)
     constexpr uint32_t total_units = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 5);
+    // weight senders: chunk i comes from sender i mod n_send (sender 1: its own credit counters and delivered count)
+    constexpr uint32_t n_send = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 6);
+    constexpr uint32_t s1_credit0 = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 7);
+    constexpr uint32_t s1_count = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 8);
+    constexpr uint32_t s1_credit1 = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 9);
+    constexpr uint32_t s1_credit2 = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 10);
 
     constexpr uint32_t cb_a = 0;
     constexpr uint32_t cb_w = 1;
@@ -51,9 +59,12 @@ void kernel_main() {
     DataflowBuffer da(cb_a);
     DataflowBuffer dw(cb_w);
     Semaphore<> receiver_sem(receiver_sem_id);
+    Semaphore<> receiver_sem1(s1_count);
     // one credit counter per cb 1 slot on the sender (slot 0: sender_sem_id), so a receiver ahead of the others
     // can never stand in for one that has not freed its slot yet
-    const uint32_t credit_ids[3] = {sender_sem_id, slot1_sem_id, slot2_sem_id};
+    const uint32_t credit_ids[2][3] = {{sender_sem_id, slot1_sem_id, slot2_sem_id}, {s1_credit0, s1_credit1, s1_credit2}};
+    const uint32_t send_x[2] = {sender_x, sender1_x};
+    const uint32_t send_y[2] = {sender_y, sender1_y};
 
     // weight chunks by credit: this core grants the sender one credit per free cb 1 slot (up to `slots` chunks
     // ahead, on that slot's own counter) and waits for the sender's count of delivered chunks, so the sender can
@@ -67,7 +78,8 @@ void kernel_main() {
     auto grant = [&]() {
         while (granted < total && granted < got + slots) {
             dw.reserve_back((granted - got + 1) * chunk);  // slots for chunks got .. granted are free
-            Semaphore<>(credit_ids[granted % slots]).up(noc, sender_x, sender_y, 1);
+            const uint32_t s = granted % n_send;
+            Semaphore<>(credit_ids[s][granted % slots]).up(noc, send_x[s], send_y[s], 1);
             ++granted;
         }
     };
@@ -94,7 +106,12 @@ void kernel_main() {
         da.push_back(2 * mb * Kt);
 
         for (uint32_t c = 0; c < per_unit; ++c) {
-            receiver_sem.wait_min(got + 1);  // the sender has delivered chunk `got`
+            // chunk `got`'s sender has delivered it (its got / n_send + 1-th chunk)
+            if (n_send == 1 || got % n_send == 0) {
+                receiver_sem.wait_min(got / n_send + 1);
+            } else {
+                receiver_sem1.wait_min(got / n_send + 1);
+            }
             dw.push_back(chunk);
             ++got;
             grant();
@@ -102,4 +119,7 @@ void kernel_main() {
     }
     // the sender's last count has landed: leave the semaphore at 0 for the next program on this core
     receiver_sem.set(0);
+    if constexpr (n_send > 1) {
+        receiver_sem1.set(0);
+    }
 }
