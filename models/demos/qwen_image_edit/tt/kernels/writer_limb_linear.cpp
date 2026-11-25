@@ -56,9 +56,10 @@ void kernel_main() {
         const uint32_t row0 = (first_unit + i * unit_stride) * mb;
         for (uint32_t nblk = 0; nblk < Ntg / nb; ++nblk) {
             if constexpr (has_bias) {
+                const uint32_t bpage = get_local_cb_interface(2).fifo_page_size;  // float32 (cb 16 may be bf16)
                 dbias.reserve_back(nb);
                 for (uint32_t c = 0; c < nb; ++c) {
-                    noc.async_read(b, dbias, page, {.page_id = n0 + nblk * nb + c}, {.offset_bytes = c * page});
+                    noc.async_read(b, dbias, bpage, {.page_id = n0 + nblk * nb + c}, {.offset_bytes = c * bpage});
                 }
                 noc.async_read_barrier();
                 dbias.push_back(nb);

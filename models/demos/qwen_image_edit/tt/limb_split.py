@@ -53,8 +53,6 @@ def fused_gelu_hi_bf16(x, block=4):
     """x float32 TILE (interleaved) -> (hi, lo) with hi = bf16(ttnn.gelu(x, variant=Tanh)) (kernels/gelu_hi_bf16.cpp,
     the same hi as fused_gelu_split_bf16) and lo a persistent zero tensor registered in _precise.ZERO_LO: the down
     projection's limb linear then runs hi @ w only (lo neither written nor read, no second product)."""
-    from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _precise
-
     device = x.device()
     mem = x.memory_config()
     if mem.buffer_type == ttnn.BufferType.L1 or x.is_sharded():
@@ -121,13 +119,24 @@ def fused_gelu_hi_bf16(x, block=4):
         ),
     ]
     ttnn.generic_op([x, hi], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    return hi, zero_lo(hi)
+
+
+def zero_lo(hi):
+    """The persistent known-zero bf16 lo limb (registered in _precise.ZERO_LO) going with hi: a limb linear reading
+    (hi, zero_lo(hi)) runs hi @ w only."""
+    from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _precise
+
+    mem = hi.memory_config()
+    if mem.buffer_type == ttnn.BufferType.L1 or hi.is_sharded():
+        mem = ttnn.DRAM_MEMORY_CONFIG
     key = (tuple(int(d) for d in hi.padded_shape), str(mem))
     lo = _ZERO_LO.get(key)
     if lo is None:
-        lo = ttnn.zeros(hi.shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mem)
+        lo = ttnn.zeros(hi.shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=hi.device(), memory_config=mem)
         _ZERO_LO[key] = lo
         _precise.ZERO_LO.add(id(lo))
-    return hi, lo
+    return lo
 
 
 def _split(x, compute_kernel, gelu, out_mem=None, heads=None, rows=None):

@@ -55,7 +55,13 @@ from models.demos.qwen_image_edit.tt.joint_heads import fused_joint_heads
 from models.demos.qwen_image_edit.tt.lane_bmm import fused_lane_bmm
 from models.demos.qwen_image_edit.tt.limb_bmm import fused_limb_bmm, fused_limb_bmm_mcast
 from models.demos.qwen_image_edit.tt.limb_linear import fused_limb_linear
-from models.demos.qwen_image_edit.tt.limb_split import fused_gelu_hi_bf16, fused_gelu_split_bf16, fused_split_bf16, fused_split_merge_heads
+from models.demos.qwen_image_edit.tt.limb_split import (
+    fused_gelu_hi_bf16,
+    fused_gelu_split_bf16,
+    fused_split_bf16,
+    fused_split_merge_heads,
+    zero_lo,
+)
 from models.demos.qwen_image_edit.tt.ln_rows import fused_ln_modulate
 from models.demos.qwen_image_edit.tt.rms_rows import fused_rms_norm
 from models.demos.qwen_image_edit.tt.rope_rows import fused_rope, fused_rope_split
@@ -196,6 +202,8 @@ MCAST_LIMB_BMM_PAIR_N = True
 # the FF GELU output reaches its down projection as the bf16 hi limb only (limb_split.fused_gelu_hi_bf16): the lo
 # limb is never written and the down projection's limb linear runs hi @ w only
 FF_GELU_HI_ONLY = True
+# and the GELU applied in the FF up projection's fused limb linear (gelu_out: bf16 hi straight from DEST), not a pass
+FF_UP_GELU = True
 
 
 def _divisors(n):
@@ -473,6 +481,10 @@ class QwenImageEditTT:
         # the FF GELU fused into its down projection's split; the down projection gets the bf16 hi limb only
         # (a persistent known-zero lo: hi @ w, half the limb bytes and products)
         _tr_precise.GELU_SPLIT_FN = fused_gelu_hi_bf16 if FF_GELU_HI_ONLY else fused_gelu_split_bf16
+        if FF_GELU_HI_ONLY and FF_UP_GELU:
+            # the GELU in the FF up projection's own pass: its output is the bf16 hi limb, no float32 round trip
+            _tr_precise.FF_UP_GELU = True
+            _tr_precise.ZERO_LO_FN = zero_lo
         # the transformer's wide-output limb linears (K < N: attention out, FF up, ada-norm) on the text encoder's
         # full-grid 2-D multicast block configs. Long-K narrow-N ones (q/k/v, FF down) stay on ttnn's pick, on
         # the full grid for short activations: there the 2-D blocks measured slower (512 x 3072 x 384: 23.1 ->
@@ -509,6 +521,7 @@ class QwenImageEditTT:
             # two weight sender cores alternating chunks: twice the weight stream rate (the text encoder's short
             # limb linears measured slower with them: text_encode +33 ms)
             senders=2,
+            gelu_out=_tr_precise.GELU_OUT,  # the FF up projection's GELU applied in this pass (bf16 hi output)
         ) or _one_row_limb_linear(hi, lo, w, bias_rows)
         _tr_precise.MATMUL_PRODUCTS_L1 = True  # the attention P @ V limb products and their partial sum in L1
         _tr_precise.MATMUL_A_L1 = True  # and P's bf16 limbs split straight into L1 for them

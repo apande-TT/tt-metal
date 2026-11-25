@@ -16,6 +16,7 @@
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/gelu.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
@@ -32,6 +33,9 @@ void kernel_main() {
     constexpr uint32_t units = get_compile_time_arg_val(5);
     constexpr bool has_bias = get_compile_time_arg_val(6) != 0;
     constexpr bool hi_only = get_compile_time_arg_val(7) != 0;  // lo is known zero: hi @ w only (hi @ w + 0 exactly)
+    // gelu_out: gelu_tanh of the (biased) float32 sum in DEST, packed to a bf16 cb 16 (the packer's narrowing: the
+    // hi limb kernels/gelu_hi_bf16.cpp makes of the float32 output)
+    constexpr bool gelu_out = get_compile_time_arg_val(8) != 0;
 
     constexpr uint32_t cb_a = 0;
     constexpr uint32_t cb_w = 1;
@@ -85,6 +89,12 @@ void kernel_main() {
                 }
                 bias.pop_front(nb);
                 reconfig_data_format_srca(cb_bias, cb_w);
+            }
+            if constexpr (gelu_out) {
+                gelu_tanh_tile_init();
+                for (uint32_t i = 0; i < mb * nb; ++i) {
+                    gelu_tanh_tile(i);
+                }
             }
             tile_regs_commit();
             tile_regs_wait();

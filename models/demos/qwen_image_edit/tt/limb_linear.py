@@ -50,6 +50,7 @@ def fused_limb_linear(
     heads_out=None,
     full_dest=False,
     senders=None,
+    gelu_out=False,
 ):
     """hi, lo: bf16 TILE [..., M, K] limbs; w: bf16 TILE [K, N]. -> float32 [..., M, N] = hi @ w + lo @ w in `mem`,
     or None when the shapes do not fit the kernel (the caller then runs the stock matmuls). wide_groups=False: a
@@ -64,7 +65,8 @@ def fused_limb_linear(
     heads_out: (q, k, v, row_off) -- head-major float32 [B, H, J, D] tensors and this projection's first joint row: the
     output's [q | k | v] column blocks (N = 3 H D) are written there (rows from row_off) and q is returned. full_dest:
     DEST in full-sync mode (8 float32 tiles): output blocks twice as wide, fewer weight chunks per K pass. senders:
-    weight sender cores per column group (None: SENDERS)."""
+    weight sender cores per column group (None: SENDERS). gelu_out: the output is bf16(gelu_tanh(y)) (the GELU applied
+    to the float32 sum in DEST, packed to bf16) instead of float32 y."""
     from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _precise
 
     packed = lo is None
@@ -125,6 +127,8 @@ def fused_limb_linear(
 
     out_shape = list(hi.shape)[1 if packed and not paired else 0 : -1] + [int(w.shape[-1])]
     heads_rt = [0] * 8
+    if gelu_out and heads_out is not None:
+        return None
     if heads_out is not None:
         q, k, v, row_off = heads_out
         Bq, H, J, D = (int(d) for d in q.padded_shape)
@@ -136,7 +140,8 @@ def fused_limb_linear(
         heads_rt += [row_off // 32, H, D // 32]
         out = q
     else:
-        out = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape), ttnn.float32, ttnn.TILE_LAYOUT, device, mem)
+        out_dtype = ttnn.bfloat16 if gelu_out else ttnn.float32
+        out = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape), out_dtype, ttnn.TILE_LAYOUT, device, mem)
     lo_off = rows * k_t if packed and not paired else 0  # lo's first page in the stacked tensor
     lo_byte = 2048 if paired else 0  # lo's byte offset in a paired page
     rect = ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(cols - 1, rect_rows - 1))
@@ -158,7 +163,7 @@ def fused_limb_linear(
     cbs = [
         _cb(0, ttnn.bfloat16, 2048, 2 * mb * k_t),
         _cb(1, ttnn.bfloat16, 2048, 3 * kc * nb),  # three weight chunk slots (the sender's staging ring)
-        _cb(16, ttnn.float32, 4096, 2 * mb * nb),
+        _cb(16, ttnn.bfloat16, 2048, 2 * mb * nb) if gelu_out else _cb(16, ttnn.float32, 4096, 2 * mb * nb),
     ]
     if bias_rows is not None:
         cbs.append(_cb(2, ttnn.float32, 4096, 2 * nb))
@@ -257,7 +262,7 @@ def fused_limb_linear(
             kernel_source=os.path.join(_KERNELS, "limb_linear.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=compute_cores,
-            compile_time_args=[k_t, n_g, mb, nb, kc, units, int(bias_rows is not None), int(hi_only)],
+            compile_time_args=[k_t, n_g, mb, nb, kc, units, int(bias_rows is not None), int(hi_only), int(gelu_out)],
             runtime_args=ttnn.RuntimeArgs(),
             config=cfg,
         ),
