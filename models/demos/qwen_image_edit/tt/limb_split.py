@@ -46,6 +46,90 @@ def fused_gelu_split_bf16(x):
     return _split(x, "gelu_split_bf16.cpp", gelu=True)
 
 
+_ZERO_LO = {}  # (padded shape, memory config) -> the persistent known-zero lo limb handed with a gelu hi
+
+
+def fused_gelu_hi_bf16(x, block=4):
+    """x float32 TILE (interleaved) -> (hi, lo) with hi = bf16(ttnn.gelu(x, variant=Tanh)) (kernels/gelu_hi_bf16.cpp,
+    the same hi as fused_gelu_split_bf16) and lo a persistent zero tensor registered in _precise.ZERO_LO: the down
+    projection's limb linear then runs hi @ w only (lo neither written nor read, no second product)."""
+    from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _precise
+
+    device = x.device()
+    mem = x.memory_config()
+    if mem.buffer_type == ttnn.BufferType.L1 or x.is_sharded():
+        mem = ttnn.DRAM_MEMORY_CONFIG
+    hi = ttnn.allocate_tensor_on_device(x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mem)
+    vol = 1
+    for d in hi.padded_shape:
+        vol *= int(d)
+    tiles = vol // 1024
+    grid = device.compute_with_storage_grid_size()
+    all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+    _, cores, group1, group2, per1, per2 = ttnn.split_work_to_cores(all_cores, tiles)
+
+    def _cb(index, dtype, page, pages):
+        return ttnn.CBDescriptor(
+            total_size=pages * page,
+            core_ranges=cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)],
+        )
+
+    cbs = [_cb(0, ttnn.float32, 4096, 2 * block), _cb(16, ttnn.bfloat16, 2048, 2 * block)]
+    rd_rt, wr_rt, cp_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    start = 0
+    for group, per in ((group1, per1), (group2, per2)):
+        for r in group.ranges():
+            for cx in range(r.start.x, r.end.x + 1):
+                for cy in range(r.start.y, r.end.y + 1):
+                    rd_rt[cx][cy] = [x.buffer_address(), per, start]
+                    wr_rt[cx][cy] = [hi.buffer_address(), per, start]
+                    cp_rt[cx][cy] = [per]
+                    start += per
+    cfg = ttnn.ComputeConfigDescriptor()
+    cfg.math_fidelity = ttnn.MathFidelity.HiFi4
+    cfg.fp32_dest_acc_en = True
+    cfg.math_approx_mode = False
+    modes = [ttnn.UnpackToDestMode.Default] * 32
+    modes[0] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cfg.unpack_to_dest_mode = modes
+    unary = "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/"
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=os.path.join(_TT_METAL, unary + "reader_unary_interleaved_start_id.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=list(ttnn.TensorAccessorArgs(x).get_compile_time_args()),
+            runtime_args=rd_rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=os.path.join(_TT_METAL, unary + "writer_unary_interleaved_start_id.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[16] + list(ttnn.TensorAccessorArgs(hi).get_compile_time_args()),
+            runtime_args=wr_rt,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=os.path.join(_KERNELS, "gelu_hi_bf16.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[block],
+            runtime_args=cp_rt,
+            config=cfg,
+        ),
+    ]
+    ttnn.generic_op([x, hi], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    key = (tuple(int(d) for d in hi.padded_shape), str(mem))
+    lo = _ZERO_LO.get(key)
+    if lo is None:
+        lo = ttnn.zeros(hi.shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mem)
+        _ZERO_LO[key] = lo
+        _precise.ZERO_LO.add(id(lo))
+    return hi, lo
+
+
 def _split(x, compute_kernel, gelu, out_mem=None, heads=None, rows=None):
     device = x.device()
     mem = x.memory_config()
