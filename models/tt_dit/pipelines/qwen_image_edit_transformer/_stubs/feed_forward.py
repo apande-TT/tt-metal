@@ -69,8 +69,16 @@ class TtQwenFeedForward:
         if not isinstance(x, ttnn.Tensor):
             x = _replicated(x.to(torch.float32), self.device, ttnn.bfloat16)
         if _precise.ENABLED:
-            pre = _precise.linear(x, self.w1, bias=self.b1)
-            if _precise.GELU_SPLIT_FN is not None and self.variant == ttnn.GeluVariant.Tanh:
+            fuse = _precise.FF_UP_GELU and _precise.ZERO_LO_FN is not None and self.variant == ttnn.GeluVariant.Tanh
+            _precise.GELU_OUT = fuse
+            try:
+                pre = _precise.linear(x, self.w1, bias=self.b1)
+            finally:
+                _precise.GELU_OUT = False
+            if fuse and pre.dtype == ttnn.bfloat16:
+                # the GELU applied in the up projection's own pass: pre is bf16(gelu(.)), the down projection's hi limb
+                y = _precise.linear(None, self.w2, parts=(pre, _precise.ZERO_LO_FN(pre)))
+            elif _precise.GELU_SPLIT_FN is not None and self.variant == ttnn.GeluVariant.Tanh:
                 # GELU fused into the down projection's limb split (its output never round-trips DRAM)
                 y = _precise.linear(None, self.w2, parts=_precise.GELU_SPLIT_FN(pre))
             else:

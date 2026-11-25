@@ -74,6 +74,13 @@ EXACT_QK_LIMBS_L1 = False
 # set by a caller for its next linear only: (q, k, v, row_off) head-major tensors a fused limb linear (LIMB_LINEAR_FN /
 # LIMB_LINEAR_BIAS_FN that honours it) writes its [q | k | v] output into, returning q; None: an ordinary output
 HEADS_OUT = None
+# set by the feed-forward for its up projection only (when FF_UP_GELU): a fused limb linear (LIMB_LINEAR_BIAS_FN that
+# honours it) applies gelu_tanh to its float32 output in DEST and returns the bf16 hi limb of it (a bfloat16 tensor);
+# one that does not returns float32 as usual
+GELU_OUT = False
+FF_UP_GELU = False
+# a callable hi -> a known-zero lo limb registered in ZERO_LO (the GELU'd up projection's hi feeds the down one alone)
+ZERO_LO_FN = None
 
 
 # optional replacement for the hi/lo split of a float32 tensor: a callable x32 -> (hi, lo), e.g. a fused
