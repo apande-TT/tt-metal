@@ -36,11 +36,6 @@ End-to-end correctness gate (batch from `$TT_PERF_BATCH`):
 TT_PERF_BATCH=32 ./python_env/bin/python -m pytest -p no:timeout models/demos/glm_5_3_flash/tests/e2e/test_e2e_image_text_to_text.py -s
 ```
 
-Trace-capture and host-op self-tests:
-```bash
-./python_env/bin/python -m pytest -p no:timeout models/demos/glm_5_3_flash/tests/e2e/test_e2e_trace.py -s
-```
-
 Per-component PCC tests from bring-up:
 ```bash
 ./python_env/bin/python -m pytest models/demos/glm_5_3_flash/tests/pcc -s

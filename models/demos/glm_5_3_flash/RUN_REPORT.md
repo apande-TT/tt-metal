@@ -94,7 +94,6 @@ python -m pytest models/demos/glm_5_3_flash/tests/pcc/test_vision_rotary_embeddi
 End-to-end / demo:
 ```bash
 python -m pytest models/demos/glm_5_3_flash/tests/e2e/test_e2e_image_text_to_text.py -svv
-python -m pytest models/demos/glm_5_3_flash/tests/e2e/test_e2e_trace.py -svv
 python -m pytest models/demos/glm_5_3_flash/tests/e2e/test_image_text_to_text_perf.py -svv
 python -m pytest models/demos/glm_5_3_flash/demo/demo.py::test_demo -svv
 python -m pytest models/demos/glm_5_3_flash/demo/demo_image_text_to_text.py::test_demo -svv
