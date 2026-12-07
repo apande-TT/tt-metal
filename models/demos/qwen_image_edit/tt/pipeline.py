@@ -119,6 +119,22 @@ TP_AXIS = 0
 DP_AXIS = 1
 
 
+def run_batch(b, mesh_shape=MESH_SHAPE, cfg=None):
+    """The batch the pipeline runs for a request of b images on mesh_shape: b itself when the denoise can take it --
+    it splits over the DP columns, or CFG_SPLIT splits its (prompt, sample) rows over them (true CFG) -- else b padded
+    up to a multiple of the columns. (The vision tower and the VAE take any batch: a batch that does not split over
+    the mesh rows replicates / is repeated there.)"""
+    cfg = cfg or EditConfig()
+    shape = tuple(int(d) for d in mesh_shape)
+    if math.prod(shape) == math.prod(GALAXY_SHAPE):
+        shape = GALAXY_SHAPE  # normalize_mesh's 8x4
+    cols = shape[DP_AXIS] if len(shape) > DP_AXIS else 1
+    do_cfg = cfg.true_cfg_scale > 1.0 and cfg.negative_prompt is not None
+    if cols <= 1 or b % cols == 0 or (CFG_SPLIT and do_cfg):
+        return b
+    return b + (-b) % cols
+
+
 def normalize_mesh(device):
     """Reshape a 32-chip mesh handed as 1x32 or 4x8 to the 8x4 grid, in place, before anything is
     allocated on it (the same device.reshape the VAE ports' physical_grid uses). Returns the device."""
@@ -135,6 +151,12 @@ STAGE_MAX_BATCH = {}
 # true CFG as ONE transformer pass over [cond; uncond] (the shorter text zero-padded to the longer and masked
 # out) instead of a cond pass and an uncond pass per step: half the per-block programs and TP reduces
 CFG_BATCH = True
+# a batch that does not split over the DP columns (one image on the 8x4 Galaxy) runs true CFG with its cond and uncond
+# passes on different columns instead of padding the batch: the 2 B (prompt, sample) rows (repeated up to a multiple
+# of the column count) are split over the columns, every column runs ONE transformer pass on its rows with its own text
+# (both texts zero-padded to one tile-aligned length and masked), and an all_gather of the noise predictions gives
+# every column the CFG combine and the Euler update on the replicated latents
+CFG_SPLIT = True
 # float32 bytes per device the CFG_BATCH pass's hidden activation [2 B, image rows, dim] may take (past it: two passes)
 CFG_BATCH_ACT_BYTES = 256 * 1024 * 1024
 # float32 bytes per device the denoise blocks' JOINT_HEADS norm tables may take (past it: the streams' own heads / norms)
@@ -583,12 +605,18 @@ class QwenImageEditTT:
         p = PreparedInputs()
         p.enc = enc
         p.B = enc.latents.shape[0]
-        assert p.B % self.dp == 0, f"batch {p.B} must split evenly over the {self.dp} DP columns"
-        p.B_local = p.B // self.dp
+        p.cfg_scale = float(enc.cfg.true_cfg_scale)
+        p.do_cfg = p.cfg_scale > 1.0 and enc.cfg.negative_prompt is not None
+        # CFG_SPLIT: the denoise's rows are the 2 B (prompt, sample) pairs, repeated up to a multiple of the columns
+        p.cfg_split = CFG_SPLIT and p.do_cfg and self.dp > 1 and p.B % self.dp != 0
+        p.rows = -(-2 * p.B // self.dp) * self.dp if p.cfg_split else p.B
+        assert p.rows % self.dp == 0, f"batch {p.B} must split evenly over the {self.dp} DP columns"
+        p.B_local = p.rows // self.dp
         p.te = self.text_encoder.prepare(enc)
         p.vae_image = _replicated(d, enc.vae_image, ttnn.float32)
         p.latents = _replicated(d, enc.latents.to(torch.float32), ttnn.float32)  # (vae_decode trace input)
-        p.latents_dp = _dp_sharded(d, enc.latents.to(torch.float32))  # the denoise loop's initial noise
+        # the denoise loop's initial noise: DP-split, or replicated when the columns split the CFG rows instead
+        p.latents_dp = p.latents if p.cfg_split else _dp_sharded(d, enc.latents.to(torch.float32))
         p.S_lat = enc.latents.shape[1]
         # the denoise's L1 placements only while its largest staged activation (the image stream's float32 FF hidden
         # on one device: 25 MB at a 256 x 256 area and batch 32) fits DENOISE_L1_STAGING_BYTES; a larger area runs
@@ -599,13 +627,11 @@ class QwenImageEditTT:
         p.lat_h = 2 * (enc.height // 16)
         p.lat_w = 2 * (enc.width // 16)
         p.img_shapes = list(enc.img_shapes)
-        p.cfg_scale = float(enc.cfg.true_cfg_scale)
-        p.do_cfg = p.cfg_scale > 1.0 and enc.cfg.negative_prompt is not None
         ts = enc.timesteps.to(torch.float32)
         sig = enc.sigmas.to(torch.float32)
         p.num_steps = int(ts.numel())
-        # per step: t / 1000 for every sample (DP-split like the latents), and the Euler step size
-        p.timesteps = [_dp_sharded(d, torch.full((p.B,), float(t) / 1000.0)) for t in ts.tolist()]
+        # per step: t / 1000 for every denoise row (DP-split like the rows), and the Euler step size
+        p.timesteps = [_dp_sharded(d, torch.full((p.rows,), float(t) / 1000.0)) for t in ts.tolist()]
         p.dts = [_replicated(d, torch.full((1, 1, 1), float(sig[i + 1] - sig[i]))) for i in range(p.num_steps)]
 
         def joint_mask(m):
@@ -614,13 +640,13 @@ class QwenImageEditTT:
             full = torch.cat([m.to(torch.float32), torch.ones(p.B, 2 * p.S_lat)], dim=1)
             return _dp_sharded(d, full.reshape(p.B, 1, 1, -1))
 
-        p.joint_mask_cond = joint_mask(p.te.mask_cond)
-        p.joint_mask_uncond = joint_mask(p.te.mask_uncond)
+        p.joint_mask_cond = None if p.cfg_split else joint_mask(p.te.mask_cond)
+        p.joint_mask_uncond = None if p.cfg_split else joint_mask(p.te.mask_uncond)
         # CFG_BATCH while the batched pass's float32 hidden activation on one device fits CFG_BATCH_ACT_BYTES (100 MB at
         # a 256 x 256 area and batch 32; ~400 MB at 1024 x 1024 and batch 8, where cond and uncond then run as two
-        # passes and every denoise activation halves)
+        # passes and every denoise activation halves). CFG_SPLIT already gives each column one pass over its own rows.
         act = 2 * p.B_local * 2 * p.S_lat * self._inner_dim * 4
-        p.cfg_batch = CFG_BATCH and act <= CFG_BATCH_ACT_BYTES
+        p.cfg_batch = CFG_BATCH and not p.cfg_split and act <= CFG_BATCH_ACT_BYTES
         if not stage_l1:
             # the exact QK^T's q / k bf16 limbs (4 x [rows, heads, txt + img, D]) stay in L1 on their own while they fit
             # EXACT_QK_LIMBS_L1_BYTES, when the larger staged activations have gone to DRAM (~60 MB at 1024 x 1024)
@@ -638,12 +664,13 @@ class QwenImageEditTT:
         from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import attention as _tr_attention
 
         lens = {n for n in (p.te.len_cond, p.te.len_uncond if p.do_cfg else None) if n}
-        lens = lens if p.do_cfg and not p.cfg_batch else {max(lens)}
+        lens = lens if p.do_cfg and not (p.cfg_batch or p.cfg_split) else {max(lens)}
         tables = self._n_blocks * 2 * sum(-(-n // 32) * 32 + 2 * p.S_lat for n in lens) * self._head_dim * 4
         _tr_attention.JOINT_HEADS = self._joint_heads and tables <= JOINT_NORM_TABLE_BYTES
-        if p.cfg_batch and p.do_cfg:
-            # [cond; uncond] rows of each DP column's samples, every text padded to L = the longer text rounded up to
-            # whole tiles (0 = masked): the blocks' [txt, img] concats and splits then fall on tile boundaries
+        if p.do_cfg and (p.cfg_batch or p.cfg_split):
+            # [cond; uncond] rows, every text padded to L = the longer text rounded up to whole tiles (0 = masked): the
+            # blocks' [txt, img] concats and splits then fall on tile boundaries. CFG_BATCH: each DP column's samples'
+            # cond rows then their uncond rows; CFG_SPLIT: _cfg_split_rows' order, split over the columns
             lc, lu = p.te.len_cond, p.te.len_uncond
             L = -(-max(lc, lu) // 32) * 32
 
@@ -652,15 +679,35 @@ class QwenImageEditTT:
                 return torch.cat([m, torch.zeros(p.B, L - n), torch.ones(p.B, 2 * p.S_lat)], dim=1)
 
             mc, mu = padded(p.te.mask_cond, lc), padded(p.te.mask_uncond, lu)
-            bl = p.B // self.dp
-            rows = [t for c in range(self.dp) for t in (mc[c * bl : (c + 1) * bl], mu[c * bl : (c + 1) * bl])]
+            if p.cfg_split:
+                rows = [self._cfg_split_rows(p, mc, mu)]
+            else:
+                bl = p.B // self.dp
+                rows = [t for c in range(self.dp) for t in (mc[c * bl : (c + 1) * bl], mu[c * bl : (c + 1) * bl])]
             p.cfg_len = L
-            from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import attention as _tr_attention
-
             if _tr_attention.JOINT_HEADS:  # the blocks' joint-row norm tables for this [txt; img] length
                 self.transformer.joint_norm_tables(L, 2 * p.S_lat)
-            p.joint_mask_cfg = _dp_sharded(d, torch.cat(rows, dim=0).reshape(2 * p.B, 1, 1, -1))
+            mask = torch.cat(rows, dim=0)
+            p.joint_mask_cfg = _dp_sharded(d, mask.reshape(mask.shape[0], 1, 1, -1))
         return p
+
+    @staticmethod
+    def _cfg_split_rows(p, cond, uncond):
+        """CFG_SPLIT's denoise rows from per-sample cond / uncond tensors ([B, ...] each, torch or device): row j is
+        (cond if j % 2B < B else uncond) of sample j % B, for j < p.rows -- the 2 B pairs, repeated up to a multiple
+        of the DP columns."""
+        dev = isinstance(cond, ttnn.Tensor)
+        cat = ttnn.concat if dev else torch.cat
+        reps = -(-p.rows // (2 * p.B))
+        out = cat([cond, uncond] * reps, dim=0)
+        if reps * 2 * p.B == p.rows:
+            return out
+        if not dev:
+            return out[: p.rows]
+        shape = [int(s) for s in out.shape]
+        cut = ttnn.slice(out, [0] * len(shape), [p.rows] + shape[1:])
+        ttnn.deallocate(out)
+        return cut
 
     # ------------------------------------------------------------------ stages (device only)
     def vision_encode(self, p):
@@ -715,7 +762,21 @@ class QwenImageEditTT:
         dt = p.dts[i] if dt is None else dt
         x = ttnn.concat([latents, image_latents], dim=1)
         B, S = latents.shape[0], p.S_lat
-        if p.do_cfg and p.cfg_batch:
+        if p.cfg_split:
+            # this column's CFG rows (latents and image latents replicated; pe = this column's texts, from
+            # _denoise_inputs), one pass, then every row's noise prediction on every column
+            xr = ttnn.mesh_partition(self._cfg_split_rows(p, x, x), dim=0, cluster_axis=DP_AXIS)
+            ttnn.deallocate(x)
+            out = self.transformer(xr, pe, t, rope_c, p.joint_mask_cfg, txt_embedded=self.hoist_txt)
+            ttnn.deallocate(xr)
+            out_s = ttnn.slice(out, [0, 0, 0], [p.B_local, S, out.shape[-1]])
+            ttnn.deallocate(out)
+            out = self.dp_gather(out_s)
+            ttnn.deallocate(out_s)
+            eps = ttnn.slice(out, [0, 0, 0], [B, S, out.shape[-1]])
+            neg = ttnn.slice(out, [B, 0, 0], [2 * B, S, out.shape[-1]])
+            ttnn.deallocate(out)
+        elif p.do_cfg and p.cfg_batch:
             txt2, rope2 = self._cfg_inputs(p, pe, neg_pe)
             both = self.transformer(
                 ttnn.concat([x, x], dim=0),
@@ -732,7 +793,7 @@ class QwenImageEditTT:
             eps = self.transformer(x, pe, t, rope_c, p.joint_mask_cond, txt_embedded=self.hoist_txt)
             eps = ttnn.slice(eps, [0, 0, 0], [B, S, eps.shape[-1]])
         if p.do_cfg:
-            if not p.cfg_batch:
+            if not (p.cfg_batch or p.cfg_split):
                 neg = self.transformer(x, neg_pe, t, rope_u, p.joint_mask_uncond, txt_embedded=self.hoist_txt)
                 neg = ttnn.slice(neg, [0, 0, 0], [B, S, neg.shape[-1]])
             comb = ttnn.add(neg, ttnn.multiply(ttnn.subtract(eps, neg), p.cfg_scale))
@@ -810,25 +871,48 @@ class QwenImageEditTT:
         return self.vae.decode(latents, p.lat_h, p.lat_w, max_batch=STAGE_MAX_BATCH.get("vae_decode"))
 
     # ------------------------------------------------------------------ the chain
-    def run_image_edit(self, p, num_steps=None, on_step=None):
-        """The full image_edit forward on device -> image [B, 3, H, W] in [0, 1] (device tensor)."""
-        img_emb = self.vision_encode(p)
-        pe, neg_pe = self.text_encode(p, img_emb)
-        image_latents = self.vae_encode(p)
+    def _denoise_inputs(self, p, pe, neg_pe, image_latents):
+        """The denoise loop's step inputs from the encoders' replicated outputs -> (pe, neg, image latents, rope_c,
+        rope_u); pe / neg / image_latents are consumed. The batch is split over mesh axis 1 (DP), the transformer is TP
+        over axis 0. CFG_SPLIT: pe is this column's rows' texts (cond / uncond, each zero-padded to p.cfg_len), neg is
+        None, the image latents stay replicated and rope_c is the tables for p.cfg_len."""
+        if p.cfg_split:
+            pe_s, neg_s = self._step_txt_pair(pe, neg_pe)
+            _free(*(t for t, s in ((pe, pe_s), (neg_pe, neg_s)) if s is not t))
+            L = p.cfg_len
+
+            def pad(t):
+                n = int(t.shape[1])
+                return t if n == L else ttnn.pad(t, [(0, 0), (0, L - n), (0, 0)], 0.0)
+
+            parts = [pad(pe_s), pad(neg_s)]
+            rows = self._cfg_split_rows(p, *parts)
+            _free(*{id(t): t for t in parts + [pe_s, neg_s]}.values())
+            txt = ttnn.mesh_partition(rows, dim=0, cluster_axis=DP_AXIS)
+            ttnn.deallocate(rows)
+            return txt, None, image_latents, self.rope(p, L), None
         rope_c = self.rope(p, pe.shape[1])
-        rope_u = self.rope(p, neg_pe.shape[1])
-        n = p.num_steps if num_steps is None else num_steps
-        # denoise: the batch is split over mesh axis 1 (DP), the transformer is TP over axis 0
+        rope_u = self.rope(p, neg_pe.shape[1]) if neg_pe is not None else None
         split = [self.dp_split(t) if t is not None else None for t in (pe, neg_pe, image_latents)]
         pe_l, neg_l, img_lat_l = split
         _free(*(t for t, s in zip((pe, neg_pe, image_latents), split) if s is not t))  # not read again
         pe_s, neg_s = self._step_txt_pair(pe_l, neg_l)
         _free(*(t for t, s in ((pe_l, pe_s), (neg_l, neg_s)) if s is not t))
+        return pe_s, neg_s, img_lat_l, rope_c, rope_u
+
+    def run_image_edit(self, p, num_steps=None, on_step=None):
+        """The full image_edit forward on device -> image [B, 3, H, W] in [0, 1] (device tensor)."""
+        img_emb = self.vision_encode(p)
+        pe, neg_pe = self.text_encode(p, img_emb)
+        image_latents = self.vae_encode(p)
+        n = p.num_steps if num_steps is None else num_steps
+        pe_s, neg_s, img_lat_l, rope_c, rope_u = self._denoise_inputs(p, pe, neg_pe, image_latents)
         latents = self._denoise_loop(p, n, p.latents_dp, img_lat_l, pe_s, neg_s, rope_c, rope_u, on_step)
         # the chain's text / image-latent inputs are not read past the denoise: freed before the decode (its full-
         # resolution activation is the widest of the pipeline)
         _free(pe_s, neg_s, img_lat_l)
-        latents = self.dp_gather(latents)  # the whole batch on every chip for the decode
+        if not p.cfg_split:  # CFG_SPLIT's latents are already replicated
+            latents = self.dp_gather(latents)  # the whole batch on every chip for the decode
         self.last_latents = latents
         self.steps_run = n
         return self.vae_decode(p, latents)
@@ -946,13 +1030,15 @@ class QwenImageEditTT:
         img = self.vision_encode(p)
         pe, neg = self.text_encode(p, img)
         lat_img = self.vae_encode(p)
+        # the step runs on run_image_edit's step inputs (RoPE tables: shape-dependent constants, pre-uploaded)
+        pe_s, neg_s, img_lat, rope_c, rope_u = self._denoise_inputs(p, pe, neg, lat_img)
         self._ts["denoise"] = {
             "p": p,
-            # the step runs on DP-split inputs, as in run_image_edit
-            **dict(zip(("pe", "neg"), self._step_txt_pair(self.dp_split(pe), self.dp_split(neg)))),
-            "img_lat": self.dp_split(lat_img),
-            "rope_c": self.rope(p, pe.shape[1]),  # RoPE tables: shape-dependent constants, pre-uploaded
-            "rope_u": self.rope(p, neg.shape[1]),
+            "pe": pe_s,
+            "neg": neg_s,
+            "img_lat": img_lat,
+            "rope_c": rope_c,
+            "rope_u": rope_u,
             "latents": p.latents_dp,
             "t": ttnn.clone(p.timesteps[0]),  # persistent step inputs
             "dt": ttnn.clone(p.dts[0]),

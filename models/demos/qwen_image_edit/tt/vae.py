@@ -142,6 +142,25 @@ def unpack_latents(x, B, C, H, W):
     return ttnn.to_layout(x, ttnn.TILE_LAYOUT) if tiled else x
 
 
+def _batch_padded(fn, x, multiple):
+    """fn on x's batch (dim 0) repeated up to a multiple of `multiple` (the batch-parallel ports split it over the mesh
+    rows; each row runs its own images, so the copies cost no latency), sliced back to x's batch."""
+    B = int(x.shape[0])
+    reps = -(-(B + (-B) % multiple) // B)
+    xp = ttnn.concat([x] * reps, dim=0)
+    if reps * B % multiple:
+        shape = [int(s) for s in xp.shape]
+        cut = ttnn.slice(xp, [0] * len(shape), [B + (-B) % multiple] + shape[1:])
+        ttnn.deallocate(xp)
+        xp = cut
+    y = fn(xp)
+    ttnn.deallocate(xp)
+    shape = [int(s) for s in y.shape]
+    out = ttnn.slice(y, [0] * len(shape), [B] + shape[1:])
+    ttnn.deallocate(y)
+    return out
+
+
 class TtQwenVAE:
     def __init__(self, device, hf_vae, tracker=None):
         self.device = device
@@ -237,6 +256,8 @@ class TtQwenVAE:
     def encode(self, image):
         """image [B, 3, 1, H, W] in [-1, 1] (replicated, TILE) -> packed image latents [B, S, 64] fp32."""
         B, _, _, H, W = image.shape
+        if B % self.encoder.batch_factor:
+            return _batch_padded(lambda x: self.encode(x), image, self.encoder.batch_factor)
         enc = self.encoder(ttnn.typecast(image, ttnn.bfloat16))  # bf16 port -> [B, 2 z, 1, h, w]
         enc = self.quant_conv(enc)
         h, w = enc.shape[3], enc.shape[4]
@@ -254,6 +275,8 @@ class TtQwenVAE:
         max_batch: decode at most this many images per program (the fp32 decoder at full resolution is
         the widest activation of the pipeline); chunks run back to back and are concatenated."""
         B = latents.shape[0]
+        if B % self.decoder.batch_factor:
+            return _batch_padded(lambda x: self.decode(x, h, w, max_batch), latents, self.decoder.batch_factor)
         mb = B if not max_batch else int(max_batch)
         if mb >= B:
             out = self._decode(latents, h, w)

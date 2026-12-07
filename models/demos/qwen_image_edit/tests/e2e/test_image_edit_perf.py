@@ -71,10 +71,9 @@ def _close_perf_mesh(device):
 
 
 def _pad8(n):
-    # the VAE runs batch-parallel over the 8 mesh rows and the denoise splits over the 4 columns:
-    # the demo pads the batch up to a multiple of 8
-    m = 8 if _MESH_SHAPE[0] * _MESH_SHAPE[1] > 1 else 1
-    return n + ((-n) % m)
+    # the batch the pipeline runs for n requested images (pipeline.run_batch: n itself unless the denoise needs it
+    # padded to a multiple of the DP columns)
+    return P.run_batch(n, _MESH_SHAPE, _make_cfg(n, PERF_STEPS))
 
 
 def _default_batch():

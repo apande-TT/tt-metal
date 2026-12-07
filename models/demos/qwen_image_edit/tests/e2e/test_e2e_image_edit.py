@@ -25,7 +25,6 @@ matches its own golden better than any other sample's golden.
 from __future__ import annotations
 
 import importlib
-import math
 import os
 
 import pytest
@@ -78,12 +77,10 @@ def _config(batch=E2E_BATCH):
 
 
 def _run_batch(b):
-    """The batch the pipeline runs for a requested b: the VAE splits the batch over the mesh rows and the denoise
-    over the columns, so the demo / perf test pad it to a multiple of lcm(rows, cols) (8 on the 8x4 Galaxy).
-    Prompts, seeds and images are prefix-stable (inputs.sample_*), so sample i of the padded run is sample i of the
-    golden's; only the first b samples are gated."""
-    m = math.lcm(*[int(d) for d in P.MESH_SHAPE])
-    return b + ((-b) % m)
+    """The batch the pipeline runs for a requested b (pipeline.run_batch: b itself unless the denoise needs it padded
+    to a multiple of the DP columns). Prompts, seeds and images are prefix-stable (inputs.sample_*), so sample i of a
+    padded run is sample i of the golden's; only the first b samples are gated."""
+    return P.run_batch(b, P.MESH_SHAPE, _config(b))
 
 
 @pytest.fixture(scope="module")
