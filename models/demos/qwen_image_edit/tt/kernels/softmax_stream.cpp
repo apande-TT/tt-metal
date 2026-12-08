@@ -1,0 +1,244 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// softmax_rows.cpp for tile rows too long to keep in L1 (e.g. the 1024 x 1024 denoise attention: Sk = 9696, 303
+// float32 tiles = 1.2 MB per row): the reader streams each row three times and every pass recomputes x from s
+// with the same LLK calls, so the same float32 operands reach the same SFPU ops in the same order as the stock
+// chain p = (s + mask - max(s + mask)).exp() / sum(...) (and softmax_rows.cpp):
+//   pass 1: x = s + bcast_row(mask) (padding <- -inf), folded into the row max in DST 0 as the accurate fp32
+//           reduce W folds (DST 0 = tile 0, then binary_max_tile with each next tile), sfpu_reduce REDUCE_ROW
+//   pass 2: x again, e = exp(x - bcast_col(mx)) (padding <- 0), folded into the row sum in DST 0 (one float32
+//           add per tile in tile order, as add_fold_tile makes them), sfpu_reduce REDUCE_ROW
+//   pass 3: x, e again, p = e / bcast_col(den) (div_by_recip with r = 1 / bcast_col(den) made once per row) and,
+//           with `split`, p's bf16 limbs (hi, lo) as softmax_rows.cpp makes them
+// The x / e tiles of a pass live only in DEST (DST 0 or 1 is the tile, DST 2 / 3 are the mask / pad scratch), so
+// L1 holds only the streamed 2 * batch tile buffers.
+
+#include <cstdint>
+
+#include "api/compute/bcast.h"
+#include "api/compute/binary_max_min.h"
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/eltwise_unary/fill.h"
+#include "api/compute/eltwise_unary/where.h"
+#include "api/compute/pack.h"
+#include "api/compute/reduce.h"
+#include "api/compute/copy_dest_values.h"
+#include "div_by_recip.h"
+#include "sub_exp.h"
+#include "add_fold.h"
+#include "round_bf16_packer.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/reg_api.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/dataflow/circular_buffer.h"
+
+constexpr uint32_t cb_mask = 1;  // streamed mask tiles (row 0 valid), one per logit tile
+constexpr uint32_t cb_s = 2;     // streamed logit tiles
+constexpr uint32_t cb_mx = 3;    // row max (column 0 valid)
+constexpr uint32_t cb_den = 4;   // row sum (column 0 valid)
+constexpr uint32_t cb_pad = 5;   // padding masks (1.0 in the padding): right, bottom, corner (those present)
+constexpr uint32_t cb_out = 16;  // probabilities (or with `split` their bf16 hi limb), drained by the writer
+constexpr uint32_t cb_lo = 17;   // split: bf16(p - float32(hi))
+constexpr uint32_t cb_mxb = 26;  // bcast_col(mx) of the current row (float32)
+constexpr uint32_t cb_rcp = 25;  // 1 / bcast_col(den) of the current row (float32)
+
+// fill_pad_compute.cpp's process_masked_tile on the tile in DST d: padding (mask tile pad_tile != 0) <- the fill
+// bits, the rest kept (where_tile into DST 2, copied back to d exactly)
+inline void fill_padding(uint32_t pad_tile, uint32_t fill_bits, uint32_t d) {
+    copy_init(cb_pad);
+    copy_tile(cb_pad, pad_tile, 2);
+    fill_tile_init();
+    fill_tile_bitcast(3, fill_bits);
+    where_tile_init();
+    where_tile<DataFormat::Float32>(2, 3, d, 2);
+    copy_dest_values_init();
+    copy_dest_values<DataFormat::Float32>(2, d);
+}
+
+// the next streamed x = s + bcast_row(mask) (or s) into DST d (DST 2 scratch), its padding <- fill_bits
+template <bool has_mask>
+inline void load_x(uint32_t d, int32_t pt, uint32_t fill_bits) {
+    CircularBuffer s(cb_s);
+    CircularBuffer mask(cb_mask);
+    s.wait_front(1);
+    if constexpr (has_mask) {
+        mask.wait_front(1);
+        unary_bcast_init<ckernel::BroadcastType::ROW>(cb_mask);
+        unary_bcast<ckernel::BroadcastType::ROW>(cb_mask, 0, 2);
+    }
+    copy_init(cb_s);
+    copy_tile(cb_s, 0, d);
+    if constexpr (has_mask) {
+        add_binary_tile_init();
+        add_binary_tile<ckernel::DstRoundingMode::NearestEven>(d, 2, d);
+        mask.pop_front(1);
+    }
+    s.pop_front(1);
+    if (pt >= 0) {
+        fill_padding(pt, fill_bits, d);
+    }
+}
+
+// e = exp(x - bcast_col(mx)) of the next streamed tile into DST d (padding <- 0)
+template <bool has_mask>
+inline void load_e(uint32_t d, int32_t pt) {
+    constexpr uint32_t neg_inf_bits = 0xFF800000u;  // FillPad value of ttnn.max (-inf)
+    constexpr uint32_t zero_bits = 0x00000000u;      // FillPad value of ttnn.sum (0.0)
+    load_x<has_mask>(d, pt, neg_inf_bits);
+    copy_init(cb_mxb);
+    copy_tile(cb_mxb, 0, 2);
+    sub_exp_tile_init();
+    sub_exp_tile(d, 2, d);
+    if (pt >= 0) {
+        fill_padding(pt, zero_bits, d);
+    }
+}
+
+template <ckernel::PoolType pool>
+inline void finish_reduce(uint32_t cb_red) {
+    CircularBuffer red(cb_red);
+    red.reserve_back(1);
+    sfpu_reduce_init<pool, DataFormat::Float32>();
+    sfpu_reduce<pool, DataFormat::Float32, ckernel::ReduceDim::REDUCE_ROW>(0, 1, 1);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(cb_red);
+    PACK((llk_pack_reduce_mask_config<ckernel::ReduceDim::REDUCE_ROW, ckernel::PackMode::Default>(cb_red)));
+    pack_tile(0, cb_red);
+    PACK((llk_pack_reduce_mask_clear()));
+    tile_regs_release();
+    red.push_back(1);
+}
+
+void kernel_main() {
+    const uint32_t num_rows = get_arg_val<uint32_t>(0);
+    const uint32_t start_row = get_arg_val<uint32_t>(1);
+
+    constexpr uint32_t Wt = get_compile_time_arg_val(0);
+    constexpr uint32_t Ht = get_compile_time_arg_val(1);
+    constexpr bool has_mask = get_compile_time_arg_val(4) != 0;
+    constexpr uint32_t w_mod = get_compile_time_arg_val(5);  // Sk % 32 (0: no right padding)
+    constexpr uint32_t h_mod = get_compile_time_arg_val(6);  // Sq % 32 (0: no bottom padding)
+    constexpr bool split = get_compile_time_arg_val(7) != 0;  // write p's bf16 limbs (hi, lo) instead of p
+    constexpr uint32_t num_pad = (w_mod != 0) + (h_mod != 0) + (w_mod != 0 && h_mod != 0);
+    constexpr uint32_t pad_bottom = w_mod != 0 ? 1 : 0;  // index of the bottom mask in cb_pad (corner: + 1)
+    constexpr uint32_t neg_inf_bits = 0xFF800000u;
+
+    CircularBuffer mx(cb_mx);
+    CircularBuffer den(cb_den);
+    CircularBuffer out(cb_out);
+    CircularBuffer mxb(cb_mxb);
+    CircularBuffer rcp(cb_rcp);
+
+    compute_kernel_hw_startup(cb_s, cb_out);
+    if constexpr (num_pad > 0) {
+        CircularBuffer pad(cb_pad);
+        pad.wait_front(num_pad);
+    }
+
+    for (uint32_t r = start_row; r < start_row + num_rows; ++r) {
+        const bool bottom = h_mod != 0 && r % Ht == Ht - 1;
+        auto pad_tile = [&](uint32_t wt) -> int32_t {
+            const bool right = w_mod != 0 && wt == Wt - 1;
+            return right ? (bottom ? int32_t(pad_bottom + 1) : 0) : (bottom ? int32_t(pad_bottom) : -1);
+        };
+
+        // pass 1: mx = max over the row's x tiles
+        tile_regs_acquire();
+        for (uint32_t wt = 0; wt < Wt; ++wt) {
+            load_x<has_mask>(wt == 0 ? 0 : 1, pad_tile(wt), neg_inf_bits);
+            if (wt > 0) {
+                binary_max_tile_init();
+                binary_max_tile(0, 1, 0);
+            }
+        }
+        finish_reduce<ckernel::PoolType::MAX>(cb_mx);
+
+        // bcast_col(mx) once per row into cb_mxb (an exact float32 copy)
+        mx.wait_front(1);
+        mxb.reserve_back(1);
+        tile_regs_acquire();
+        unary_bcast_init<ckernel::BroadcastType::COL>(cb_mx);
+        unary_bcast<ckernel::BroadcastType::COL>(cb_mx, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_mxb);
+        tile_regs_release();
+        mxb.push_back(1);
+        mxb.wait_front(1);
+        mx.pop_front(1);
+
+        // pass 2: den = sum over the row's e tiles
+        tile_regs_acquire();
+        for (uint32_t wt = 0; wt < Wt; ++wt) {
+            load_e<has_mask>(wt == 0 ? 0 : 1, pad_tile(wt));
+            if (wt > 0) {
+                add_binary_tile_init();
+                add_fold_tile<1>(0, 1);
+            }
+        }
+        finish_reduce<ckernel::PoolType::SUM>(cb_den);
+
+        // r = 1 / bcast_col(den), made once per row as div_binary_tile makes it per tile (div_by_recip.h)
+        den.wait_front(1);
+        rcp.reserve_back(1);
+        tile_regs_acquire();
+        unary_bcast_init<ckernel::BroadcastType::COL>(cb_den);
+        unary_bcast<ckernel::BroadcastType::COL>(cb_den, 0, 0);
+        recip_iter2_tile_init();
+        recip_iter2_tile(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_rcp);
+        tile_regs_release();
+        rcp.push_back(1);
+        rcp.wait_front(1);
+        if constexpr (split) {  // hi and lo are both bf16: one pack format for the whole pass
+            pack_reconfig_data_format(cb_out);
+        }
+
+        // pass 3: p = e / bcast_col(den) (or its bf16 limbs)
+        for (uint32_t wt = 0; wt < Wt; ++wt) {
+            out.reserve_back(1);
+            tile_regs_acquire();
+            load_e<has_mask>(0, pad_tile(wt));
+            unary_bcast_init<ckernel::BroadcastType::COL>(cb_den);
+            unary_bcast<ckernel::BroadcastType::COL>(cb_den, 0, 1);
+            copy_init(cb_rcp);
+            copy_tile(cb_rcp, 0, 2);
+            div_binary_tile_init();
+            if constexpr (!split) {
+                div_by_recip_tile(0, 1, 0);  // = div_binary_tile(0, 1, 0), r from DST 2
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(0, cb_out);
+                tile_regs_release();
+                out.push_back(1);
+            } else {
+                CircularBuffer lo(cb_lo);
+                lo.reserve_back(1);
+                div_by_recip_split_tile(0, 1, 0);  // DST 2 <- hi, DST 0 <- lo
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(2, cb_out);
+                pack_tile(0, cb_lo);
+                tile_regs_release();
+                out.push_back(1);
+                lo.push_back(1);
+            }
+        }
+        rcp.pop_front(1);
+        mxb.pop_front(1);
+        den.pop_front(1);
+    }
+    if constexpr (num_pad > 0) {
+        CircularBuffer pad(cb_pad);
+        pad.pop_front(num_pad);
+    }
+}

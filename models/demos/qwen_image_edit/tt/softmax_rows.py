@@ -30,6 +30,8 @@ _KERNELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 _TT_METAL = os.environ.get("TT_METAL_HOME", "")
 # L1 bytes per core the circular buffers may take (each core keeps a whole float32 row, and the mask row, in L1)
 _CB_L1_BYTES = 1280 * 1024
+# and the streamed kernel's buffers (a few tiles: fits beside the L1 tensors live during the attention)
+STREAM_CB_L1_BYTES = 256 * 1024
 
 
 def fused_softmax_rows(s, mask_add, mem, split_mem=None):
@@ -62,8 +64,19 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
     num_pad = (w_mod != 0) + (h_mod != 0) + (w_mod != 0 and h_mod != 0)
     if num_pad:
         pages.append((5, num_pad))  # padding masks: right, bottom, corner (those present)
-    if sum(n for _, n in pages) * page > _CB_L1_BYTES:
-        return None  # a row (and the mask row) longer than one core's L1 holds
+    stream = sum(n for _, n in pages) * page > _CB_L1_BYTES
+    if stream:
+        # a row (and the mask row) longer than one core's L1 holds (e.g. Sk = 9696 at 1024 x 1024: 303 tiles):
+        # kernels/softmax_stream.cpp streams the row three times through 2 * batch tile buffers (the mask too, its
+        # broadcast row only) and recomputes x / e per pass, with the same LLK calls (bit-identical)
+        batch = next(b for b in (4, 3, 2, 1) if Wt % b == 0)
+        pages = [(2, 2 * batch), (3, 1), (4, 1), (25, 1), (26, 1)] + ([(17, 2)] if split else [(16, 2)])
+        if has_mask:
+            pages.append((1, 2 * batch))
+        if num_pad:
+            pages.append((5, num_pad))
+        if sum(n for _, n in pages) * page > STREAM_CB_L1_BYTES:
+            return None
 
     out = ttnn.allocate_tensor_on_device(s.shape, ttnn.float32, ttnn.TILE_LAYOUT, s.device(), mem)
     if split:
@@ -121,7 +134,7 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
     cfg.unpack_to_dest_mode = modes
     kernels = [
         ttnn.KernelDescriptor(
-            kernel_source=os.path.join(_KERNELS, "reader_softmax_rows.cpp"),
+            kernel_source=os.path.join(_KERNELS, "reader_softmax_stream.cpp" if stream else "reader_softmax_rows.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
             compile_time_args=reader_ct,
@@ -147,7 +160,7 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
             config=ttnn.WriterConfigDescriptor(),
         ),
         ttnn.KernelDescriptor(
-            kernel_source=os.path.join(_KERNELS, "softmax_rows.cpp"),
+            kernel_source=os.path.join(_KERNELS, "softmax_stream.cpp" if stream else "softmax_rows.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
             compile_time_args=shape_ct,
