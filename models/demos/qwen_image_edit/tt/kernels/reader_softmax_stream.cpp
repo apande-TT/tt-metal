@@ -24,6 +24,8 @@ void kernel_main() {
     // the first `cached` tiles of each row are kept in L1 (cb_cache) by pass 1 and re-read from there by passes
     // 2 and 3 (a multiple of batch): fewer DRAM reads of the row, the same bits
     const uint32_t cached = get_arg_val<uint32_t>(4);
+    // the mask can be non-zero only in tiles [0, mask_tiles) (a multiple of batch): no mask read past them
+    const uint32_t mask_tiles = get_arg_val<uint32_t>(5);
 
     constexpr uint32_t Wt = get_compile_time_arg_val(0);
     constexpr uint32_t Ht = get_compile_time_arg_val(1);
@@ -78,7 +80,8 @@ void kernel_main() {
         const uint32_t key = mask_batches == 1 ? 0 : r / Ht / H;
         for (uint32_t pass = 0; pass < 3; ++pass) {
             for (uint32_t wt = 0; wt < Wt; wt += batch) {
-                if constexpr (has_mask) {
+                const bool masked = wt < mask_tiles;
+                if (has_mask && masked) {
                     m.reserve_back(batch);
                     for (uint32_t k = 0; k < batch; ++k) {  // row 0 of face 0 (cols 0..15) and face 1 (cols 16..31)
                         const uint32_t pid = key * Wt + wt + k;
@@ -104,7 +107,7 @@ void kernel_main() {
                     noc_async_write(src, get_noc_addr(cache_base + wt * page), batch * page);
                     noc_async_write_barrier();
                 }
-                if constexpr (has_mask) {
+                if (has_mask && masked) {
                     m.push_back(batch);
                 }
                 in.push_back(batch);

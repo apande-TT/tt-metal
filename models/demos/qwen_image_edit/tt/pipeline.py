@@ -66,6 +66,7 @@ from models.demos.qwen_image_edit.tt.ln_rows import fused_ln_modulate
 from models.demos.qwen_image_edit.tt.rms_rows import fused_rms_norm
 from models.demos.qwen_image_edit.tt.rope_rows import fused_rope, fused_rope_split
 from models.demos.qwen_image_edit.tt.softmax_rows import fused_softmax_rows
+from models.demos.qwen_image_edit.tt import softmax_rows as _softmax_rows
 from models.demos.qwen_image_edit.tt.text_encoder import TtQwenTextEncoder
 from models.demos.qwen_image_edit.tt.tracker import InvocationTracker
 from models.demos.qwen_image_edit.tt.transformer import TtQwenImageTransformer
@@ -640,6 +641,8 @@ class QwenImageEditTT:
             full = torch.cat([m.to(torch.float32), torch.ones(p.B, 2 * p.S_lat)], dim=1)
             return _dp_sharded(d, full.reshape(p.B, 1, 1, -1))
 
+        # every joint mask below is 1 over its trailing 2 * S_lat image keys: the streamed softmax skips its add there
+        _softmax_rows.MASK_ZERO_TAIL_COLS = 2 * p.S_lat
         p.joint_mask_cond = None if p.cfg_split else joint_mask(p.te.mask_cond)
         p.joint_mask_uncond = None if p.cfg_split else joint_mask(p.te.mask_uncond)
         # CFG_BATCH while the batched pass's float32 hidden activation on one device fits CFG_BATCH_ACT_BYTES (100 MB at

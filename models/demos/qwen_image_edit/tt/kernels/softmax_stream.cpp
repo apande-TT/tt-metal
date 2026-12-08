@@ -62,19 +62,20 @@ inline void fill_padding(uint32_t pad_tile, uint32_t fill_bits, uint32_t d) {
 }
 
 // the next streamed x = s + bcast_row(mask) (or s) into DST d (DST 2 scratch), its padding <- fill_bits
+// masked: this tile's columns may carry a non-zero mask (else the mask is known 0 there and x = s exactly)
 template <bool has_mask>
-inline void load_x(uint32_t d, int32_t pt, uint32_t fill_bits) {
+inline void load_x(uint32_t d, int32_t pt, uint32_t fill_bits, bool masked) {
     CircularBuffer s(cb_s);
     CircularBuffer mask(cb_mask);
     s.wait_front(1);
-    if constexpr (has_mask) {
+    if (has_mask && masked) {
         mask.wait_front(1);
         unary_bcast_init<ckernel::BroadcastType::ROW>(cb_mask);
         unary_bcast<ckernel::BroadcastType::ROW>(cb_mask, 0, 2);
     }
     copy_init(cb_s);
     copy_tile(cb_s, 0, d);
-    if constexpr (has_mask) {
+    if (has_mask && masked) {
         add_binary_tile_init();
         add_binary_tile<ckernel::DstRoundingMode::NearestEven>(d, 2, d);
         mask.pop_front(1);
@@ -87,10 +88,10 @@ inline void load_x(uint32_t d, int32_t pt, uint32_t fill_bits) {
 
 // e = exp(x - bcast_col(mx)) of the next streamed tile into DST d (padding <- 0)
 template <bool has_mask>
-inline void load_e(uint32_t d, int32_t pt) {
+inline void load_e(uint32_t d, int32_t pt, bool masked) {
     constexpr uint32_t neg_inf_bits = 0xFF800000u;  // FillPad value of ttnn.max (-inf)
     constexpr uint32_t zero_bits = 0x00000000u;      // FillPad value of ttnn.sum (0.0)
-    load_x<has_mask>(d, pt, neg_inf_bits);
+    load_x<has_mask>(d, pt, neg_inf_bits, masked);
     copy_init(cb_mxb);
     copy_tile(cb_mxb, 0, 2);
     sub_exp_tile_init();
@@ -119,6 +120,7 @@ inline void finish_reduce(uint32_t cb_red) {
 void kernel_main() {
     const uint32_t num_rows = get_arg_val<uint32_t>(0);
     const uint32_t start_row = get_arg_val<uint32_t>(1);
+    const uint32_t mask_tiles = get_arg_val<uint32_t>(2);  // the mask can be non-zero only in tiles [0, mask_tiles)
 
     constexpr uint32_t Wt = get_compile_time_arg_val(0);
     constexpr uint32_t Ht = get_compile_time_arg_val(1);
@@ -152,7 +154,7 @@ void kernel_main() {
         // pass 1: mx = max over the row's x tiles
         tile_regs_acquire();
         for (uint32_t wt = 0; wt < Wt; ++wt) {
-            load_x<has_mask>(wt == 0 ? 0 : 1, pad_tile(wt), neg_inf_bits);
+            load_x<has_mask>(wt == 0 ? 0 : 1, pad_tile(wt), neg_inf_bits, wt < mask_tiles);
             if (wt > 0) {
                 binary_max_tile_init();
                 binary_max_tile(0, 1, 0);
@@ -177,7 +179,7 @@ void kernel_main() {
         // pass 2: den = sum over the row's e tiles
         tile_regs_acquire();
         for (uint32_t wt = 0; wt < Wt; ++wt) {
-            load_e<has_mask>(wt == 0 ? 0 : 1, pad_tile(wt));
+            load_e<has_mask>(wt == 0 ? 0 : 1, pad_tile(wt), wt < mask_tiles);
             if (wt > 0) {
                 add_binary_tile_init();
                 add_fold_tile<1>(0, 1);
@@ -207,7 +209,7 @@ void kernel_main() {
         for (uint32_t wt = 0; wt < Wt; ++wt) {
             out.reserve_back(1);
             tile_regs_acquire();
-            load_e<has_mask>(0, pad_tile(wt));
+            load_e<has_mask>(0, pad_tile(wt), wt < mask_tiles);
             unary_bcast_init<ckernel::BroadcastType::COL>(cb_den);
             unary_bcast<ckernel::BroadcastType::COL>(cb_den, 0, 1);
             copy_init(cb_rcp);

@@ -34,6 +34,9 @@ _CB_L1_BYTES = 1280 * 1024
 STREAM_CB_L1_BYTES = 256 * 1024
 # and the L1 the streamed kernel may keep of each row (its first tiles), read from DRAM once instead of three times
 STREAM_ROW_CACHE_BYTES = 384 * 1024
+# the trailing mask columns the caller knows are 0 (the denoise joint attention's image keys: its mask is 1 there), so
+# the streamed kernel skips the mask add on those tiles (x + 0.0 = x); set by the pipeline, 0 = none known
+MASK_ZERO_TAIL_COLS = 0
 
 
 def fused_softmax_rows(s, mask_add, mem, split_mem=None):
@@ -83,6 +86,10 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
         cached = min(Wt, STREAM_ROW_CACHE_BYTES // page) // batch * batch
         if cached:
             pages.append((6, cached))
+    mask_tiles = Wt
+    if stream and has_mask and 0 < MASK_ZERO_TAIL_COLS < Sk:
+        live = -(-(Sk - MASK_ZERO_TAIL_COLS) // 32)  # tiles holding any column the mask may make non-zero
+        mask_tiles = min(Wt, -(-live // batch) * batch)
 
     out = ttnn.allocate_tensor_on_device(s.shape, ttnn.float32, ttnn.TILE_LAYOUT, s.device(), mem)
     if split:
@@ -117,13 +124,13 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
         for r in group.ranges():
             for x in range(r.start.x, r.end.x + 1):
                 for y in range(r.start.y, r.end.y + 1):
-                    rd_rt[x][y] = [s.buffer_address(), mask_addr, per, start] + ([cached] if stream else [])
+                    rd_rt[x][y] = [s.buffer_address(), mask_addr, per, start] + ([cached, mask_tiles] if stream else [])
                     wr_rt[x][y] = (
                         [hi.buffer_address(), lo.buffer_address(), per * Wt, start * Wt, 0]
                         if split
                         else [out.buffer_address(), per * Wt, start * Wt]
                     )
-                    cp_rt[x][y] = [per, start]
+                    cp_rt[x][y] = [per, start] + ([mask_tiles] if stream else [])
                     start += per
     shape_ct = [Wt, Ht, H, mask_batches, int(has_mask), w_mod, h_mod]
     reader_ct = shape_ct + [batch] + list(ttnn.TensorAccessorArgs(s).get_compile_time_args())
