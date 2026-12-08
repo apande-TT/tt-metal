@@ -249,14 +249,13 @@ def fused_lane_linear(parts, w, lanes, mem):
 
 def fused_lane_linear_patterns(parts, w, lane_lists, mem, bias=None):
     """fused_lane_linear over 1 or 3 lane patterns in one program; with 3, the elementwise median of the three
-    patterns' products (split_linear's vote), the weight block and limbs loaded once for all of them. bias (3
-    patterns only): float32 [1, 1, 32, N] TILE, the bias in every row, added to the median by one float32 add
-    (round to nearest even), as a ttnn.add of the [1, 1, 1, N] bias after the vote would."""
+    patterns' products (split_linear's vote), the weight block and limbs loaded once for all of them. bias:
+    float32 [1, 1, 32, N] TILE, the bias in every row, added to the median (1 pattern: to the sum) by one float32
+    add (round to nearest even), as a ttnn.add of the [1, 1, 1, N] bias after the vote would."""
     if len(lane_lists) not in (1, 3):
         return None
     if bias is not None and (
-        len(lane_lists) != 3
-        or bias.dtype != ttnn.float32
+        bias.dtype != ttnn.float32
         or bias.layout != ttnn.TILE_LAYOUT
         or bias.is_sharded()
         or [int(v) for v in bias.padded_shape][-2:] != [_TILE, int(w.padded_shape[-1])]

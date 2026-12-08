@@ -134,6 +134,25 @@ void kernel_main() {
                                 add_binary_tile<ckernel::DstRoundingMode::NearestEven>(j, prod + j, j);
                             }
                         }
+                        if constexpr (patterns == 1 && has_bias) {
+                            if (last) {
+                                // one pattern: the finished sums + the columns' bias tiles (front of cb_bias, one
+                                // float32 RNE add each), the add a separate ttnn.add of the bias would make
+                                CircularBuffer bias(cb_bias);
+                                bias.wait_front(w);
+                                reconfig_data_format_srca(cb_b, cb_bias);
+                                copy_init(cb_bias);
+                                for (uint32_t j = 0; j < w; ++j) {
+                                    copy_tile(cb_bias, j, prod + j);
+                                }
+                                reconfig_data_format_srca(cb_bias, cb_b);
+                                add_binary_tile_init();
+                                for (uint32_t j = 0; j < w; ++j) {
+                                    add_binary_tile<ckernel::DstRoundingMode::NearestEven>(j, prod + j, j);
+                                }
+                                bias.pop_front(w);
+                            }
+                        }
                         tile_regs_commit();
                         if (!first) {
                             acc.pop_front(w);
@@ -152,6 +171,13 @@ void kernel_main() {
         }
         a.pop_front(limbs * Kt);
         b.pop_front(csize * Kt);
+        if constexpr (patterns == 1 && has_bias) {
+            if (nt1 - nt0 < csize) {
+                CircularBuffer bias(cb_bias);
+                bias.wait_front(csize - (nt1 - nt0));
+                bias.pop_front(csize - (nt1 - nt0));  // a short last chunk's unused tail
+            }
+        }
         if constexpr (patterns == 3) {
             // per output column: the median of the three patterns' sums
             const uint32_t ncols = nt1 - nt0;
