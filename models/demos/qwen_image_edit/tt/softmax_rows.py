@@ -32,6 +32,8 @@ _TT_METAL = os.environ.get("TT_METAL_HOME", "")
 _CB_L1_BYTES = 1280 * 1024
 # and the streamed kernel's buffers (a few tiles: fits beside the L1 tensors live during the attention)
 STREAM_CB_L1_BYTES = 256 * 1024
+# and the L1 the streamed kernel may keep of each row (its first tiles), read from DRAM once instead of three times
+STREAM_ROW_CACHE_BYTES = 384 * 1024
 
 
 def fused_softmax_rows(s, mask_add, mem, split_mem=None):
@@ -65,6 +67,7 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
     if num_pad:
         pages.append((5, num_pad))  # padding masks: right, bottom, corner (those present)
     stream = sum(n for _, n in pages) * page > _CB_L1_BYTES
+    cached = 0
     if stream:
         # a row (and the mask row) longer than one core's L1 holds (e.g. Sk = 9696 at 1024 x 1024: 303 tiles):
         # kernels/softmax_stream.cpp streams the row three times through 2 * batch tile buffers (the mask too, its
@@ -77,6 +80,9 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
             pages.append((5, num_pad))
         if sum(n for _, n in pages) * page > STREAM_CB_L1_BYTES:
             return None
+        cached = min(Wt, STREAM_ROW_CACHE_BYTES // page) // batch * batch
+        if cached:
+            pages.append((6, cached))
 
     out = ttnn.allocate_tensor_on_device(s.shape, ttnn.float32, ttnn.TILE_LAYOUT, s.device(), mem)
     if split:
@@ -111,7 +117,7 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
         for r in group.ranges():
             for x in range(r.start.x, r.end.x + 1):
                 for y in range(r.start.y, r.end.y + 1):
-                    rd_rt[x][y] = [s.buffer_address(), mask_addr, per, start]
+                    rd_rt[x][y] = [s.buffer_address(), mask_addr, per, start] + ([cached] if stream else [])
                     wr_rt[x][y] = (
                         [hi.buffer_address(), lo.buffer_address(), per * Wt, start * Wt, 0]
                         if split

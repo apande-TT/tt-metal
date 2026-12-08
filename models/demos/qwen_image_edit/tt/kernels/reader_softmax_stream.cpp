@@ -21,6 +21,9 @@ void kernel_main() {
     const uint32_t mask_addr = get_arg_val<uint32_t>(1);
     const uint32_t num_rows = get_arg_val<uint32_t>(2);
     const uint32_t start_row = get_arg_val<uint32_t>(3);
+    // the first `cached` tiles of each row are kept in L1 (cb_cache) by pass 1 and re-read from there by passes
+    // 2 and 3 (a multiple of batch): fewer DRAM reads of the row, the same bits
+    const uint32_t cached = get_arg_val<uint32_t>(4);
 
     constexpr uint32_t Wt = get_compile_time_arg_val(0);
     constexpr uint32_t Ht = get_compile_time_arg_val(1);
@@ -36,6 +39,7 @@ void kernel_main() {
     constexpr uint32_t cb_s = 2;  // streamed logit tiles
     constexpr uint32_t cb_mask = 1;
     constexpr uint32_t cb_pad = 5;
+    constexpr uint32_t cb_cache = 6;  // the row's cached tiles (never pushed: the compute kernel does not see it)
     const uint32_t page = get_local_cb_interface(cb_s).fifo_page_size;
     const auto s = TensorAccessor(s_args, s_addr);
     const auto mask = TensorAccessor(mask_args, mask_addr);
@@ -43,6 +47,7 @@ void kernel_main() {
     Noc noc;
     DataflowBuffer in(cb_s);
     DataflowBuffer m(cb_mask);
+    const uint32_t cache_base = cached ? get_write_ptr(cb_cache) : 0;
     if constexpr (w_mod != 0 || h_mod != 0) {  // right, bottom, corner (those present), as fill_pad's masks
         constexpr uint32_t one = 0x3F800000u;  // fill_pad's MASK_VALUE for float32
         constexpr uint32_t num_pad = (w_mod != 0) + (h_mod != 0) + (w_mod != 0 && h_mod != 0);
@@ -83,10 +88,22 @@ void kernel_main() {
                     }
                 }
                 in.reserve_back(batch);
-                for (uint32_t k = 0; k < batch; ++k) {
-                    noc.async_read(s, in, page, {.page_id = r * Wt + wt + k}, {.offset_bytes = k * page});
+                const bool hit = wt < cached;  // cached is a multiple of batch: a whole batch hits or misses
+                if (hit && pass > 0) {
+                    const uint32_t dst = get_write_ptr(cb_s);
+                    noc_async_read(get_noc_addr(cache_base + wt * page), dst, batch * page);
+                    noc_async_read_barrier();
+                } else {
+                    for (uint32_t k = 0; k < batch; ++k) {
+                        noc.async_read(s, in, page, {.page_id = r * Wt + wt + k}, {.offset_bytes = k * page});
+                    }
                 }
                 noc.async_read_barrier();
+                if (hit && pass == 0) {
+                    const uint32_t src = get_write_ptr(cb_s);
+                    noc_async_write(src, get_noc_addr(cache_base + wt * page), batch * page);
+                    noc_async_write_barrier();
+                }
                 if constexpr (has_mask) {
                     m.push_back(batch);
                 }
