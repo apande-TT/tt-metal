@@ -325,10 +325,12 @@ MCAST_LIMB_BMM_B_LO = False
 
 def _limb_matmul(ah, al, bh, bl):
     """_precise.MATMUL_FN: fused_limb_bmm, else (MCAST_LIMB_BMM) _mcast_limb_bmm, else None (the stub's ttnn ops)."""
-    if al is ah:  # a hi-only a (softmax_rows hi_only: (hi, hi)): only the a_lo-free multicast product is exact
-        y = fused_limb_bmm_mcast(ah, al, bh, bl, ttnn.DRAM_MEMORY_CONFIG, False, MCAST_LIMB_BMM_B_LO)
+    if al is ah or bl is bh:  # hi-only limbs ((hi, hi)): only the matching lo-free multicast product is exact
+        if (al is ah and MCAST_LIMB_BMM_A_LO) or (bl is bh and MCAST_LIMB_BMM_B_LO):
+            raise RuntimeError("hi-only limbs reached a P @ V configured to read the lo limb")
+        y = fused_limb_bmm_mcast(ah, al, bh, bl, ttnn.DRAM_MEMORY_CONFIG, MCAST_LIMB_BMM_A_LO, MCAST_LIMB_BMM_B_LO)
         if y is None:
-            raise RuntimeError("hi-only P limbs reached a P @ V that reads the lo limb")
+            raise RuntimeError("hi-only limbs reached a P @ V that reads the lo limb")
         return y
     y = fused_limb_bmm(ah, al, bh, bl, ttnn.DRAM_MEMORY_CONFIG)
     if y is None and FUSED_LIMB_BMM_MCAST:
@@ -433,6 +435,7 @@ class QwenImageEditTT:
         # batch 8) attends in query row blocks of at most that; at 256 x 256 and batch 32 they are whole
         _tr_attention.ATTEND_LOGITS_BYTES = 171 * 1024 * 1024  # 768-row blocks at 1024 x 1024 (24 tile rows)
         _tr_attention.ATTEND_MERGE_TAIL = True  # the 480-row tail block folded into the last one (1248 rows)
+        _tr_attention.V_HI_ONLY = not MCAST_LIMB_BMM_B_LO  # V's lo limb not made when the (row-blocked) P @ V drops it
         # the block stack's sharded weights (modulation) tilized on the host (see tt/upload.py)
         _tr_ccl.FROM_TORCH_FN = host_tiled_from_torch
         with _tr_ccl.tp_axis(TP_AXIS):  # TP=8 over mesh axis 0, replicated over axis 1 (see _ccl)
