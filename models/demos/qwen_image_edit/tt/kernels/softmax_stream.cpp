@@ -298,7 +298,35 @@ void kernel_main() {
         }
 
         // pass 3: p = e / bcast_col(den) (or its bf16 limbs)
-        for (uint32_t wt = w0; wt < w1; ++wt) {
+        if constexpr (ecache && split && !split_lo) {
+            // hi limb only, e cached: den (DST 0) and r (DST 1) loaded once per pair of tiles, the pair's e in DST 2 / 3
+            // divided in place -- the same SFPU quotient and rounding per element as the one-tile path
+            for (uint32_t wt = w0; wt < w1; wt += 2) {
+                const uint32_t n = w1 - wt >= 2 ? 2 : 1;
+                tile_regs_acquire();
+                unary_bcast_init<ckernel::BroadcastType::COL>(cb_den);
+                unary_bcast<ckernel::BroadcastType::COL>(cb_den, 0, 0);
+                copy_init(cb_rcp);
+                copy_tile(cb_rcp, 0, 1);
+                copy_init(cb_cache);
+                for (uint32_t i = 0; i < n; ++i) {
+                    copy_tile(cb_cache, wt - w0 + i, 2 + i);
+                }
+                div_binary_tile_init();
+                for (uint32_t i = 0; i < n; ++i) {
+                    div_by_recip_hi_tile(2 + i, 0, 2 + i);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t i = 0; i < n; ++i) {  // one tile per cb push (the cb's page count need not be even)
+                    out.reserve_back(1);
+                    pack_tile(2 + i, cb_out);
+                    out.push_back(1);
+                }
+                tile_regs_release();
+            }
+        }
+        for (uint32_t wt = w0; wt < w1 && !(ecache && split && !split_lo); ++wt) {
             out.reserve_back(1);
             tile_regs_acquire();
             if constexpr (ecache) {
@@ -327,7 +355,7 @@ void kernel_main() {
                 if constexpr (split_lo) {
                     div_by_recip_split_tile(0, 1, 0);  // DST 2 <- hi, DST 0 <- lo
                 } else {
-                    div_by_recip_hi_tile(0, 1);  // DST 2 <- hi
+                    div_by_recip_hi_tile(0, 1, 2);  // DST 2 <- hi
                 }
                 tile_regs_commit();
                 tile_regs_wait();

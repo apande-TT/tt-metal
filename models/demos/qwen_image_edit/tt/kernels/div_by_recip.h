@@ -105,7 +105,7 @@ inline void calculate_div_by_recip_split(
 // no lo store, and no b == 0 cases -- a softmax denominator is >= 1 (the row max contributes exp(0) = 1)
 template <int ITERATIONS = 8>
 inline void calculate_div_by_recip_hi(
-    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t /* dst_index_out */) {
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     constexpr std::uint32_t dst_tile_size_sfpi = 32;
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
@@ -122,7 +122,7 @@ inline void calculate_div_by_recip_hi(
         sfpi::vFloat hi = sfpi::as<sfpi::vFloat>(b);
         v_if(sfpi::exexp(result, sfpi::ExponentMode::Biased) == 0) { hi = 0.0f; }
         v_endif;
-        sfpi::dst_reg[(dst_index_in1 + 1) * dst_tile_size_sfpi] = hi;
+        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = hi;
         sfpi::dst_reg++;
     }
 }
@@ -158,8 +158,9 @@ ALWI void div_by_recip_split_tile(uint32_t idst0, uint32_t idst1, uint32_t odst)
         VectorMode::RC)));
 }
 
-// div_by_recip_split_tile's hi limb alone -> tile b + 1 (softmax denominators only: b >= 1)
-ALWI void div_by_recip_hi_tile(uint32_t idst0, uint32_t idst1) {
+// div_by_recip_split_tile's hi limb alone -> tile out (r read from tile b + 1; softmax denominators only: b >= 1);
+// out may be a itself (in place)
+ALWI void div_by_recip_hi_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
     MATH((SFPU_BINARY_CALL(
-        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_div_by_recip_hi, (8 /* ITERATIONS */), idst0, idst1, idst1 + 1, VectorMode::RC)));
+        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_div_by_recip_hi, (8 /* ITERATIONS */), idst0, idst1, odst, VectorMode::RC)));
 }
