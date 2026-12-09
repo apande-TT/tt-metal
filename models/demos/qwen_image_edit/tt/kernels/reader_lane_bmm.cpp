@@ -33,7 +33,9 @@ void kernel_main() {
     // R: a's row blocks per unit (unit u = rows [(u / chunks) * R, + R), all in one batch item since R | Mt); each b
     // column read is shared by the R rows (lane_bmm.cpp's one-lane path; 1 everywhere else)
     constexpr uint32_t R = get_compile_time_arg_val(7);
-    constexpr auto a0_args = TensorAccessorArgs<8>();
+    // 0: hi limbs only (lane_bmm.cpp TERMS == 1: the lo limbs' CB slots are left unread); 1: both limbs
+    constexpr uint32_t read_lo = get_compile_time_arg_val(8);
+    constexpr auto a0_args = TensorAccessorArgs<9>();
     constexpr auto a1_args = TensorAccessorArgs<a0_args.next_compile_time_args_offset()>();
     constexpr auto b0_args = TensorAccessorArgs<a1_args.next_compile_time_args_offset()>();
     constexpr auto b1_args = TensorAccessorArgs<b0_args.next_compile_time_args_offset()>();
@@ -75,7 +77,10 @@ void kernel_main() {
             const uint32_t a_base = (rb + r) * Kt;
             for (uint32_t kt = 0; kt < Kt; ++kt) {
                 noc.async_read(a0, da, page, {.page_id = a_base + kt}, {.offset_bytes = (r * Kt + kt) * page});
-                noc.async_read(a1, da, page, {.page_id = a_base + kt}, {.offset_bytes = ((R + r) * Kt + kt) * page});
+                if constexpr (read_lo) {
+                    noc.async_read(
+                        a1, da, page, {.page_id = a_base + kt}, {.offset_bytes = ((R + r) * Kt + kt) * page});
+                }
             }
         }
         noc.async_read_barrier();
@@ -86,7 +91,9 @@ void kernel_main() {
             for (uint32_t kt = 0; kt < Kt; ++kt) {
                 const uint32_t id = transpose_b ? (bt * Nt + nt) * Kt + kt : (bt * Kt + kt) * Nt + nt;
                 noc.async_read(b0, db, page, {.page_id = id}, {.offset_bytes = kt * page});
-                noc.async_read(b1, db, page, {.page_id = id}, {.offset_bytes = (Kt + kt) * page});
+                if constexpr (read_lo) {
+                    noc.async_read(b1, db, page, {.page_id = id}, {.offset_bytes = (Kt + kt) * page});
+                }
             }
             noc.async_read_barrier();
             db.push_back(2 * Kt);

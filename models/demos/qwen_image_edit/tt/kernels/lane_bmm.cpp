@@ -39,6 +39,10 @@ void kernel_main() {
     constexpr uint32_t R = get_compile_time_arg_val(7);
     static_assert(lanes == 1 || R == 1, "row groups only on the one-lane path");
     static_assert(R <= 8, "one float32 DEST tile per row");
+    // limb terms of the one-lane path: 3 = hi.hi + hi.lo + lo.hi; 1 = hi.hi only (at LoFi the lo terms, ~2^-8 of the
+    // product, sit under the hi.hi product's own rounding; the reader then skips the lo limbs)
+    constexpr uint32_t TERMS = get_compile_time_arg_val(8);
+    static_assert(TERMS == 3 || (TERMS == 1 && lanes == 1), "hi-only products on the one-lane path only");
     // (lane_program runs the one-lane path with R <= 4 half-sync: its R row tiles fit one float32 DEST half, so the
     // packer drains one column while the next column's products run)
     // float32 DEST tiles beside the sum: 7 with the full-sync DEST (lane_program sets dst_full_sync_en)
@@ -77,7 +81,7 @@ void kernel_main() {
                 b.wait_front(2 * Kt);
                 out.reserve_back(R);
                 tile_regs_acquire();
-                for (uint32_t s = 0; s < 3; ++s) {
+                for (uint32_t s = 0; s < TERMS; ++s) {
                     const uint32_t i = s == 2 ? 1 : 0;
                     const uint32_t j = s == 1 ? 1 : 0;
                     for (uint32_t kt = 0; kt < Kt; ++kt) {

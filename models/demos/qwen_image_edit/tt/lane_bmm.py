@@ -72,12 +72,16 @@ def _balanced_chunks(rows, n_t, cores_n, n_copies):
     return best
 
 
-def fused_lane_bmm(pa, pb, lanes, transpose_b, mem, fidelity=None, n_lanes=_LANES):
+def fused_lane_bmm(pa, pb, lanes, transpose_b, mem, fidelity=None, n_lanes=_LANES, terms=3):
     """pa, pb: (hi, lo) bf16 TILE limbs of a [..., M, K] and b [..., K, N] ([..., N, K] if transpose_b),
     same batch dims; lanes: lane id of each of a's K entries. -> float32 [..., M, N] in `mem`.
     n_lanes < 8 (a divisor of 8): the K entries regrouped into n_lanes lanes (lane % n_lanes), 3 * n_lanes lane
     products per output tile instead of 24 (each tile dot then sums 32 / n_lanes nonzeros, no longer exact).
+    terms 1 (n_lanes == 1 only): the hi.hi product alone (the lo limbs not read), for a LoFi product whose rounding
+    already exceeds the lo terms.
     None when the operands do not fit the kernel (the caller then runs the stock path)."""
+    if terms != 3 and (terms != 1 or n_lanes != 1):
+        return None
     k_t = int(pa[0].padded_shape[-1]) // _TILE if len(pa) == 2 else 0
     if _LANES % n_lanes:
         return None
@@ -96,17 +100,30 @@ def fused_lane_bmm(pa, pb, lanes, transpose_b, mem, fidelity=None, n_lanes=_LANE
         fidelity,
         n_lanes,
         _row_group(m_t, n_lanes),
+        terms,
     )
 
 
 def lane_program(
-    pa, pb, transpose_b, mem, diag_fn, n_diag, n_copies, compute_kernel, fidelity=None, n_lanes=_LANES, row_group=1
+    pa,
+    pb,
+    transpose_b,
+    mem,
+    diag_fn,
+    n_diag,
+    n_copies,
+    compute_kernel,
+    fidelity=None,
+    n_lanes=_LANES,
+    row_group=1,
+    terms=3,
 ):
     """One exact-lane product program over two-limb operands (reader_lane_bmm.cpp + compute_kernel + the
     stock tile writer): diag_fn(device) -> the n_diag diagonal lane tiles, n_copies lane-copy tiles per row
     block in cb 3. -> float32 [..., M, N] in `mem`, or None when the operands do not fit the kernel.
     row_group R > 1 (lane_bmm.cpp's one-lane path; R | M / 32): a work unit is R row blocks sharing every b column
-    read, written by writer_lane_bmm.cpp."""
+    read, written by writer_lane_bmm.cpp.
+    terms 1 (lane_bmm.cpp's one-lane path): hi.hi only, the lo limbs left unread."""
     if len(pa) != 2 or len(pb) != 2:
         return None
     a_s, b_s = [int(v) for v in pa[0].padded_shape], [int(v) for v in pb[0].padded_shape]
@@ -182,7 +199,7 @@ def lane_program(
             kernel_source=os.path.join(_KERNELS, "reader_lane_bmm.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=ct + [n_diag, R] + acc,
+            compile_time_args=ct + [n_diag, R, 0 if terms == 1 else 1] + acc,
             runtime_args=rd_rt,
             config=ttnn.ReaderConfigDescriptor(),
         ),
@@ -204,7 +221,7 @@ def lane_program(
             kernel_source=os.path.join(_KERNELS, compute_kernel),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=ct + [n_lanes, R],
+            compile_time_args=ct + [n_lanes, R, terms],
             runtime_args=cp_rt,
             config=cfg,
         ),
