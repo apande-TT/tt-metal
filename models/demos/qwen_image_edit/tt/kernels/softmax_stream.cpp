@@ -176,6 +176,7 @@ void kernel_main() {
     constexpr uint32_t w_mod = get_compile_time_arg_val(5);  // Sk % 32 (0: no right padding)
     constexpr uint32_t h_mod = get_compile_time_arg_val(6);  // Sq % 32 (0: no bottom padding)
     constexpr bool split = get_compile_time_arg_val(7) != 0;  // write p's bf16 limbs (hi, lo) instead of p
+    constexpr bool split_lo = get_compile_time_arg_val(7) != 2;  // 2: the hi limb alone (lo not packed)
     constexpr uint32_t group = get_compile_time_arg_val(8);   // cores sharing each row
     constexpr bool ecache = get_compile_time_arg_val(9) != 0;  // all of [w0, w1) cached in L1 (see above)
     constexpr uint32_t num_pad = (w_mod != 0) + (h_mod != 0) + (w_mod != 0 && h_mod != 0);
@@ -320,15 +321,21 @@ void kernel_main() {
                 out.push_back(1);
             } else {
                 CircularBuffer lo(cb_lo);
-                lo.reserve_back(1);
+                if constexpr (split_lo) {
+                    lo.reserve_back(1);
+                }
                 div_by_recip_split_tile(0, 1, 0);  // DST 2 <- hi, DST 0 <- lo
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_tile(2, cb_out);
-                pack_tile(0, cb_lo);
+                if constexpr (split_lo) {
+                    pack_tile(0, cb_lo);
+                }
                 tile_regs_release();
                 out.push_back(1);
-                lo.push_back(1);
+                if constexpr (split_lo) {
+                    lo.push_back(1);
+                }
             }
         }
         rcp.pop_front(1);

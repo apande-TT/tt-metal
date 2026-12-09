@@ -28,7 +28,8 @@ void kernel_main() {
     // then the group's cores' NOC (x, y), in group order
 
     constexpr uint32_t Wt = get_compile_time_arg_val(0);
-    constexpr bool split = get_compile_time_arg_val(1) != 0;
+    // 1: p's limbs hi (cb 16) and lo (cb 17); 2: the hi limb alone; 0: p
+    constexpr bool split = get_compile_time_arg_val(1) == 1;
     constexpr uint32_t group = get_compile_time_arg_val(2);
     constexpr uint32_t sem_max_id = get_compile_time_arg_val(3);
     constexpr uint32_t sem_sum_id = get_compile_time_arg_val(4);

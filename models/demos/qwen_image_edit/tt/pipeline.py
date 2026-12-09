@@ -325,6 +325,11 @@ MCAST_LIMB_BMM_B_LO = False
 
 def _limb_matmul(ah, al, bh, bl):
     """_precise.MATMUL_FN: fused_limb_bmm, else (MCAST_LIMB_BMM) _mcast_limb_bmm, else None (the stub's ttnn ops)."""
+    if al is ah:  # a hi-only a (softmax_rows hi_only: (hi, hi)): only the a_lo-free multicast product is exact
+        y = fused_limb_bmm_mcast(ah, al, bh, bl, ttnn.DRAM_MEMORY_CONFIG, False, MCAST_LIMB_BMM_B_LO)
+        if y is None:
+            raise RuntimeError("hi-only P limbs reached a P @ V that reads the lo limb")
+        return y
     y = fused_limb_bmm(ah, al, bh, bl, ttnn.DRAM_MEMORY_CONFIG)
     if y is None and FUSED_LIMB_BMM_MCAST:
         y = fused_limb_bmm_mcast(ah, al, bh, bl, ttnn.DRAM_MEMORY_CONFIG, MCAST_LIMB_BMM_A_LO, MCAST_LIMB_BMM_B_LO)
@@ -483,6 +488,10 @@ class QwenImageEditTT:
         _tr_attention.QK_NORM_L1 = True  # the q / k norm and RoPE intermediates in L1
         _tr_attention.QK_ROPE_L1 = True  # and the normalised q / k and the RoPE products as well
         _tr_attention.SOFTMAX_FN = fused_softmax_rows  # and the whole softmax as one bit-identical C++ kernel
+        if not MCAST_LIMB_BMM_A_LO:  # whose streamed rows' P lo limb is then not written (the P @ V never reads it)
+            _tr_attention.SOFTMAX_FN = lambda s, m, mem, split_mem=None: fused_softmax_rows(
+                s, m, mem, split_mem, hi_only=True
+            )
         # writing P's bf16 limbs for P @ V straight from the softmax (no P round trip): -786 ms per 1024 request and a
         # clean 50-step PCC run (2026-11-17). Its variants that paired tiles per DEST acquire hung the e2e PCC run, so
         # the split tail stays unpaired

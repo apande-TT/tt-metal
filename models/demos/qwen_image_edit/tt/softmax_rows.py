@@ -63,12 +63,14 @@ def _stream_groups(rows, units, batch, cores, cache_tiles):
     return best[1], best[2]
 
 
-def fused_softmax_rows(s, mask_add, mem, split_mem=None):
+def fused_softmax_rows(s, mask_add, mem, split_mem=None, hi_only=False):
     """s [N, H, Sq, Sk] float32 TILE (interleaved), mask_add [N or 1, 1, 1, Sk] float32 TILE or None
     -> softmax(s + mask_add, dim=-1) float32 TILE in `mem`, bit-identical to the ttnn op chain (padding too).
     split_mem: -> (p, (hi, lo)) with p's bf16 limbs in split_mem, made as limb_split.fused_split_bf16 makes them,
     and p itself allocated but NOT written -- for a caller whose only use of p is that split. None when a row does
-    not fit one core's L1 (the caller runs the op chain)."""
+    not fit one core's L1 (the caller runs the op chain).
+    hi_only (with split_mem; streamed rows only, else ignored): the lo limb is neither computed into a tensor nor
+    written -> (p, (hi, hi)): for a consumer that reads only the hi limb (the a_lo-free P @ V)."""
     N, H, Sq, Sk = (int(d) for d in s.shape)
     assert s.dtype == ttnn.float32 and s.layout == ttnn.TILE_LAYOUT, "float32 TILE logits"
     Wt, Ht = int(s.padded_shape[-1]) // 32, int(s.padded_shape[-2]) // 32
@@ -126,10 +128,13 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
         live = -(-(Sk - MASK_ZERO_TAIL_COLS) // 32)  # tiles holding any column the mask may make non-zero
         mask_tiles = min(Wt, -(-live // batch) * batch)
 
+    hi_only = bool(hi_only and split and stream)
     out = ttnn.allocate_tensor_on_device(s.shape, ttnn.float32, ttnn.TILE_LAYOUT, s.device(), mem)
     if split:
         hi = ttnn.allocate_tensor_on_device(s.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, s.device(), split_mem)
-        lo = ttnn.allocate_tensor_on_device(s.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, s.device(), split_mem)
+        lo = hi if hi_only else ttnn.allocate_tensor_on_device(
+            s.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, s.device(), split_mem
+        )
     device = s.device()
     grid = device.compute_with_storage_grid_size()
     all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
@@ -200,7 +205,8 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
                         start += per
     shape_ct = [Wt, Ht, H, mask_batches, int(has_mask), w_mod, h_mod]
     reader_ct = shape_ct + [batch] + list(ttnn.TensorAccessorArgs(s).get_compile_time_args())
-    shape_ct = shape_ct + [int(split)] + ([group, int(ecache)] if stream else [])
+    split_ct = 2 if hi_only else int(split)  # 2: hi limb only
+    shape_ct = shape_ct + [split_ct] + ([group, int(ecache)] if stream else [])
     reader_ct += list(ttnn.TensorAccessorArgs(mask_add if has_mask else s).get_compile_time_args())
     # as binary_ng / unary / the accurate fp32 reduce: float32 inputs unpacked to DEST, float32 DEST, precise SFPU
     cfg = ttnn.ComputeConfigDescriptor()
@@ -224,7 +230,7 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
             kernel_source=os.path.join(_KERNELS, "writer_softmax_stream.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[Wt, int(split), group, 0, 1]
+            compile_time_args=[Wt, split_ct, group, 0, 1]
             + list(ttnn.TensorAccessorArgs(dst0).get_compile_time_args())
             + list(ttnn.TensorAccessorArgs(dst1).get_compile_time_args()),
             runtime_args=wr_rt,
@@ -265,6 +271,6 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
     )
     prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
     if split:
-        ttnn.generic_op([s] + ([mask_add] if has_mask else []) + [hi, lo], prog)
+        ttnn.generic_op([s] + ([mask_add] if has_mask else []) + ([hi] if hi_only else [hi, lo]), prog)
         return out, (hi, lo)
     return ttnn.generic_op([s] + ([mask_add] if has_mask else []) + [out], prog)
