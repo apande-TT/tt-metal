@@ -22,6 +22,8 @@ void kernel_main() {
     const uint32_t core_index = get_arg_val<uint32_t>(3);
     const uint32_t sender_x = get_arg_val<uint32_t>(4);
     const uint32_t sender_y = get_arg_val<uint32_t>(5);
+    // 0: a's lo limb is not read (limb_bmm_mc.cpp A_LO 0: ah @ bh + ah @ bl only; its cb 0 slots are left unread)
+    const uint32_t read_al = get_arg_val<uint32_t>(6);
 
     constexpr uint32_t Mt = get_compile_time_arg_val(0);
     constexpr uint32_t Kt = get_compile_time_arg_val(1);
@@ -76,8 +78,10 @@ void kernel_main() {
                 const uint32_t base = (bt * Mt + r0 + j) * Kt + k0;
                 for (uint32_t kk = 0; kk < KC; ++kk) {
                     noc.async_read(ah, da, page, {.page_id = base + kk}, {.offset_bytes = (2 * j * KC + kk) * page});
-                    noc.async_read(
-                        al, da, page, {.page_id = base + kk}, {.offset_bytes = ((2 * j + 1) * KC + kk) * page});
+                    if (read_al) {
+                        noc.async_read(
+                            al, da, page, {.page_id = base + kk}, {.offset_bytes = ((2 * j + 1) * KC + kk) * page});
+                    }
                 }
             }
             noc.async_read_barrier();
