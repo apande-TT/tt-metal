@@ -432,6 +432,7 @@ class QwenImageEditTT:
         # an attention whose float32 logits pass 128 MB per device (a large image area: 2.2 GB at 1024 x 1024 and
         # batch 8) attends in query row blocks of at most that; at 256 x 256 and batch 32 they are whole
         _tr_attention.ATTEND_LOGITS_BYTES = 171 * 1024 * 1024  # 768-row blocks at 1024 x 1024 (24 tile rows)
+        _tr_attention.ATTEND_MERGE_TAIL = True  # the 480-row tail block folded into the last one (1248 rows)
         # the block stack's sharded weights (modulation) tilized on the host (see tt/upload.py)
         _tr_ccl.FROM_TORCH_FN = host_tiled_from_torch
         with _tr_ccl.tp_axis(TP_AXIS):  # TP=8 over mesh axis 0, replicated over axis 1 (see _ccl)
