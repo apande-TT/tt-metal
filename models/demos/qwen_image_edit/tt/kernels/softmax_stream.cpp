@@ -231,13 +231,46 @@ void kernel_main() {
         // pass 2: den = sum over the row's e tiles
         if constexpr (ecache) {
             pack_reconfig_data_format(cb_cache);
-            for (uint32_t wt = w0; wt < w1; ++wt) {
+            // a tile with no live mask columns and no padding is plain exp(s - bcast_col(mx)): up to 3 such tiles per
+            // DEST acquire share one copy of the row max (DST 0; the tiles in DST 1..3) -- the same SFPU sub_exp per
+            // element; masked / padded tiles take load_e one at a time
+            auto plain = [&](uint32_t wt) -> bool { return !(has_mask && wt < mask_tiles) && pad_tile(wt) < 0; };
+            for (uint32_t wt = w0; wt < w1;) {
+                if (!plain(wt)) {
+                    tile_regs_acquire();
+                    load_e<has_mask>(0, pad_tile(wt), wt < mask_tiles);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    pack_tile<true>(0, cb_cache, wt - w0);
+                    tile_regs_release();
+                    ++wt;
+                    continue;
+                }
+                uint32_t n = 1;
+                while (n < 3 && wt + n < w1 && plain(wt + n)) {
+                    ++n;
+                }
+                CircularBuffer sx(cb_s);
                 tile_regs_acquire();
-                load_e<has_mask>(0, pad_tile(wt), wt < mask_tiles);
+                copy_init(cb_mxb);
+                copy_tile(cb_mxb, 0, 0);
+                copy_init(cb_s);
+                for (uint32_t i = 0; i < n; ++i) {
+                    sx.wait_front(1);
+                    copy_tile(cb_s, 0, 1 + i);
+                    sx.pop_front(1);
+                }
+                sub_exp_tile_init();
+                for (uint32_t i = 0; i < n; ++i) {
+                    sub_exp_tile(1 + i, 0, 1 + i);
+                }
                 tile_regs_commit();
                 tile_regs_wait();
-                pack_tile<true>(0, cb_cache, wt - w0);
+                for (uint32_t i = 0; i < n; ++i) {
+                    pack_tile<true>(1 + i, cb_cache, wt + i - w0);
+                }
                 tile_regs_release();
+                wt += n;
             }
             {
                 CircularBuffer tok(cb_tok);
