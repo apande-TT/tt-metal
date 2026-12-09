@@ -18,6 +18,9 @@
 // fold (the elementwise max / sum tile before the row reduce) goes to cb_part, the writer swaps it with the other
 // cores of the group, and every core folds the group's partials in group order (the same bits on each core) before
 // the row reduce. The max is exact under any order; the sum is reassociated (per-core folds, then across cores).
+// With `ecache` (the reader keeps all of [w0, w1) in L1, cb_cache): pass 2 packs each e tile over its x tile in
+// cb_cache, then the sum folds them from there and pass 3 divides them from there (no x / e recompute, no stream);
+// the reader starts the next row's cache writes only once pass 3 has popped its row token (cb_row).
 
 #include <cstdint>
 
@@ -50,6 +53,9 @@ constexpr uint32_t cb_pad = 5;   // padding masks (1.0 in the padding): right, b
 constexpr uint32_t cb_part = 7;  // group: this core's max / sum fold tile, swapped by the writer
 constexpr uint32_t cb_gmax = 8;  // group: the group's max fold tiles (in group order)
 constexpr uint32_t cb_gsum = 9;  // group: the group's sum fold tiles
+constexpr uint32_t cb_cache = 6;  // ecache: the row's tiles [w0, w1) (x from the reader, then e in place)
+constexpr uint32_t cb_row = 10;   // ecache: one token per row from the reader, popped when pass 3 is done
+constexpr uint32_t cb_tok = 27;   // ecache: packer -> unpacker token: the in-place e packs have landed
 constexpr uint32_t cb_out = 16;  // probabilities (or with `split` their bf16 hi limb), drained by the writer
 constexpr uint32_t cb_lo = 17;   // split: bf16(p - float32(hi))
 constexpr uint32_t cb_mxb = 26;  // bcast_col(mx) of the current row (float32)
@@ -171,6 +177,7 @@ void kernel_main() {
     constexpr uint32_t h_mod = get_compile_time_arg_val(6);  // Sq % 32 (0: no bottom padding)
     constexpr bool split = get_compile_time_arg_val(7) != 0;  // write p's bf16 limbs (hi, lo) instead of p
     constexpr uint32_t group = get_compile_time_arg_val(8);   // cores sharing each row
+    constexpr bool ecache = get_compile_time_arg_val(9) != 0;  // all of [w0, w1) cached in L1 (see above)
     constexpr uint32_t num_pad = (w_mod != 0) + (h_mod != 0) + (w_mod != 0 && h_mod != 0);
     constexpr uint32_t pad_bottom = w_mod != 0 ? 1 : 0;  // index of the bottom mask in cb_pad (corner: + 1)
     constexpr uint32_t neg_inf_bits = 0xFF800000u;
@@ -221,12 +228,51 @@ void kernel_main() {
         mx.pop_front(1);
 
         // pass 2: den = sum over the row's e tiles
-        tile_regs_acquire();
-        for (uint32_t wt = w0; wt < w1; ++wt) {
-            load_e<has_mask>(wt == w0 ? 0 : 1, pad_tile(wt), wt < mask_tiles);
-            if (wt > w0) {
+        if constexpr (ecache) {
+            pack_reconfig_data_format(cb_cache);
+            for (uint32_t wt = w0; wt < w1; ++wt) {
+                tile_regs_acquire();
+                load_e<has_mask>(0, pad_tile(wt), wt < mask_tiles);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile<true>(0, cb_cache, wt - w0);
+                tile_regs_release();
+            }
+            {
+                CircularBuffer tok(cb_tok);
+                tok.reserve_back(1);
+                tok.push_back(1);
+                tok.wait_front(1);
+                tok.pop_front(1);
+            }
+            // the same tile-order fold, up to 3 tiles per SFPU pass (add_fold adds them one after another)
+            tile_regs_acquire();
+            copy_init(cb_cache);
+            copy_tile(cb_cache, 0, 0);
+            uint32_t k = 1;
+            const uint32_t n = w1 - w0;
+            for (; k + 3 <= n; k += 3) {
+                copy_init(cb_cache);
+                copy_tile(cb_cache, k, 1);
+                copy_tile(cb_cache, k + 1, 2);
+                copy_tile(cb_cache, k + 2, 3);
+                add_binary_tile_init();
+                add_fold_tile<3>(0, 1);
+            }
+            for (; k < n; ++k) {
+                copy_init(cb_cache);
+                copy_tile(cb_cache, k, 1);
                 add_binary_tile_init();
                 add_fold_tile<1>(0, 1);
+            }
+        } else {
+            tile_regs_acquire();
+            for (uint32_t wt = w0; wt < w1; ++wt) {
+                load_e<has_mask>(wt == w0 ? 0 : 1, pad_tile(wt), wt < mask_tiles);
+                if (wt > w0) {
+                    add_binary_tile_init();
+                    add_fold_tile<1>(0, 1);
+                }
             }
         }
         fold_group<group, false>(cb_gsum);
@@ -254,7 +300,12 @@ void kernel_main() {
         for (uint32_t wt = w0; wt < w1; ++wt) {
             out.reserve_back(1);
             tile_regs_acquire();
-            load_e<has_mask>(0, pad_tile(wt), wt < mask_tiles);
+            if constexpr (ecache) {
+                copy_init(cb_cache);
+                copy_tile(cb_cache, wt - w0, 0);
+            } else {
+                load_e<has_mask>(0, pad_tile(wt), wt < mask_tiles);
+            }
             unary_bcast_init<ckernel::BroadcastType::COL>(cb_den);
             unary_bcast<ckernel::BroadcastType::COL>(cb_den, 0, 1);
             copy_init(cb_rcp);
@@ -283,6 +334,11 @@ void kernel_main() {
         rcp.pop_front(1);
         mxb.pop_front(1);
         den.pop_front(1);
+        if constexpr (ecache) {  // the reader may overwrite cb_cache with the next row
+            CircularBuffer row(cb_row);
+            row.wait_front(1);
+            row.pop_front(1);
+        }
     }
     if constexpr (num_pad > 0) {
         CircularBuffer pad(cb_pad);

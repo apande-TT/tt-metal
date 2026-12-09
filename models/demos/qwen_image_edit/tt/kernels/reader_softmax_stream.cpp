@@ -29,6 +29,10 @@ void kernel_main() {
     // this core's tiles of each row, [w0, w1) (multiples of batch): a row split over a core group (softmax_stream.cpp)
     const uint32_t w0 = get_arg_val<uint32_t>(6);
     const uint32_t w1 = get_arg_val<uint32_t>(7);
+    // all of [w0, w1) cached and pass 2 packs e over it (softmax_stream.cpp's ecache): pass 3 reads nothing, and a
+    // row's cache writes wait for the previous row's token on cb_row to be popped (its pass 3 done with the cache)
+    const bool ecache = get_arg_val<uint32_t>(8) != 0;
+    constexpr uint32_t cb_row = 10;
 
     constexpr uint32_t Wt = get_compile_time_arg_val(0);
     constexpr uint32_t Ht = get_compile_time_arg_val(1);
@@ -81,7 +85,11 @@ void kernel_main() {
     }
     for (uint32_t r = start_row; r < start_row + num_rows; ++r) {
         const uint32_t key = mask_batches == 1 ? 0 : r / Ht / H;
-        for (uint32_t pass = 0; pass < 3; ++pass) {
+        if (ecache) {
+            cb_reserve_back(cb_row, 1);
+            cb_push_back(cb_row, 1);
+        }
+        for (uint32_t pass = 0; pass < (ecache ? 2u : 3u); ++pass) {
             for (uint32_t wt = w0; wt < w1; wt += batch) {
                 const bool masked = wt < mask_tiles;
                 if (has_mask && masked) {
