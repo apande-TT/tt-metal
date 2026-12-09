@@ -350,8 +350,12 @@ class TtQwenJointAttention:
             handles = {id(t) for t in (q, kh) if id(t) in _LIMB_HANDLES}
             _LIMB_HANDLES.difference_update(handles)
             outs = []
-            for r0 in range(0, Sq, step):
-                rows = lambda t: ttnn.slice(t, [0, 0, r0, 0], [B, H, min(Sq, r0 + step), D])  # noqa: E731
+            starts = list(range(0, Sq, step))
+            if ATTEND_MERGE_TAIL and len(starts) > 1 and Sq % step:
+                starts.pop()  # the last block then runs to Sq
+            for i, r0 in enumerate(starts):
+                r1 = Sq if i == len(starts) - 1 else r0 + step
+                rows = lambda t: ttnn.slice(t, [0, 0, r0, 0], [B, H, r1, D])  # noqa: E731
                 qc = rows(q)
                 if qp is not None:
                     qcp = tuple(rows(t) for t in qp)
@@ -690,6 +694,8 @@ def _rope_tables(freqs, half, rot=False):
 # float32 logits bytes per device one attention may materialise: past it the queries attend in row blocks
 # (None: always whole)
 ATTEND_LOGITS_BYTES = None
+# the short tail row block (Sq % step rows) merged into the block before it: one call fewer per attention
+ATTEND_MERGE_TAIL = False
 # the attention softmax's float32 logits in L1 (subtract / exp in place), only the probabilities written to DRAM
 SOFTMAX_L1 = False
 # the q / k RMSNorm's x * x and x * r and the RoPE's halves and their swap in L1 (False: DRAM)
