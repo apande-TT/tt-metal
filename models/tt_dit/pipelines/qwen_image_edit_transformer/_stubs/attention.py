@@ -572,7 +572,13 @@ class TtQwenJointAttention:
         if share:  # the image and text queries share the joint K's folded operand and V's limbs
             fold = _precise.EXACT_QK and _precise.FOLD_LANES and _precise.EXACT_QK_FN is None
             k_rep = _precise.fold_b(kh) if fold else None
-            shared = (k_rep, _precise.split_bf16(v))
+            vb, vh_, vs = (int(v.shape[i]) for i in range(3))
+            blocked = bool(ATTEND_LOGITS_BYTES) and 4 * vb * vh_ * vs * vs > ATTEND_LOGITS_BYTES  # row-blocked size
+            if V_HI_ONLY and blocked:  # the (multicast) P @ V reads only V's hi limb: one bf16 cast, as (hi, hi)
+                vh = ttnn.typecast(v, ttnn.bfloat16)
+                shared = (k_rep, (vh, vh))
+            else:
+                shared = (k_rep, _precise.split_bf16(v))
         if JOINT_QUERIES:  # one attention over the joint [text, image] queries; rows split after P @ V
             if joint is None:
                 L = qt.shape[2]
@@ -696,6 +702,8 @@ def _rope_tables(freqs, half, rot=False):
 ATTEND_LOGITS_BYTES = None
 # the short tail row block (Sq % step rows) merged into the block before it: one call fewer per attention
 ATTEND_MERGE_TAIL = False
+# the shared V (SHARE_SPLIT) as its bf16 hi limb only, (hi, hi): for a P @ V that never reads V's lo limb
+V_HI_ONLY = False
 # the attention softmax's float32 logits in L1 (subtract / exp in place), only the probabilities written to DRAM
 SOFTMAX_L1 = False
 # the q / k RMSNorm's x * x and x * r and the RoPE's halves and their swap in L1 (False: DRAM)
