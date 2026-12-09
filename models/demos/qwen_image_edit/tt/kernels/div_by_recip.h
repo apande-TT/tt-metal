@@ -101,6 +101,32 @@ inline void calculate_div_by_recip_split(
     }
 }
 
+// calculate_div_by_recip_split's hi limb alone (the softmax P @ V reads only hi): the same quotient and rounding,
+// no lo store, and no b == 0 cases -- a softmax denominator is >= 1 (the row max contributes exp(0) = 1)
+template <int ITERATIONS = 8>
+inline void calculate_div_by_recip_hi(
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t /* dst_index_out */) {
+    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
+        sfpi::vFloat in1 = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
+        sfpi::vFloat r = sfpi::dst_reg[(dst_index_in1 + 1) * dst_tile_size_sfpi];
+        sfpi::vFloat result = in0 * r;
+        v_if(sfpi::is_finite(result)) {
+            sfpi::vFloat e = in0 - result * in1;
+            result = result + e * r;
+        }
+        v_endif;
+        sfpi::vUInt b = sfpi::as<sfpi::vUInt>(result);
+        b = (b + sfpi::vUInt(0x8000u)) & sfpi::vUInt(0xFFFF0000u);
+        sfpi::vFloat hi = sfpi::as<sfpi::vFloat>(b);
+        v_if(sfpi::exexp(result, sfpi::ExponentMode::Biased) == 0) { hi = 0.0f; }
+        v_endif;
+        sfpi::dst_reg[(dst_index_in1 + 1) * dst_tile_size_sfpi] = hi;
+        sfpi::dst_reg++;
+    }
+}
+
 }  // namespace ckernel::sfpu
 #endif
 
@@ -130,4 +156,10 @@ ALWI void div_by_recip_split_tile(uint32_t idst0, uint32_t idst1, uint32_t odst)
         idst1,
         odst,
         VectorMode::RC)));
+}
+
+// div_by_recip_split_tile's hi limb alone -> tile b + 1 (softmax denominators only: b >= 1)
+ALWI void div_by_recip_hi_tile(uint32_t idst0, uint32_t idst1) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_div_by_recip_hi, (8 /* ITERATIONS */), idst0, idst1, idst1 + 1, VectorMode::RC)));
 }

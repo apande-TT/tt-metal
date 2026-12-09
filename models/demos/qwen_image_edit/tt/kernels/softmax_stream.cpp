@@ -324,7 +324,11 @@ void kernel_main() {
                 if constexpr (split_lo) {
                     lo.reserve_back(1);
                 }
-                div_by_recip_split_tile(0, 1, 0);  // DST 2 <- hi, DST 0 <- lo
+                if constexpr (split_lo) {
+                    div_by_recip_split_tile(0, 1, 0);  // DST 2 <- hi, DST 0 <- lo
+                } else {
+                    div_by_recip_hi_tile(0, 1);  // DST 2 <- hi
+                }
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_tile(2, cb_out);
