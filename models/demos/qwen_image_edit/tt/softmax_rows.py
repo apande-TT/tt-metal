@@ -37,6 +37,26 @@ STREAM_ROW_CACHE_BYTES = 384 * 1024
 # the trailing mask columns the caller knows are 0 (the denoise joint attention's image keys: its mask is 1 there), so
 # the streamed kernel skips the mask add on those tiles (x + 0.0 = x); set by the pipeline, 0 = none known
 MASK_ZERO_TAIL_COLS = 0
+# the streamed kernel splits each row over a group of up to this many cores (its partial max / sum swapped over the
+# NOC) when the tile rows alone spread unevenly over the grid (e.g. 144 rows on 64 cores: 3 rounds where 2.25 do)
+STREAM_MAX_GROUP = 8
+# a swap's cost in streamed tiles (the group size is picked by rounds * (tiles per core + this))
+_SWAP_TILES = 2
+
+
+def _stream_groups(rows, units, cores):
+    """(group, rows per group): the row split over `group` cores whose busiest core streams the fewest tiles
+    (units: batches per row, the split's granule)"""
+    best = None
+    for g in range(1, min(STREAM_MAX_GROUP, units) + 1):
+        n = cores // g
+        if n == 0:
+            break
+        per = -(-rows // n)
+        cost = per * (-(-units // g) + (_SWAP_TILES if g > 1 else 0))
+        if best is None or cost < best[0]:
+            best = (cost, g, per)
+    return best[1], best[2]
 
 
 def fused_softmax_rows(s, mask_add, mem, split_mem=None):
@@ -83,7 +103,12 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
             pages.append((5, num_pad))
         if sum(n for _, n in pages) * page > STREAM_CB_L1_BYTES:
             return None
-        cached = min(Wt, STREAM_ROW_CACHE_BYTES // page) // batch * batch
+        grid0 = s.device().compute_with_storage_grid_size()
+        group, rows_per_group = _stream_groups(N * H * Ht, Wt // batch, grid0.x * grid0.y)
+        span = -(-(Wt // batch) // group) * batch  # the widest core's tiles of a row
+        if group > 1:
+            pages += [(7, 2), (8, group), (9, group)]  # fold tile out, the group's max / sum fold tiles in
+        cached = min(span, STREAM_ROW_CACHE_BYTES // page) // batch * batch
         if cached:
             pages.append((6, cached))
     mask_tiles = Wt
@@ -98,7 +123,26 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
     device = s.device()
     grid = device.compute_with_storage_grid_size()
     all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
-    _, cores, group1, group2, per1, per2 = ttnn.split_work_to_cores(all_cores, N * H * Ht)
+    if stream:
+        # groups of `group` consecutive cores (row-major), each group the tile rows [r0, r0 + n), each core of a
+        # group the row's batches [w0, w1)
+        units = Wt // batch
+        logical = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
+        plan = []  # (core, start row, rows, w0, w1, index in group, the group's cores)
+        r0 = 0
+        g0 = 0
+        while r0 < N * H * Ht:
+            n = min(rows_per_group, N * H * Ht - r0)
+            members = logical[g0 : g0 + group]
+            for i, c in enumerate(members):
+                w0 = (i * units // group) * batch
+                w1 = ((i + 1) * units // group) * batch
+                plan.append((c, r0, n, w0, w1, i, members))
+            r0 += n
+            g0 += group
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(p_[0], p_[0]) for p_ in plan])
+    else:
+        _, cores, group1, group2, per1, per2 = ttnn.split_work_to_cores(all_cores, N * H * Ht)
     cbs = [
         ttnn.CBDescriptor(
             total_size=n * page,
@@ -119,22 +163,34 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
         ]
     rd_rt, wr_rt, cp_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     mask_addr = mask_add.buffer_address() if has_mask else 0
-    start = 0
-    for group, per in ((group1, per1), (group2, per2)):
-        for r in group.ranges():
-            for x in range(r.start.x, r.end.x + 1):
-                for y in range(r.start.y, r.end.y + 1):
-                    rd_rt[x][y] = [s.buffer_address(), mask_addr, per, start] + ([cached, mask_tiles] if stream else [])
-                    wr_rt[x][y] = (
-                        [hi.buffer_address(), lo.buffer_address(), per * Wt, start * Wt, 0]
-                        if split
-                        else [out.buffer_address(), per * Wt, start * Wt]
-                    )
-                    cp_rt[x][y] = [per, start] + ([mask_tiles] if stream else [])
-                    start += per
+    if stream:
+        dst0, dst1 = (hi, lo) if split else (out, out)
+        for c, start, per, w0, w1, gi, members in plan:
+            x, y = c.x, c.y
+            rd_rt[x][y] = [s.buffer_address(), mask_addr, per, start, cached, mask_tiles, w0, w1]
+            noc = []
+            for m_ in members:
+                v = device.worker_core_from_logical_core(m_)
+                noc += [v.x, v.y]
+            wr_rt[x][y] = [dst0.buffer_address(), dst1.buffer_address(), per, start, w0, w1, gi] + noc
+            cp_rt[x][y] = [per, start, mask_tiles, w0, w1]
+    else:
+        start = 0
+        for grp, per in ((group1, per1), (group2, per2)):
+            for r in grp.ranges():
+                for x in range(r.start.x, r.end.x + 1):
+                    for y in range(r.start.y, r.end.y + 1):
+                        rd_rt[x][y] = [s.buffer_address(), mask_addr, per, start]
+                        wr_rt[x][y] = (
+                            [hi.buffer_address(), lo.buffer_address(), per * Wt, start * Wt, 0]
+                            if split
+                            else [out.buffer_address(), per * Wt, start * Wt]
+                        )
+                        cp_rt[x][y] = [per, start]
+                        start += per
     shape_ct = [Wt, Ht, H, mask_batches, int(has_mask), w_mod, h_mod]
     reader_ct = shape_ct + [batch] + list(ttnn.TensorAccessorArgs(s).get_compile_time_args())
-    shape_ct = shape_ct + [int(split)]
+    shape_ct = shape_ct + [int(split)] + ([group] if stream else [])
     reader_ct += list(ttnn.TensorAccessorArgs(mask_add if has_mask else s).get_compile_time_args())
     # as binary_ng / unary / the accurate fp32 reduce: float32 inputs unpacked to DEST, float32 DEST, precise SFPU
     cfg = ttnn.ComputeConfigDescriptor()
@@ -142,7 +198,7 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
     cfg.fp32_dest_acc_en = True
     cfg.math_approx_mode = False
     modes = [ttnn.UnpackToDestMode.Default] * 32
-    for i in (1, 2, 3, 4, 5, 25, 26):
+    for i in (1, 2, 3, 4, 5, 7, 8, 9, 25, 26):
         modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
     kernels = [
@@ -155,6 +211,17 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
             config=ttnn.ReaderConfigDescriptor(),
         ),
         ttnn.KernelDescriptor(
+            kernel_source=os.path.join(_KERNELS, "writer_softmax_stream.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[Wt, int(split), group, 0, 1]
+            + list(ttnn.TensorAccessorArgs(dst0).get_compile_time_args())
+            + list(ttnn.TensorAccessorArgs(dst1).get_compile_time_args()),
+            runtime_args=wr_rt,
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        if stream
+        else ttnn.KernelDescriptor(
             kernel_source=os.path.join(_KERNELS, "writer_two_outputs.cpp")
             if split
             else os.path.join(
@@ -181,7 +248,12 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None):
             config=cfg,
         ),
     ]
-    prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    sems = (
+        [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(2)]
+        if stream and group > 1
+        else []
+    )
+    prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
     if split:
         ttnn.generic_op([s] + ([mask_add] if has_mask else []) + [hi, lo], prog)
         return out, (hi, lo)

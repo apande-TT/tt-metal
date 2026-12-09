@@ -21,11 +21,14 @@ void kernel_main() {
     const uint32_t mask_addr = get_arg_val<uint32_t>(1);
     const uint32_t num_rows = get_arg_val<uint32_t>(2);
     const uint32_t start_row = get_arg_val<uint32_t>(3);
-    // the first `cached` tiles of each row are kept in L1 (cb_cache) by pass 1 and re-read from there by passes
+    // the first `cached` tiles of each row (of [w0, w1)) are kept in L1 (cb_cache) by pass 1 and re-read from there by passes
     // 2 and 3 (a multiple of batch): fewer DRAM reads of the row, the same bits
     const uint32_t cached = get_arg_val<uint32_t>(4);
     // the mask can be non-zero only in tiles [0, mask_tiles) (a multiple of batch): no mask read past them
     const uint32_t mask_tiles = get_arg_val<uint32_t>(5);
+    // this core's tiles of each row, [w0, w1) (multiples of batch): a row split over a core group (softmax_stream.cpp)
+    const uint32_t w0 = get_arg_val<uint32_t>(6);
+    const uint32_t w1 = get_arg_val<uint32_t>(7);
 
     constexpr uint32_t Wt = get_compile_time_arg_val(0);
     constexpr uint32_t Ht = get_compile_time_arg_val(1);
@@ -79,7 +82,7 @@ void kernel_main() {
     for (uint32_t r = start_row; r < start_row + num_rows; ++r) {
         const uint32_t key = mask_batches == 1 ? 0 : r / Ht / H;
         for (uint32_t pass = 0; pass < 3; ++pass) {
-            for (uint32_t wt = 0; wt < Wt; wt += batch) {
+            for (uint32_t wt = w0; wt < w1; wt += batch) {
                 const bool masked = wt < mask_tiles;
                 if (has_mask && masked) {
                     m.reserve_back(batch);
@@ -91,10 +94,10 @@ void kernel_main() {
                     }
                 }
                 in.reserve_back(batch);
-                const bool hit = wt < cached;  // cached is a multiple of batch: a whole batch hits or misses
+                const bool hit = wt - w0 < cached;  // cached is a multiple of batch: a whole batch hits or misses
                 if (hit && pass > 0) {
                     const uint32_t dst = get_write_ptr(cb_s);
-                    noc_async_read(get_noc_addr(cache_base + wt * page), dst, batch * page);
+                    noc_async_read(get_noc_addr(cache_base + (wt - w0) * page), dst, batch * page);
                     noc_async_read_barrier();
                 } else {
                     for (uint32_t k = 0; k < batch; ++k) {
@@ -104,7 +107,7 @@ void kernel_main() {
                 noc.async_read_barrier();
                 if (hit && pass == 0) {
                     const uint32_t src = get_write_ptr(cb_s);
-                    noc_async_write(src, get_noc_addr(cache_base + wt * page), batch * page);
+                    noc_async_write(src, get_noc_addr(cache_base + (wt - w0) * page), batch * page);
                     noc_async_write_barrier();
                 }
                 if (has_mask && masked) {
