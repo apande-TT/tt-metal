@@ -319,13 +319,15 @@ def _mcast_limb_bmm(ah, al, bh, bl):
 # fused_limb_bmm_mcast (the 1024 x 1024 attention P @ V) with P's lo limb product al @ bh; False: dropped -- P in
 # [0, 1], its lo limb ~2^-9 of it: the P @ V of bf16 P (as stock attention), V still as two limbs
 MCAST_LIMB_BMM_A_LO = False
+# and V's lo limb product ah @ bl (False: dropped, bl not multicast -- bf16 P @ bf16 V, as stock attention)
+MCAST_LIMB_BMM_B_LO = False
 
 
 def _limb_matmul(ah, al, bh, bl):
     """_precise.MATMUL_FN: fused_limb_bmm, else (MCAST_LIMB_BMM) _mcast_limb_bmm, else None (the stub's ttnn ops)."""
     y = fused_limb_bmm(ah, al, bh, bl, ttnn.DRAM_MEMORY_CONFIG)
     if y is None and FUSED_LIMB_BMM_MCAST:
-        y = fused_limb_bmm_mcast(ah, al, bh, bl, ttnn.DRAM_MEMORY_CONFIG, MCAST_LIMB_BMM_A_LO)
+        y = fused_limb_bmm_mcast(ah, al, bh, bl, ttnn.DRAM_MEMORY_CONFIG, MCAST_LIMB_BMM_A_LO, MCAST_LIMB_BMM_B_LO)
     if y is None and MCAST_LIMB_BMM:
         y = _mcast_limb_bmm(ah, al, bh, bl)
     return y

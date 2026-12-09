@@ -188,14 +188,14 @@ def _mcast_plan(batch, m_t, n_t, grid):
     return None if best is None else best[1]
 
 
-def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True):
+def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True):
     """(ah @ bh + ah @ bl) + al @ bh in float32 [..., M, N] for operands whose K is too long for fused_limb_bmm: one
     C++ program in which every core forms R output rows x all N columns, all three products in one float32 DEST
     accumulator per output tile over the whole K (the sum order of a single accumulator, as fused_limb_bmm's KC
     variant), a's rows streamed from DRAM once in K chunks, and b streamed from DRAM ONCE per group of cores
     sharing a batch item and multicast to all of them (the group's first core sends, loopback), instead of every
     core re-reading all of b. a_lo False: al @ bh is dropped and al never read (ah @ bh + ah @ bl), for an a whose lo
-    limb sits under the products' rounding. None when the operands do not fit it."""
+    limb sits under the products' rounding; b_lo False: ah @ bl dropped too, bl never read or multicast. None when the operands do not fit it."""
     ts = (ah, al, bh, bl)
     if any(t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() for t in ts):
         return None
@@ -272,6 +272,7 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True):
                     end.y,
                     start.x,
                     start.y,
+                    1 if b_lo else 0,
                 ]
 
     ct = [m_t, k_t, n_t, R, kc, rpg, rpb, C]
@@ -313,7 +314,7 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True):
             kernel_source=os.path.join(_KERNELS, "limb_bmm_mc.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=all_cores,
-            compile_time_args=[k_t, n_t, R, kc, rpg, 1 if a_lo else 0],
+            compile_time_args=[k_t, n_t, R, kc, rpg, 1 if a_lo else 0, 1 if b_lo else 0],
             runtime_args=ttnn.RuntimeArgs(),
             config=cfg,
         ),

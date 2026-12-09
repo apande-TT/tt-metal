@@ -29,6 +29,8 @@ void kernel_main() {
     // 0: the al @ bh product is dropped (a's lo limb below the product's rounding, e.g. softmax P in [0, 1] whose lo
     // limb is ~2^-9 of it: P @ V as bf16 P, as stock attention runs it); 1: all three products
     constexpr uint32_t A_LO = get_compile_time_arg_val(5);
+    // 0: the ah @ bl product is dropped too (b's lo limb neither multicast nor read): bf16 a @ bf16 b
+    constexpr uint32_t B_LO = get_compile_time_arg_val(6);
 
     constexpr uint32_t cb_a = 0;
     constexpr uint32_t cb_b = 1;
@@ -57,7 +59,9 @@ void kernel_main() {
                     for (uint32_t kk = 0; kk < KC; ++kk) {
                         const uint32_t bh = kk * Nt + nt;
                         matmul_tiles(cb_a, cb_b, ah + kk, bh, d);             // ah @ bh
-                        matmul_tiles(cb_a, cb_b, ah + kk, KC * Nt + bh, d);   // ah @ bl
+                        if constexpr (B_LO) {
+                            matmul_tiles(cb_a, cb_b, ah + kk, KC * Nt + bh, d);  // ah @ bl
+                        }
                         if constexpr (A_LO) {
                             matmul_tiles(cb_a, cb_b, al + kk, bh, d);  // al @ bh
                         }

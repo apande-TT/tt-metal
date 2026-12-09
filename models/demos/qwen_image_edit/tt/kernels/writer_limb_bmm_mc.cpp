@@ -31,6 +31,8 @@ void kernel_main() {
     const uint32_t y_start = get_arg_val<uint32_t>(6);
     const uint32_t x_end = get_arg_val<uint32_t>(7);
     const uint32_t y_end = get_arg_val<uint32_t>(8);
+    // 0: b's lo limb is neither read nor multicast (limb_bmm_mc.cpp B_LO 0): each chunk's hi half alone goes out
+    const uint32_t send_bl = get_arg_val<uint32_t>(9);
 
     constexpr uint32_t Mt = get_compile_time_arg_val(0);
     constexpr uint32_t Kt = get_compile_time_arg_val(1);
@@ -81,8 +83,10 @@ void kernel_main() {
                 for (uint32_t nt = 0; nt < Nt; ++nt) {
                     const uint32_t id = (bt * Kt + k0 + kk) * Nt + nt;
                     noc.async_read(bh, ds, page, {.page_id = id}, {.offset_bytes = off + (kk * Nt + nt) * page});
-                    noc.async_read(
-                        bl, ds, page, {.page_id = id}, {.offset_bytes = off + ((KC + kk) * Nt + nt) * page});
+                    if (send_bl) {
+                        noc.async_read(
+                            bl, ds, page, {.page_id = id}, {.offset_bytes = off + ((KC + kk) * Nt + nt) * page});
+                    }
                 }
             }
         };
@@ -99,7 +103,7 @@ void kernel_main() {
             noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
                 CoreLocalMem<uint32_t>(stage_base + off),
                 mcast_dst,
-                chunk_bytes,
+                send_bl ? chunk_bytes : chunk_bytes / 2,  // the hi limb is the chunk's first half
                 C,
                 {},
                 {.noc_x_start = x_start,
