@@ -379,6 +379,18 @@ class TtQwenJointAttention:
     def _attend_rows(self, q, kh, kl, v, mask_add, shared=None):
         """QK^T, softmax and P @ V of q's rows -> head-major [B, Hl, Sq, D] (see _attend)."""
         k_rep, v_parts = shared if shared is not None else (None, None)
+        if QK_SOFTMAX_FN is not None and SOFTMAX_SPLIT and _precise.ENABLED and _precise.EXACT_QK and k_rep is None:
+            # QK^T inside the softmax pass: the float32 logits are never written (None: the separate ops below)
+            mem = ttnn.L1_MEMORY_CONFIG if _precise.MATMUL_A_L1 else ttnn.DRAM_MEMORY_CONFIG
+            res = QK_SOFTMAX_FN(q, kh, mask_add, mem)
+            if res is not None:
+                p, parts = res
+                _precise.register_split(p, parts)
+                for t in (q, kh):
+                    if id(t) in _LIMB_HANDLES:
+                        _LIMB_HANDLES.discard(id(t))
+                        ttnn.deallocate(t)
+                return _precise.matmul(p, v, b_parts=v_parts)
         if _precise.ENABLED:  # kh = k (float32) in precise mode
             if _precise.EXACT_QK:
                 s = _precise.exact_matmul_bt(q, kh, b_rep=k_rep)
@@ -715,6 +727,9 @@ SOFTMAX_FN = None
 # SOFTMAX_FN(..., split_mem=) -> (p, (hi, lo)): the probabilities' bf16 limbs for the precise P @ V made in the
 # softmax pass (P itself is then not written); False: SOFTMAX_FN writes P
 SOFTMAX_SPLIT = False
+# QK^T fused into the split softmax (precise EXACT_QK + SOFTMAX_SPLIT): f(q, k, mask_add, split_mem) -> (p, (hi, lo))
+# as SOFTMAX_FN(QK^T(q, k), mask_add, ..., split_mem=) makes them, or None (then the separate QK^T and softmax run)
+QK_SOFTMAX_FN = None
 
 
 def build(device, torch_module=None):
