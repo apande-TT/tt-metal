@@ -184,6 +184,9 @@ void kernel_main() {
     // 1: the cache holds x = s + bcast_row(mask) (padding -inf), made once with s: the max pass folds cached tiles 3
     // per acquire with no mask / padding work, and the exp pass adds no mask (the reader streams the mask once)
     constexpr bool xcache = get_compile_time_arg_val(11) != 0;
+    // 1 (defer only): each exp group's e tiles are summed in DEST and only that partial goes to the cache (one float32
+    // pack per group, not per tile); the sum pass folds the partials
+    constexpr bool esum = defer && get_compile_time_arg_val(12) != 0;
     constexpr uint32_t num_pad = (w_mod != 0) + (h_mod != 0) + (w_mod != 0 && h_mod != 0);
     constexpr uint32_t pad_bottom = w_mod != 0 ? 1 : 0;  // index of the bottom mask in cb_pad (corner: + 1)
     constexpr uint32_t neg_inf_bits = 0xFF800000u;
@@ -319,6 +322,7 @@ void kernel_main() {
 
         // pass 2: e over s in the cache (plain tiles up to 3 per acquire sharing the row max in DST 0), then the sum
         pack_reconfig_data_format(cb_cache);
+        uint32_t ng = 0;  // esum: the row's partial sums in the cache so far
         auto plain = [&](uint32_t wt) -> bool { return !(has_mask && !xcache && wt < mask_tiles) && pad_tile(wt) < 0; };
         for (uint32_t wt = w0; wt < w1;) {
             if (!plain(wt)) {
@@ -326,7 +330,7 @@ void kernel_main() {
                 load_e<has_mask, exp21f>(wt - w0, 0, pad_tile(wt), !xcache && wt < mask_tiles);
                 tile_regs_commit();
                 tile_regs_wait();
-                pack_tile<true>(0, cb_cache, wt - w0);
+                pack_tile<true>(0, cb_cache, esum ? ng++ : wt - w0);
                 if constexpr (defer) {
                     pack_reconfig_data_format(cb_out);
                     out.reserve_back(1);
@@ -357,10 +361,25 @@ void kernel_main() {
                     sub_exp_tile(1 + i, 0, 1 + i);
                 }
             }
+            if constexpr (esum) {  // DST 0 (the row max, used) <- e[1] + ... + e[n]
+                add_binary_tile_init();
+                if (n == 3) {
+                    add_fold_to_tile<2>(1, 2, 0);
+                } else if (n == 2) {
+                    add_fold_to_tile<1>(1, 2, 0);
+                } else {
+                    copy_dest_values_init();
+                    copy_dest_values<DataFormat::Float32>(1, 0);
+                }
+            }
             tile_regs_commit();
             tile_regs_wait();
-            for (uint32_t i = 0; i < n; ++i) {
-                pack_tile<true>(1 + i, cb_cache, wt + i - w0);
+            if constexpr (esum) {
+                pack_tile<true>(0, cb_cache, ng++);
+            } else {
+                for (uint32_t i = 0; i < n; ++i) {
+                    pack_tile<true>(1 + i, cb_cache, wt + i - w0);
+                }
             }
             if constexpr (defer) {
                 pack_reconfig_data_format(cb_out);
@@ -379,8 +398,9 @@ void kernel_main() {
         tile_regs_acquire();
         copy_init(cb_cache);
         copy_tile(cb_cache, 0, 0);
+        const uint32_t nsum = esum ? ng : span;  // the cached tiles the sum folds
         uint32_t k = 1;
-        for (; k + 3 <= span; k += 3) {
+        for (; k + 3 <= nsum; k += 3) {
             copy_init(cb_cache);
             copy_tile(cb_cache, k, 1);
             copy_tile(cb_cache, k + 1, 2);
@@ -388,7 +408,7 @@ void kernel_main() {
             add_binary_tile_init();
             add_fold_tile<3>(0, 1);
         }
-        for (; k < span; ++k) {
+        for (; k < nsum; ++k) {
             copy_init(cb_cache);
             copy_tile(cb_cache, k, 1);
             add_binary_tile_init();

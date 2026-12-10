@@ -48,3 +48,18 @@ ALWI void add_fold_tile(uint32_t idst_acc, uint32_t idst_first) {
         idst_acc,
         VectorMode::RC)));
 }
+
+// add_fold_to_tile<K>(acc, first, out): DEST tile out <- ((acc + t[first]) ...) + t[first + K - 1] (as add_fold_tile,
+// the result written to out: acc and the t tiles kept)
+template <int K>
+ALWI void add_fold_to_tile(uint32_t idst_acc, uint32_t idst_first, uint32_t idst_out) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_add_fold,
+        (K, 8 /* ITERATIONS */),
+        idst_acc,
+        idst_first,
+        idst_out,
+        VectorMode::RC)));
+}

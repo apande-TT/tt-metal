@@ -75,6 +75,8 @@ QK_DEFER_NORM = False
 # its row cache holds x = s + mask (padding -inf), made once with s: one mask add per tile, not two, and a max pass with
 # no per-tile mask / padding work (False: s cached, the mask added in both passes)
 QK_XCACHE = False
+# deferred: each exp group's e summed in DEST, one float32 partial cached per group (not each e); the sum folds those
+QK_ESUM = False
 
 
 def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
@@ -207,6 +209,7 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
         int(QK_EXP_21F),
         int(defer),
         int(QK_XCACHE),
+        int(QK_ESUM),
     ]
     cfg = ttnn.ComputeConfigDescriptor()
     # LoFi: the logit products at the fidelity of the QK^T program they replace (the softmax steps are SFPU / copies)
