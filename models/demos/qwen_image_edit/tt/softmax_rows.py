@@ -69,12 +69,15 @@ QK_CB_L1_BYTES = 900 * 1024
 QK_MIN_GROUP = 0
 # its exponentials as exp_21f (~3 float32 ulp, half the SFPU work) instead of float32-accurate (False)
 QK_EXP_21F = False
+# deferred normalisation: it writes bf16(e) (not e / den) and the rows' 1 / den as an [N, H, Sq, 1] float32 tensor r,
+# and the caller scales its P @ V output by r (False: it writes the bf16 hi limb of p = e / den)
+QK_DEFER_NORM = False
 
 
 def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
     """QK^T fused into the streamed softmax's hi-limb path: qh [N, H, Sq, D], kh [N, H, Sk, D] bf16 TILE (q's and k's
     bf16 hi limbs), mask_add as fused_softmax_rows -> (p, (hi, hi)) as fused_softmax_rows(s, mask_add, ..., split_mem,
-    hi_only=True) makes them for s = qh @ kh^T formed as the one-lane hi.hi LoFi exact_qk program forms it (one float32
+    hi_only=True) makes them (and r: see QK_DEFER_NORM, else None) for s = qh @ kh^T formed as the one-lane hi.hi LoFi exact_qk program forms it (one float32
     DEST accumulation over the D tiles): the logits never reach DRAM (kernels/qk_softmax_stream.cpp). p is allocated,
     not written. None when the rows do not take that path (the caller runs QK^T + fused_softmax_rows)."""
     N, H, Sq, D = (int(d) for d in qh.shape)
@@ -124,6 +127,8 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
             fp.append((5, num_pad))
         if group > 1:
             fp += [(7, 2), (8, group), (9, group)]
+        if QK_DEFER_NORM:
+            fp.append((17, 2))  # the rows' 1 / den tiles for the writer
         bf = [(11, 2 * Kt), (12, span * Kt), (16, 2)]
         if span * page <= STREAM_ROW_CACHE_BYTES and sum(n for _, n in fp) * page + sum(
             n for _, n in bf
@@ -145,6 +150,12 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
     s_shape = ttnn.Shape([N, H, Sq, Sk])
     out = ttnn.allocate_tensor_on_device(s_shape, ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
     hi = ttnn.allocate_tensor_on_device(s_shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, split_mem)
+    defer = bool(QK_DEFER_NORM)
+    rt = None
+    if defer:
+        rt = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([N, H, Sq, 1]), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+        )
     logical = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
     plan = []
     r0 = g0 = 0
@@ -174,12 +185,12 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
         for m_ in members:
             v = device.worker_core_from_logical_core(m_)
             noc += [v.x, v.y]
-        wr_rt[x][y] = [hi.buffer_address(), hi.buffer_address(), per, start, w0, w1, gi] + noc
+        wr_rt[x][y] = [hi.buffer_address(), (rt if defer else hi).buffer_address(), per, start, w0, w1, gi] + noc
         cp_rt[x][y] = [per, start, mask_tiles, w0, w1]
     reader_ct = [Wt, Ht, H, mask_batches, int(has_mask), w_mod, h_mod, batch, Kt]
     for t in (qh, kh, mask_add if has_mask else qh):
         reader_ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    compute_ct = [Wt, Ht, H, mask_batches, int(has_mask), w_mod, h_mod, group, Kt, int(QK_EXP_21F)]
+    compute_ct = [Wt, Ht, H, mask_batches, int(has_mask), w_mod, h_mod, group, Kt, int(QK_EXP_21F), int(defer)]
     cfg = ttnn.ComputeConfigDescriptor()
     # LoFi: the logit products at the fidelity of the QK^T program they replace (the softmax steps are SFPU / copies)
     cfg.math_fidelity = ttnn.MathFidelity.LoFi
@@ -199,6 +210,17 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
             config=ttnn.ReaderConfigDescriptor(),
         ),
         ttnn.KernelDescriptor(
+            kernel_source=os.path.join(_KERNELS, "writer_qk_softmax_stream.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[Wt, group, 0, 1]
+            + list(ttnn.TensorAccessorArgs(hi).get_compile_time_args())
+            + list(ttnn.TensorAccessorArgs(rt).get_compile_time_args()),
+            runtime_args=wr_rt,
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        if defer
+        else ttnn.KernelDescriptor(
             kernel_source=os.path.join(_KERNELS, "writer_softmax_stream.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
@@ -219,8 +241,8 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
     ]
     sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(2)] if group > 1 else []
     prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
-    ttnn.generic_op([qh, kh] + ([mask_add] if has_mask else []) + [hi], prog)
-    return out, (hi, hi)
+    ttnn.generic_op([qh, kh] + ([mask_add] if has_mask else []) + [hi] + ([rt] if defer else []), prog)
+    return out, (hi, hi), rt
 
 
 def fused_softmax_rows(s, mask_add, mem, split_mem=None, hi_only=False):

@@ -52,6 +52,7 @@ constexpr uint32_t cb_tok = 27;   // packer -> unpacker token: the cache packs h
 constexpr uint32_t cb_out = 16;   // p's bf16 hi limb, drained by the writer
 constexpr uint32_t cb_mxb = 26;   // bcast_col(mx) of the current row (float32)
 constexpr uint32_t cb_rcp = 25;   // 1 / bcast_col(den) of the current row (float32)
+constexpr uint32_t cb_rout = 17;  // defer: the row's 1 / bcast_col(den) (float32), drained by the writer
 
 inline void cache_token() {
     CircularBuffer tok(cb_tok);
@@ -177,6 +178,9 @@ void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(8);     // head dim tiles
     // 1: the exponentials as exp_21f (~3 float32 ulp, sub_exp_21f_tile); 0: float32-accurate (sub_exp_tile)
     constexpr bool exp21f = get_compile_time_arg_val(9) != 0;
+    // 1: deferred normalisation -- the exp pass also writes bf16(e) to cb_out (P @ V takes e, its output is scaled by
+    // r after), the row's r = 1 / bcast_col(den) goes to cb_rout, and there is no divide pass
+    constexpr bool defer = get_compile_time_arg_val(10) != 0;
     constexpr uint32_t num_pad = (w_mod != 0) + (h_mod != 0) + (w_mod != 0 && h_mod != 0);
     constexpr uint32_t pad_bottom = w_mod != 0 ? 1 : 0;  // index of the bottom mask in cb_pad (corner: + 1)
     constexpr uint32_t neg_inf_bits = 0xFF800000u;
@@ -272,6 +276,13 @@ void kernel_main() {
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_tile<true>(0, cb_cache, wt - w0);
+                if constexpr (defer) {
+                    pack_reconfig_data_format(cb_out);
+                    out.reserve_back(1);
+                    pack_tile(0, cb_out);
+                    out.push_back(1);
+                    pack_reconfig_data_format(cb_cache);
+                }
                 tile_regs_release();
                 ++wt;
                 continue;
@@ -299,6 +310,15 @@ void kernel_main() {
             tile_regs_wait();
             for (uint32_t i = 0; i < n; ++i) {
                 pack_tile<true>(1 + i, cb_cache, wt + i - w0);
+            }
+            if constexpr (defer) {
+                pack_reconfig_data_format(cb_out);
+                for (uint32_t i = 0; i < n; ++i) {
+                    out.reserve_back(1);
+                    pack_tile(1 + i, cb_out);
+                    out.push_back(1);
+                }
+                pack_reconfig_data_format(cb_cache);
             }
             tile_regs_release();
             wt += n;
@@ -328,6 +348,24 @@ void kernel_main() {
 
         // r = 1 / bcast_col(den), made once per row as div_binary_tile makes it per tile (div_by_recip.h)
         den.wait_front(1);
+        if constexpr (defer) {
+            CircularBuffer rout(cb_rout);
+            rout.reserve_back(1);
+            tile_regs_acquire();
+            unary_bcast_init<ckernel::BroadcastType::COL>(cb_den);
+            unary_bcast<ckernel::BroadcastType::COL>(cb_den, 0, 0);
+            recip_iter2_tile_init();
+            recip_iter2_tile(0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(cb_rout);
+            pack_tile(0, cb_rout);
+            tile_regs_release();
+            rout.push_back(1);
+            mxb.pop_front(1);
+            den.pop_front(1);
+            continue;
+        }
         rcp.reserve_back(1);
         tile_regs_acquire();
         unary_bcast_init<ckernel::BroadcastType::COL>(cb_den);
