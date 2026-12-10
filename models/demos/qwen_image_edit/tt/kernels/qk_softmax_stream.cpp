@@ -181,6 +181,9 @@ void kernel_main() {
     // 1: deferred normalisation -- the exp pass also writes bf16(e) to cb_out (P @ V takes e, its output is scaled by
     // r after), the row's r = 1 / bcast_col(den) goes to cb_rout, and there is no divide pass
     constexpr bool defer = get_compile_time_arg_val(10) != 0;
+    // 1: the cache holds x = s + bcast_row(mask) (padding -inf), made once with s: the max pass folds cached tiles 3
+    // per acquire with no mask / padding work, and the exp pass adds no mask (the reader streams the mask once)
+    constexpr bool xcache = get_compile_time_arg_val(11) != 0;
     constexpr uint32_t num_pad = (w_mod != 0) + (h_mod != 0) + (w_mod != 0 && h_mod != 0);
     constexpr uint32_t pad_bottom = w_mod != 0 ? 1 : 0;  // index of the bottom mask in cb_pad (corner: + 1)
     constexpr uint32_t neg_inf_bits = 0xFF800000u;
@@ -220,8 +223,38 @@ void kernel_main() {
 
         // s = q @ k^T over [w0, w1) into the cache, up to qk_group tiles per DEST acquire
         pack_reconfig_data_format(cb_cache);
-        for (uint32_t i0 = 0; i0 < span; i0 += qk_group) {
-            const uint32_t n = span - i0 < qk_group ? span - i0 : qk_group;
+        for (uint32_t i0 = 0; i0 < span;) {
+            if (xcache && ((has_mask && w0 + i0 < mask_tiles) || pad_tile(w0 + i0) >= 0)) {
+                // a masked / padded tile alone: x = s + bcast_row(mask) (as load_x adds it), padding <- -inf
+                tile_regs_acquire();
+                matmul_init(cb_q, cb_k, 1);
+                for (uint32_t kt = 0; kt < Kt; ++kt) {
+                    matmul_tiles(cb_q, cb_k, kt, i0 * Kt + kt, 0);
+                }
+                if (has_mask && w0 + i0 < mask_tiles) {
+                    CircularBuffer mask(cb_mask);
+                    mask.wait_front(1);
+                    unary_bcast_init<ckernel::BroadcastType::ROW>(cb_mask);
+                    unary_bcast<ckernel::BroadcastType::ROW>(cb_mask, 0, 2);
+                    add_binary_tile_init();
+                    add_binary_tile<ckernel::DstRoundingMode::NearestEven>(0, 2, 0);
+                    mask.pop_front(1);
+                }
+                if (pad_tile(w0 + i0) >= 0) {
+                    fill_padding(pad_tile(w0 + i0), neg_inf_bits, 0);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile<true>(0, cb_cache, i0);
+                tile_regs_release();
+                ++i0;
+                continue;
+            }
+            uint32_t n = 1;
+            while (n < qk_group && i0 + n < span &&
+                   !(xcache && ((has_mask && w0 + i0 + n < mask_tiles) || pad_tile(w0 + i0 + n) >= 0))) {
+                ++n;
+            }
             tile_regs_acquire();
             matmul_init(cb_q, cb_k, 1);
             for (uint32_t j = 0; j < n; ++j) {
@@ -235,17 +268,35 @@ void kernel_main() {
                 pack_tile<true>(j, cb_cache, i0 + j);
             }
             tile_regs_release();
+            i0 += n;
         }
         qb.pop_front(Kt);
         cache_token();
 
         // pass 1: mx = max over the row's x tiles
         tile_regs_acquire();
-        for (uint32_t wt = w0; wt < w1; ++wt) {
-            load_x<has_mask>(wt - w0, wt == w0 ? 0 : 1, pad_tile(wt), neg_inf_bits, wt < mask_tiles);
-            if (wt > w0) {
+        if constexpr (xcache) {  // x cached: tile 0, then up to 3 tiles per copy / max init
+            copy_init(cb_cache);
+            copy_tile(cb_cache, 0, 0);
+            for (uint32_t i = 1; i < span;) {
+                const uint32_t n = span - i >= 3 ? 3 : span - i;
+                copy_init(cb_cache);
+                for (uint32_t j = 0; j < n; ++j) {
+                    copy_tile(cb_cache, i + j, 1 + j);
+                }
                 binary_max_tile_init();
-                binary_max_tile(0, 1, 0);
+                for (uint32_t j = 0; j < n; ++j) {
+                    binary_max_tile(0, 1 + j, 0);
+                }
+                i += n;
+            }
+        } else {
+            for (uint32_t wt = w0; wt < w1; ++wt) {
+                load_x<has_mask>(wt - w0, wt == w0 ? 0 : 1, pad_tile(wt), neg_inf_bits, wt < mask_tiles);
+                if (wt > w0) {
+                    binary_max_tile_init();
+                    binary_max_tile(0, 1, 0);
+                }
             }
         }
         fold_group<group, true>(cb_gmax);
@@ -268,11 +319,11 @@ void kernel_main() {
 
         // pass 2: e over s in the cache (plain tiles up to 3 per acquire sharing the row max in DST 0), then the sum
         pack_reconfig_data_format(cb_cache);
-        auto plain = [&](uint32_t wt) -> bool { return !(has_mask && wt < mask_tiles) && pad_tile(wt) < 0; };
+        auto plain = [&](uint32_t wt) -> bool { return !(has_mask && !xcache && wt < mask_tiles) && pad_tile(wt) < 0; };
         for (uint32_t wt = w0; wt < w1;) {
             if (!plain(wt)) {
                 tile_regs_acquire();
-                load_e<has_mask, exp21f>(wt - w0, 0, pad_tile(wt), wt < mask_tiles);
+                load_e<has_mask, exp21f>(wt - w0, 0, pad_tile(wt), !xcache && wt < mask_tiles);
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_tile<true>(0, cb_cache, wt - w0);

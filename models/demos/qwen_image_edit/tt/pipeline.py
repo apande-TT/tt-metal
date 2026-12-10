@@ -41,6 +41,7 @@ import torch
 import ttnn
 from models.demos.qwen_image_edit.mesh import DEVICE_PARAMS, MESH_SHAPE  # noqa: F401 (re-exported)
 from models.demos.qwen_image_edit.tt import rms_rows as _rms_rows
+from models.demos.qwen_image_edit.tt import softmax_rows as _softmax_rows
 from models.demos.qwen_image_edit.tt.a2a_fabric import fabric_all_to_all, ring_reduce_scatter
 from models.demos.qwen_image_edit.tt.block_sum import (
     fused_block_sum,
@@ -66,7 +67,6 @@ from models.demos.qwen_image_edit.tt.ln_rows import fused_ln_modulate
 from models.demos.qwen_image_edit.tt.rms_rows import fused_rms_norm
 from models.demos.qwen_image_edit.tt.rope_rows import fused_rope, fused_rope_split
 from models.demos.qwen_image_edit.tt.softmax_rows import fused_softmax_rows
-from models.demos.qwen_image_edit.tt import softmax_rows as _softmax_rows
 from models.demos.qwen_image_edit.tt.text_encoder import TtQwenTextEncoder
 from models.demos.qwen_image_edit.tt.tracker import InvocationTracker
 from models.demos.qwen_image_edit.tt.transformer import TtQwenImageTransformer
@@ -238,7 +238,14 @@ def _exact_qk(pa, pb, lanes_per_pattern):
     """The transformer's exact-lane QK^T: three patterns + median as fused_exact_qk, one pattern as fused_lane_bmm."""
     if len(lanes_per_pattern) == 1:
         return fused_lane_bmm(
-            pa, pb, lanes_per_pattern[0], True, ttnn.DRAM_MEMORY_CONFIG, EXACT_QK_FIDELITY, EXACT_QK_LANES, EXACT_QK_TERMS
+            pa,
+            pb,
+            lanes_per_pattern[0],
+            True,
+            ttnn.DRAM_MEMORY_CONFIG,
+            EXACT_QK_FIDELITY,
+            EXACT_QK_LANES,
+            EXACT_QK_TERMS,
         )
     return fused_exact_qk(pa, pb, lanes_per_pattern)
 
@@ -534,6 +541,7 @@ class QwenImageEditTT:
             _softmax_rows.QK_MIN_GROUP = 8  # k slice + row cache over 8 cores per row
             _softmax_rows.QK_EXP_21F = True  # its exponentials as exp_21f (~3 float32 ulp)
             _softmax_rows.QK_DEFER_NORM = True  # P @ V of the unnormalised e, its output scaled by 1 / den
+            _softmax_rows.QK_XCACHE = True  # x = s + mask cached once (no second mask add, a lighter max pass)
         # the transformer's exact fp32 TP reduce gathers, slices and adds each token chunk in L1
         _tr_ccl.L1_GATHER_BYTES = 48 * 1024 * 1024
         _tr_ccl.L1_GATHER_INPUT = True  # and each chunk's own partial is staged in L1 for the gather

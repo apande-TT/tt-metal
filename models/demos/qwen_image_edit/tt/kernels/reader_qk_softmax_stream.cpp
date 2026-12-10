@@ -36,7 +36,9 @@ void kernel_main() {
     constexpr uint32_t h_mod = get_compile_time_arg_val(6);  // Sq % 32
     constexpr uint32_t batch = get_compile_time_arg_val(7);
     constexpr uint32_t Kt = get_compile_time_arg_val(8);  // head dim tiles
-    constexpr auto q_args = TensorAccessorArgs<9>();
+    // the passes that add the mask (2: max and exp; 1: the compute kernel adds it once, into its cached x)
+    constexpr uint32_t mask_passes = get_compile_time_arg_val(9);
+    constexpr auto q_args = TensorAccessorArgs<10>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto mask_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
 
@@ -108,7 +110,7 @@ void kernel_main() {
         qb.push_back(Kt);
         if constexpr (has_mask) {
             const uint32_t key = mask_batches == 1 ? 0 : r / Ht / H;
-            for (uint32_t pass = 0; pass < 2; ++pass) {
+            for (uint32_t pass = 0; pass < mask_passes; ++pass) {
                 for (uint32_t wt = w0; wt < w1 && wt < mask_tiles; wt += batch) {
                     m.reserve_back(batch);
                     for (uint32_t j = 0; j < batch; ++j) {  // row 0 of face 0 (cols 0..15) and face 1 (cols 16..31)

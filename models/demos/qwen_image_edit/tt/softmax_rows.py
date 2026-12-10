@@ -72,6 +72,9 @@ QK_EXP_21F = False
 # deferred normalisation: it writes bf16(e) (not e / den) and the rows' 1 / den as an [N, H, Sq, 1] float32 tensor r,
 # and the caller scales its P @ V output by r (False: it writes the bf16 hi limb of p = e / den)
 QK_DEFER_NORM = False
+# its row cache holds x = s + mask (padding -inf), made once with s: one mask add per tile, not two, and a max pass with
+# no per-tile mask / padding work (False: s cached, the mask added in both passes)
+QK_XCACHE = False
 
 
 def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
@@ -130,9 +133,10 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
         if QK_DEFER_NORM:
             fp.append((17, 2))  # the rows' 1 / den tiles for the writer
         bf = [(11, 2 * Kt), (12, span * Kt), (16, 2)]
-        if span * page <= STREAM_ROW_CACHE_BYTES and sum(n for _, n in fp) * page + sum(
-            n for _, n in bf
-        ) * bpage <= QK_CB_L1_BYTES:
+        if (
+            span * page <= STREAM_ROW_CACHE_BYTES
+            and sum(n for _, n in fp) * page + sum(n for _, n in bf) * bpage <= QK_CB_L1_BYTES
+        ):
             pages = (fp, bf)
             break
         group += 1
@@ -187,10 +191,23 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
             noc += [v.x, v.y]
         wr_rt[x][y] = [hi.buffer_address(), (rt if defer else hi).buffer_address(), per, start, w0, w1, gi] + noc
         cp_rt[x][y] = [per, start, mask_tiles, w0, w1]
-    reader_ct = [Wt, Ht, H, mask_batches, int(has_mask), w_mod, h_mod, batch, Kt]
+    reader_ct = [Wt, Ht, H, mask_batches, int(has_mask), w_mod, h_mod, batch, Kt, 1 if QK_XCACHE else 2]
     for t in (qh, kh, mask_add if has_mask else qh):
         reader_ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    compute_ct = [Wt, Ht, H, mask_batches, int(has_mask), w_mod, h_mod, group, Kt, int(QK_EXP_21F), int(defer)]
+    compute_ct = [
+        Wt,
+        Ht,
+        H,
+        mask_batches,
+        int(has_mask),
+        w_mod,
+        h_mod,
+        group,
+        Kt,
+        int(QK_EXP_21F),
+        int(defer),
+        int(QK_XCACHE),
+    ]
     cfg = ttnn.ComputeConfigDescriptor()
     # LoFi: the logit products at the fidelity of the QK^T program they replace (the softmax steps are SFPU / copies)
     cfg.math_fidelity = ttnn.MathFidelity.LoFi
@@ -267,10 +284,15 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None, hi_only=False):
     batch = next(b for b in (4, 2, 1) if Wt % b == 0)  # logit tiles per reader barrier
     split = split_mem is not None
     page = 4096  # one float32 tile
-    pages = [(2, Wt), (3, 1), (4, 1), (25, 1), (26, 1), (27, 1)]  # s -> x / e row (the reader fills it), max, sum, 1 / sum, bcast max, token
-    pages += (
-        [(17, 2)] if split else [(16, 4)]
-    )  # split: lo (hi on 16, both bf16 below); else out (two pairs)
+    pages = [
+        (2, Wt),
+        (3, 1),
+        (4, 1),
+        (25, 1),
+        (26, 1),
+        (27, 1),
+    ]  # s -> x / e row (the reader fills it), max, sum, 1 / sum, bcast max, token
+    pages += [(17, 2)] if split else [(16, 4)]  # split: lo (hi on 16, both bf16 below); else out (two pairs)
     if has_mask:
         pages.append((1, Wt))  # the current batch's mask row
     w_mod, h_mod = Sk % 32, Sq % 32
@@ -314,8 +336,10 @@ def fused_softmax_rows(s, mask_add, mem, split_mem=None, hi_only=False):
     out = ttnn.allocate_tensor_on_device(s.shape, ttnn.float32, ttnn.TILE_LAYOUT, s.device(), mem)
     if split:
         hi = ttnn.allocate_tensor_on_device(s.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, s.device(), split_mem)
-        lo = hi if hi_only else ttnn.allocate_tensor_on_device(
-            s.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, s.device(), split_mem
+        lo = (
+            hi
+            if hi_only
+            else ttnn.allocate_tensor_on_device(s.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, s.device(), split_mem)
         )
     device = s.device()
     grid = device.compute_with_storage_grid_size()
