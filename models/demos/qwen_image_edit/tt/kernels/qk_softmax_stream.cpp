@@ -146,6 +146,41 @@ inline void fold_group(uint32_t cb_g) {
     }
 }
 
+// fold_group in two halves: send this core's fold tile (DST 0, regs released) ...
+template <uint32_t group>
+inline void fold_send() {
+    CircularBuffer part(cb_part);
+    part.reserve_back(1);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(cb_part);
+    pack_tile(0, cb_part);
+    tile_regs_release();
+    part.push_back(1);
+}
+
+// ... then (regs acquired here) fold the group's tiles in group order into DST 0
+template <uint32_t group, bool is_max>
+inline void fold_recv(uint32_t cb_g) {
+    CircularBuffer g(cb_g);
+    g.wait_front(group);
+    tile_regs_acquire();
+    copy_init(cb_g);
+    copy_tile(cb_g, 0, 0);
+    for (uint32_t i = 1; i < group; ++i) {
+        copy_init(cb_g);
+        copy_tile(cb_g, i, 1);
+        if constexpr (is_max) {
+            binary_max_tile_init();
+            binary_max_tile(0, 1, 0);
+        } else {
+            add_binary_tile_init();
+            add_fold_tile<1>(0, 1);
+        }
+    }
+    g.pop_front(group);
+}
+
 template <ckernel::PoolType pool>
 inline void finish_reduce(uint32_t cb_red) {
     CircularBuffer red(cb_red);
@@ -187,6 +222,9 @@ void kernel_main() {
     // 1 (defer only): each exp group's e tiles are summed in DEST and only that partial goes to the cache (one float32
     // pack per group, not per tile); the sum pass folds the partials
     constexpr bool esum = defer && get_compile_time_arg_val(12) != 0;
+    // 1 (defer, group > 1): a row's sum fold tile is sent, and the group's sum folded into its 1 / den only after the
+    // next row's s is formed: the sum exchange's latency hides behind that matmul work
+    constexpr bool lag = defer && group > 1 && get_compile_time_arg_val(13) != 0;
     constexpr uint32_t num_pad = (w_mod != 0) + (h_mod != 0) + (w_mod != 0 && h_mod != 0);
     constexpr uint32_t pad_bottom = w_mod != 0 ? 1 : 0;  // index of the bottom mask in cb_pad (corner: + 1)
     constexpr uint32_t neg_inf_bits = 0xFF800000u;
@@ -207,6 +245,28 @@ void kernel_main() {
         CircularBuffer pad(cb_pad);
         pad.wait_front(num_pad);
     }
+
+    // lag: the previous row's group sum -> den -> r (cb_rout), its fold tile already sent
+    auto finish_sum = [&]() {
+        fold_recv<group, false>(cb_gsum);
+        finish_reduce<ckernel::PoolType::SUM>(cb_den);
+        den.wait_front(1);
+        CircularBuffer rout(cb_rout);
+        rout.reserve_back(1);
+        tile_regs_acquire();
+        unary_bcast_init<ckernel::BroadcastType::COL>(cb_den);
+        unary_bcast<ckernel::BroadcastType::COL>(cb_den, 0, 0);
+        recip_iter2_tile_init();
+        recip_iter2_tile(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_rout);
+        pack_tile(0, cb_rout);
+        tile_regs_release();
+        rout.push_back(1);
+        den.pop_front(1);
+    };
+    bool pending = false;
 
     uint32_t head = 0xFFFFFFFFu;
     for (uint32_t r = start_row; r < start_row + num_rows; ++r) {
@@ -275,6 +335,10 @@ void kernel_main() {
         }
         qb.pop_front(Kt);
         cache_token();
+        if (lag && pending) {
+            finish_sum();
+            pending = false;
+        }
 
         // pass 1: mx = max over the row's x tiles
         tile_regs_acquire();
@@ -414,6 +478,12 @@ void kernel_main() {
             add_binary_tile_init();
             add_fold_tile<1>(0, 1);
         }
+        if constexpr (lag) {
+            fold_send<group>();
+            mxb.pop_front(1);
+            pending = true;
+            continue;
+        }
         fold_group<group, false>(cb_gsum);
         finish_reduce<ckernel::PoolType::SUM>(cb_den);
 
@@ -480,6 +550,9 @@ void kernel_main() {
         den.pop_front(1);
         // the next row's s packs overwrite the cache: its pass 3 unpacks must be done (program order on the unpacker
         // precedes the next row's matmul unpacks, and the packer waits on math, which waits on those unpacks)
+    }
+    if (lag && pending) {
+        finish_sum();
     }
     if (head != 0xFFFFFFFFu) {
         kb.pop_front(span * Kt);

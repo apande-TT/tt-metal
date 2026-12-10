@@ -77,6 +77,9 @@ QK_DEFER_NORM = False
 QK_XCACHE = False
 # deferred: each exp group's e summed in DEST, one float32 partial cached per group (not each e); the sum folds those
 QK_ESUM = False
+# deferred, rows over > 1 core: a row's group sum is folded (and its 1 / den made) after the next row's s is formed, so
+# the sum exchange's latency hides behind that work
+QK_SUM_LAG = False
 
 
 def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
@@ -210,6 +213,7 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
         int(defer),
         int(QK_XCACHE),
         int(QK_ESUM),
+        int(QK_SUM_LAG),
     ]
     cfg = ttnn.ComputeConfigDescriptor()
     # LoFi: the logit products at the fidelity of the QK^T program they replace (the softmax steps are SFPU / copies)
