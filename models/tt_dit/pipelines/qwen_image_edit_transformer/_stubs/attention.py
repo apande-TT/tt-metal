@@ -350,11 +350,13 @@ class TtQwenJointAttention:
             handles = {id(t) for t in (q, kh) if id(t) in _LIMB_HANDLES}
             _LIMB_HANDLES.difference_update(handles)
             outs = []
-            starts = list(range(0, Sq, step))
-            if ATTEND_MERGE_TAIL and len(starts) > 1 and Sq % step:
-                starts.pop()  # the last block then runs to Sq
-            for i, r0 in enumerate(starts):
-                r1 = Sq if i == len(starts) - 1 else r0 + step
+            blocks = ROW_BLOCKS_FN(B, H, Sq, D, step) if ROW_BLOCKS_FN is not None else None
+            if blocks is None:
+                starts = list(range(0, Sq, step))
+                if ATTEND_MERGE_TAIL and len(starts) > 1 and Sq % step:
+                    starts.pop()  # the last block then runs to Sq
+                blocks = [(r0, Sq if i == len(starts) - 1 else r0 + step) for i, r0 in enumerate(starts)]
+            for r0, r1 in blocks:
                 rows = lambda t: ttnn.slice(t, [0, 0, r0, 0], [B, H, r1, D])  # noqa: E731
                 qc = rows(q)
                 if qp is not None:
@@ -720,6 +722,9 @@ def _rope_tables(freqs, half, rot=False):
 ATTEND_LOGITS_BYTES = None
 # the short tail row block (Sq % step rows) merged into the block before it: one call fewer per attention
 ATTEND_MERGE_TAIL = False
+# ROW_BLOCKS_FN(B, H, Sq, D, step) -> [(r0, r1), ...] covering [0, Sq) in blocks of at most step rows, or None (the
+# step blocks above): lets the model pick block sizes its P @ V program can take
+ROW_BLOCKS_FN = None
 # the shared V (SHARE_SPLIT) as its bf16 hi limb only, (hi, hi): for a P @ V that never reads V's lo limb
 V_HI_ONLY = False
 # the attention softmax's float32 logits in L1 (subtract / exp in place), only the probabilities written to DRAM
