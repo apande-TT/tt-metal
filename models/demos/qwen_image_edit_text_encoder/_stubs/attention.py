@@ -782,6 +782,9 @@ def _bmm_split_m_config(a, b, transpose_b):
     )
 
 
+# split_matmul's exact-lane product over K chunks of at most this many tiles when EXACT_BMM_FN cannot take the whole K
+# at once (each chunk exact, the chunk outputs added in float32; 0: the stock lane products then)
+EXACT_BMM_K_CHUNK = 0
 # split_matmul's plain products on _bmm_split_m_config (M split over the grid) instead of BMM_CORE_GRID alone
 BMM_SPLIT_M = False
 # split_linear: LIMB_LINEAR_FN's float32 product written to L1 (LIMB_LINEAR_FN(..., mem=)) when its separate bias add
@@ -810,6 +813,39 @@ def _bmm_limbs(x):
         if not x32.is_sharded() and 2 * 2 * math.prod(int(d) for d in x32.padded_shape) <= BMM_LIMBS_L1_BYTES:
             return tuple(SPLIT_FN(x32, ttnn.L1_MEMORY_CONFIG))
     return split_bf16(x, 2)
+
+
+def _exact_bmm_k_chunks(pa_all, pb_all, patterns, mem):
+    """EXACT_BMM_FN of a @ b (b as [..., K, N]) whose K does not fit the kernel at once: run over K chunks of at most
+    EXACT_BMM_K_CHUNK tiles (each chunk's lane products exact, as the kernel makes them; the largest chunk that fits)
+    and add the chunk outputs in float32 in K order. None when no chunk size fits."""
+    k = int(pa_all[0].shape[-1])
+    a_s, b_s = [int(d) for d in pa_all[0].shape], [int(d) for d in pb_all[0].shape]
+    if k % TILE or len(pa_all) != 2 or len(pb_all) != 2:
+        return None
+    k_t = k // TILE
+    ests = []
+    for pattern in patterns:
+        lanes = [_lane_of(i, pattern) for i in range(k)]
+        y = None
+        kc = min(k_t, EXACT_BMM_K_CHUNK)
+        k0 = 0
+        while k0 < k_t:
+            k1 = min(k_t, k0 + kc)
+            pa = [ttnn.slice(t, [0] * (len(a_s) - 1) + [k0 * TILE], a_s[:-1] + [k1 * TILE]) for t in pa_all]
+            pb = [ttnn.slice(t, [0] * (len(b_s) - 2) + [k0 * TILE, 0], b_s[:-2] + [k1 * TILE, b_s[-1]]) for t in pb_all]
+            t_ = EXACT_BMM_FN(pa, pb, lanes[k0 * TILE : k1 * TILE], False, mem)
+            for x in pa + pb:
+                ttnn.deallocate(x)
+            if t_ is None:
+                if y is not None or kc == 1:
+                    return None
+                kc -= 1  # the first chunk sizes the rest: the largest that fits
+                continue
+            y = t_ if y is None else ttnn.add(y, t_)
+            k0 = k1
+        ests.append(y)
+    return _vote(ests)
 
 
 def split_matmul(a, b, transpose_b=False, compute_kernel_config=None, exact=True, limbs=2, out_mem=None, k_tiles=None):
@@ -884,6 +920,10 @@ def split_matmul(a, b, transpose_b=False, compute_kernel_config=None, exact=True
             out = _vote(ests)
             return ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG) if l1 else out
         ests = []
+        if EXACT_BMM_K_CHUNK and not transpose_b:
+            out = _exact_bmm_k_chunks(pa_all, pb_all, _patterns(exact), mem)
+            if out is not None:
+                return ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG) if l1 else out
     for pattern in _patterns(exact):
         y = None
         for pa, pb in terms:
