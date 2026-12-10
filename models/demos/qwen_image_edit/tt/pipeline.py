@@ -575,7 +575,7 @@ class QwenImageEditTT:
             _tr_attention.ROW_BLOCKS_FN = _row_blocks  # row blocks the hi-only multicast P @ V can take
             global _ROW_GRID
             _ROW_GRID = self.device.compute_with_storage_grid_size()
-            _softmax_rows.QK_MIN_GROUP = 8  # k slice + row cache over 8 cores per row
+            _softmax_rows.QK_MIN_GROUP = 6  # k slice + row cache over 6 cores per row (the 4608-row blocks)
             _softmax_rows.QK_EXP_21F = True  # its exponentials as exp_21f (~3 float32 ulp)
             _softmax_rows.QK_DEFER_NORM = True  # P @ V of the unnormalised e, its output scaled by 1 / den
             _softmax_rows.QK_XCACHE = True  # x = s + mask cached once (no second mask add, a lighter max pass)
