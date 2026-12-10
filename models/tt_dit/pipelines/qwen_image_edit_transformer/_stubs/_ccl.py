@@ -163,6 +163,9 @@ def _gather_sum_l1(y, ax, n, nbytes):
 # adds of those 1/n slices, and an all_gather of the sums: ~2(n-1)/n of the tensor on the fabric instead of
 # the (n-1)x of gathering every partial, and 1/n of the slices/adds. Same adds in the same order.
 A2A_REDUCE = False
+# a plain reduce (no bias / gated update folded in) whose rows and batch do not split over the devices takes the
+# all_to_all path split over its features (whole tiles per device) when it can (False: the gather of every partial)
+A2A_WIDTH = False
 A2A_SUM_L1 = False  # the all_to_all's per-source slices and their float32 sum in L1 (all_gathered from there)
 # the all_to_all's received partials (the same bytes as its input, read once by the local sum) in L1 when they take at
 # most this many bytes (0: DRAM)
@@ -254,22 +257,25 @@ def _take_gated(y):
     return None
 
 
-def _a2a_split_dim(lead, n):
+def _a2a_split_dim(lead, n, width=False):
     """The 4D dim _a2a_sum splits over the devices: the rows when they split into whole tiles, else the
-    batch (dim 1) when it splits evenly; None when neither does."""
+    batch (dim 1) when it splits evenly, else (width) the features when they split into whole tiles; None when
+    none does."""
     if lead[2] % (32 * n) == 0:
         return 2
     if lead[1] % n == 0:
         return 1
+    if width and lead[3] % (32 * n) == 0:
+        return 3
     return None
 
 
-def _a2a_sum(y, ax, n, bias=None, gated=None):
+def _a2a_sum(y, ax, n, bias=None, gated=None, width=False):
     """bias (needs A2A_SUM_BIAS_FN): added to the local sum, before the all_gather. gated (GatedResidual): the
     local sum s becomes r + g * s on this device's slice of r (and of g where g spans the split dim)."""
     shape = list(y.shape)
     lead = [1] * (4 - len(shape)) + shape  # 4D for the all_to_all
-    d = _a2a_split_dim(lead, n)
+    d = _a2a_split_dim(lead, n, width)
     y4 = ttnn.reshape(y, lead)
     # out_dim d is split over the devices and in_dim (0) grows by n: block i of dim 0 = source device i's
     # partial of this device's slice of dim d
@@ -346,9 +352,9 @@ def _a2a_sum(y, ax, n, bias=None, gated=None):
     return out
 
 
-def _a2a_ok(y, n):
+def _a2a_ok(y, n, width=False):
     shape = list(y.shape)
-    return A2A_REDUCE and 2 <= len(shape) <= 4 and _a2a_split_dim([1] * (4 - len(shape)) + shape, n) is not None
+    return A2A_REDUCE and 2 <= len(shape) <= 4 and _a2a_split_dim([1] * (4 - len(shape)) + shape, n, width) is not None
 
 
 def _gather_sum(y, device, ax):
@@ -358,8 +364,8 @@ def _gather_sum(y, device, ax):
     nbytes = 4 if y.dtype == ttnn.float32 else 2
     for s in shape:
         nbytes *= s
-    if _a2a_ok(y, n):
-        return _a2a_sum(y, ax, n)
+    if _a2a_ok(y, n, A2A_WIDTH):
+        return _a2a_sum(y, ax, n, width=A2A_WIDTH)
     if L1_GATHER_BYTES and len(shape) >= 2 and shape[-2] % 32 == 0 and n * nbytes * 32 // shape[-2] <= L1_GATHER_BYTES:
         return _gather_sum_l1(y, ax, n, nbytes)
     if nbytes <= _CHUNK_BYTES or len(shape) < 2 or shape[-2] <= 32:
