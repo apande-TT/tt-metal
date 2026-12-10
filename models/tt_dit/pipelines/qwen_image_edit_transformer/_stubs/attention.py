@@ -384,13 +384,19 @@ class TtQwenJointAttention:
             mem = ttnn.L1_MEMORY_CONFIG if _precise.MATMUL_A_L1 else ttnn.DRAM_MEMORY_CONFIG
             res = QK_SOFTMAX_FN(q, kh, mask_add, mem)
             if res is not None:
-                p, parts = res
+                p, parts, r = res  # r: the rows' 1 / den when the softmax left P unnormalised (else None)
                 _precise.register_split(p, parts)
                 for t in (q, kh):
                     if id(t) in _LIMB_HANDLES:
                         _LIMB_HANDLES.discard(id(t))
                         ttnn.deallocate(t)
-                return _precise.matmul(p, v, b_parts=v_parts)
+                o = _precise.matmul(p, v, b_parts=v_parts)
+                if r is not None:
+                    o_un = o
+                    o = ttnn.multiply(o_un, r)
+                    ttnn.deallocate(o_un)
+                    ttnn.deallocate(r)
+                return o
         if _precise.ENABLED:  # kh = k (float32) in precise mode
             if _precise.EXACT_QK:
                 s = _precise.exact_matmul_bt(q, kh, b_rep=k_rep)
@@ -727,8 +733,9 @@ SOFTMAX_FN = None
 # SOFTMAX_FN(..., split_mem=) -> (p, (hi, lo)): the probabilities' bf16 limbs for the precise P @ V made in the
 # softmax pass (P itself is then not written); False: SOFTMAX_FN writes P
 SOFTMAX_SPLIT = False
-# QK^T fused into the split softmax (precise EXACT_QK + SOFTMAX_SPLIT): f(q, k, mask_add, split_mem) -> (p, (hi, lo))
-# as SOFTMAX_FN(QK^T(q, k), mask_add, ..., split_mem=) makes them, or None (then the separate QK^T and softmax run)
+# QK^T fused into the split softmax (precise EXACT_QK + SOFTMAX_SPLIT): f(q, k, mask_add, split_mem) -> (p, (hi, lo), r)
+# as SOFTMAX_FN(QK^T(q, k), mask_add, ..., split_mem=) makes them (r: None, or the rows' 1 / den [.., Sq, 1] when the
+# limbs are of the unnormalised e: P @ V is then scaled by r), or None (then the separate QK^T and softmax run)
 QK_SOFTMAX_FN = None
 
 
