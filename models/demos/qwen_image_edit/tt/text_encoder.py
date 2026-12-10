@@ -184,6 +184,8 @@ class TtQwenTextEncoder:
         _te_attention.LANE_PATTERNS = ("strided",)
         # each lane pattern of P @ V and QK^T as one C++ kernel (lane copies, products and adds in one program)
         _te_attention.EXACT_BMM_FN = fused_lane_bmm
+        # over K chunks where the whole K does not fit it (the vision P @ V at 1024: K = 172 tiles; 14 fit L1)
+        _te_attention.EXACT_BMM_K_CHUNK = 14
         # the exact-lane linears (vision tower) likewise: a lane pattern's limb x lane products + adds as one kernel
         _te_attention.EXACT_LINEAR_FN = fused_lane_linear
         _te_attention.EXACT_LINEAR_PATTERNS_FN = fused_lane_linear_patterns  # all patterns + median in one
