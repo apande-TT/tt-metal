@@ -508,6 +508,8 @@ class QwenImageEditTT:
         # float32 adds + all_gather instead of gathering every partial
         _tr_ccl.A2A_REDUCE = True
         _tr_ccl.A2A_SUM_L1 = True  # with its per-source slices and their sum in L1
+        # and the text stream's plain reduces (1504 rows: no whole-tile row split) split over the 3072 features
+        _tr_ccl.A2A_WIDTH = True
         _tr_ccl.A2A_SUM_FN = fused_block_sum  # the local sum of the n source blocks as one C++ kernel
         # and with the row-parallel layer's bias added in that same pass (before the all_gather, not after it)
         _tr_ccl.A2A_SUM_BIAS_FN = fused_block_sum_bias
