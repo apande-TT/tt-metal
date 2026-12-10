@@ -156,6 +156,9 @@ def fused_limb_bmm(ah, al, bh, bl, mem, k_tiles=None):
 
 # fused_limb_bmm_mcast: b tiles per multicast chunk (both limbs) at most this many
 MCAST_CHUNK_TILES = 40
+# the compute forms each round's R x Nt output block with matmul_block per K tile (srcA / srcB reused) instead of one
+# matmul_tiles per output tile per K tile (False)
+MCAST_BLOCK = True
 # at most this many rounds per core (the group sender's own outputs wait in cb 16 until its multicasts are done)
 _MCAST_MAX_ROUNDS = 4
 
@@ -314,7 +317,7 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True):
             kernel_source=os.path.join(_KERNELS, "limb_bmm_mc.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=all_cores,
-            compile_time_args=[k_t, n_t, R, kc, rpg, 1 if a_lo else 0, 1 if b_lo else 0],
+            compile_time_args=[k_t, n_t, R, kc, rpg, 1 if a_lo else 0, 1 if b_lo else 0, int(MCAST_BLOCK)],
             runtime_args=ttnn.RuntimeArgs(),
             config=cfg,
         ),

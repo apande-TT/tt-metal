@@ -31,6 +31,8 @@ void kernel_main() {
     constexpr uint32_t A_LO = get_compile_time_arg_val(5);
     // 0: the ah @ bl product is dropped too (b's lo limb neither multicast nor read): bf16 a @ bf16 b
     constexpr uint32_t B_LO = get_compile_time_arg_val(6);
+    // 1: matmul_block over the round's R x Nt block per K tile (srcA / srcB reuse); 0: one matmul_tiles per tile
+    constexpr uint32_t BLOCK = get_compile_time_arg_val(7);
 
     constexpr uint32_t cb_a = 0;
     constexpr uint32_t cb_b = 1;
@@ -47,23 +49,41 @@ void kernel_main() {
         for (uint32_t d = 0; d < R * Nt; ++d) {
             fill_tile(d, 0.0f);
         }
-        matmul_init(cb_a, cb_b, 0);
+        if constexpr (BLOCK) {
+            // one R x Nt block per K tile: a's R rows (stride 2 * KC in cb 0) x b's Nt columns, srcA/srcB reused across
+            // the block; every DEST tile still takes its products K tile by K tile in the same order
+            matmul_block_init(cb_a, cb_b, 0, Nt, R, 2 * KC);
+        } else {
+            matmul_init(cb_a, cb_b, 0);
+        }
         for (uint32_t k0 = 0; k0 < Kt; k0 += KC) {
             a.wait_front(2 * R * KC);
             b.wait_front(2 * KC * Nt);
-            for (uint32_t j = 0; j < R; ++j) {
-                const uint32_t ah = 2 * j * KC;
-                const uint32_t al = ah + KC;
-                for (uint32_t nt = 0; nt < Nt; ++nt) {
-                    const uint32_t d = j * Nt + nt;
-                    for (uint32_t kk = 0; kk < KC; ++kk) {
-                        const uint32_t bh = kk * Nt + nt;
-                        matmul_tiles(cb_a, cb_b, ah + kk, bh, d);             // ah @ bh
-                        if constexpr (B_LO) {
-                            matmul_tiles(cb_a, cb_b, ah + kk, KC * Nt + bh, d);  // ah @ bl
-                        }
-                        if constexpr (A_LO) {
-                            matmul_tiles(cb_a, cb_b, al + kk, bh, d);  // al @ bh
+            if constexpr (BLOCK) {
+                for (uint32_t kk = 0; kk < KC; ++kk) {
+                    matmul_block(cb_a, cb_b, kk, kk * Nt, 0, false, Nt, R, 2 * KC);  // ah @ bh
+                    if constexpr (B_LO) {
+                        matmul_block(cb_a, cb_b, kk, (KC + kk) * Nt, 0, false, Nt, R, 2 * KC);  // ah @ bl
+                    }
+                    if constexpr (A_LO) {
+                        matmul_block(cb_a, cb_b, KC + kk, kk * Nt, 0, false, Nt, R, 2 * KC);  // al @ bh
+                    }
+                }
+            } else {
+                for (uint32_t j = 0; j < R; ++j) {
+                    const uint32_t ah = 2 * j * KC;
+                    const uint32_t al = ah + KC;
+                    for (uint32_t nt = 0; nt < Nt; ++nt) {
+                        const uint32_t d = j * Nt + nt;
+                        for (uint32_t kk = 0; kk < KC; ++kk) {
+                            const uint32_t bh = kk * Nt + nt;
+                            matmul_tiles(cb_a, cb_b, ah + kk, bh, d);  // ah @ bh
+                            if constexpr (B_LO) {
+                                matmul_tiles(cb_a, cb_b, ah + kk, KC * Nt + bh, d);  // ah @ bl
+                            }
+                            if constexpr (A_LO) {
+                                matmul_tiles(cb_a, cb_b, al + kk, bh, d);  // al @ bh
+                            }
                         }
                     }
                 }
