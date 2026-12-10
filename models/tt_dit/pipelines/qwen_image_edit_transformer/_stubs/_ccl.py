@@ -32,6 +32,9 @@ _CHUNK_BYTES = 48 * 1024 * 1024  # per-partial bytes gathered at once
 L1_GATHER_BYTES = 0
 # with it: each chunk's own partial is also staged in L1, so the gather reads L1 instead of DRAM
 L1_GATHER_INPUT = False
+# optional replacement for the exact reduce's sum of its n gathered partials (_gather_sum_once): a callable
+# (g, n, part, memory_config) -> sum, like A2A_SUM_FN (g's n blocks along dim 0); None: n slices + n - 1 ttnn.add calls
+GATHER_SUM_FN = None
 _CURRENT = object()  # sentinel: "the current build-time TP axis"
 _TP_AXIS = None  # build-time default; ports capture it in __init__
 
@@ -119,6 +122,11 @@ def _gather_sum_once(y, ax, n, mem=None):
     g = ttnn.all_gather(
         ttnn.reshape(y, [1] + shape), dim=0, cluster_axis=ax, num_links=1, topology=ttnn.Topology.Linear, **kw
     )
+    if GATHER_SUM_FN is not None and len(shape) == 3 and y.dtype == ttnn.float32:
+        # the n gathered partials summed in one pass (the same float32 adds in source order)
+        out = GATHER_SUM_FN(g, n, [1] + shape, kw.get("memory_config", ttnn.DRAM_MEMORY_CONFIG))
+        ttnn.deallocate(g)
+        return ttnn.reshape(out, shape)
     out = None
     for i in range(n):
         part = ttnn.slice(g, [i] + [0] * len(shape), [i + 1] + shape, **kw)
