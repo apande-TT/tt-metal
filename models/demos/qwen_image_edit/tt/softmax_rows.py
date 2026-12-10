@@ -63,6 +63,159 @@ def _stream_groups(rows, units, batch, cores, cache_tiles):
     return best[1], best[2]
 
 
+# L1 bytes per core the fused QK^T + softmax's circular buffers may take (the head's resident k slice + the row cache)
+QK_CB_L1_BYTES = 900 * 1024
+
+
+def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
+    """QK^T fused into the streamed softmax's hi-limb path: qh [N, H, Sq, D], kh [N, H, Sk, D] bf16 TILE (q's and k's
+    bf16 hi limbs), mask_add as fused_softmax_rows -> (p, (hi, hi)) as fused_softmax_rows(s, mask_add, ..., split_mem,
+    hi_only=True) makes them for s = qh @ kh^T formed as the one-lane hi.hi LoFi exact_qk program forms it (one float32
+    DEST accumulation over the D tiles): the logits never reach DRAM (kernels/qk_softmax_stream.cpp). p is allocated,
+    not written. None when the rows do not take that path (the caller runs QK^T + fused_softmax_rows)."""
+    N, H, Sq, D = (int(d) for d in qh.shape)
+    Sk = int(kh.shape[-2])
+    if qh.dtype != ttnn.bfloat16 or kh.dtype != ttnn.bfloat16 or qh.layout != ttnn.TILE_LAYOUT:
+        return None
+    if kh.layout != ttnn.TILE_LAYOUT or qh.is_sharded() or kh.is_sharded():
+        return None
+    if len(kh.shape) != 4 or int(kh.shape[0]) != N or int(kh.shape[1]) != H or D % 32 or int(kh.shape[-1]) != D:
+        return None
+    Kt = D // 32
+    Wt, Ht = -(-Sk // 32), -(-Sq // 32)
+    has_mask = mask_add is not None
+    mask_batches = 1
+    if has_mask:
+        m = tuple(int(d) for d in mask_add.shape)
+        if len(m) != 4 or m[1] != 1 or m[2] != 1 or m[3] != Sk or m[0] not in (1, N):
+            return None
+        if mask_add.dtype != ttnn.float32 or mask_add.layout != ttnn.TILE_LAYOUT:
+            return None
+        mask_batches = m[0]
+    page, bpage = 4096, 2048
+    batch = next(b for b in (4, 3, 2, 1) if Wt % b == 0)
+    w_mod, h_mod = Sk % 32, Sq % 32
+    num_pad = (w_mod != 0) + (h_mod != 0) + (w_mod != 0 and h_mod != 0)
+    # only rows fused_softmax_rows streams (the rows whose P it writes as the hi limb alone): a row it keeps in L1
+    # gets both limbs there, and its caller's P @ V reads them
+    whole = Wt + 5 + 2 + (Wt if has_mask else 0) + num_pad
+    if whole * page <= _CB_L1_BYTES:
+        return None
+    device = qh.device()
+    grid = device.compute_with_storage_grid_size()
+    cores_n = grid.x * grid.y
+    rows = N * H * Ht
+    units = Wt // batch
+    group, rows_per_group = _stream_groups(rows, units, batch, cores_n, STREAM_ROW_CACHE_BYTES // page // batch * batch)
+    pages = None
+    while group <= min(STREAM_MAX_GROUP, units):
+        span = -(-units // group) * batch  # the widest core's tiles of a row
+        fp = [(3, 1), (4, 1), (25, 1), (26, 1), (27, 1), (6, span)]
+        if has_mask:
+            fp.append((1, 2 * batch))
+        if num_pad:
+            fp.append((5, num_pad))
+        if group > 1:
+            fp += [(7, 2), (8, group), (9, group)]
+        bf = [(11, 2 * Kt), (12, span * Kt), (16, 2)]
+        if span * page <= STREAM_ROW_CACHE_BYTES and sum(n for _, n in fp) * page + sum(
+            n for _, n in bf
+        ) * bpage <= QK_CB_L1_BYTES:
+            pages = (fp, bf)
+            break
+        group += 1
+        rows_per_group = -(-rows // (cores_n // group))
+    if pages is None:
+        return None
+    fp, bf = pages
+    if group * -(-rows // rows_per_group) > cores_n:
+        return None
+    mask_tiles = Wt
+    if has_mask and 0 < MASK_ZERO_TAIL_COLS < Sk:
+        live = -(-(Sk - MASK_ZERO_TAIL_COLS) // 32)
+        mask_tiles = min(Wt, -(-live // batch) * batch)
+
+    s_shape = ttnn.Shape([N, H, Sq, Sk])
+    out = ttnn.allocate_tensor_on_device(s_shape, ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+    hi = ttnn.allocate_tensor_on_device(s_shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, split_mem)
+    logical = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
+    plan = []
+    r0 = g0 = 0
+    while r0 < rows:
+        n = min(rows_per_group, rows - r0)
+        members = logical[g0 : g0 + group]
+        for i, c in enumerate(members):
+            plan.append((c, r0, n, (i * units // group) * batch, ((i + 1) * units // group) * batch, i, members))
+        r0 += n
+        g0 += group
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(p_[0], p_[0]) for p_ in plan])
+
+    def _cb(i, n, dtype, pg):
+        return ttnn.CBDescriptor(
+            total_size=n * pg,
+            core_ranges=cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=pg)],
+        )
+
+    cbs = [_cb(i, n, ttnn.float32, page) for i, n in fp] + [_cb(i, n, ttnn.bfloat16, bpage) for i, n in bf]
+    rd_rt, wr_rt, cp_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    mask_addr = mask_add.buffer_address() if has_mask else 0
+    for c, start, per, w0, w1, gi, members in plan:
+        x, y = c.x, c.y
+        rd_rt[x][y] = [qh.buffer_address(), kh.buffer_address(), mask_addr, per, start, mask_tiles, w0, w1]
+        noc = []
+        for m_ in members:
+            v = device.worker_core_from_logical_core(m_)
+            noc += [v.x, v.y]
+        wr_rt[x][y] = [hi.buffer_address(), hi.buffer_address(), per, start, w0, w1, gi] + noc
+        cp_rt[x][y] = [per, start, mask_tiles, w0, w1]
+    reader_ct = [Wt, Ht, H, mask_batches, int(has_mask), w_mod, h_mod, batch, Kt]
+    for t in (qh, kh, mask_add if has_mask else qh):
+        reader_ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+    compute_ct = [Wt, Ht, H, mask_batches, int(has_mask), w_mod, h_mod, group, Kt]
+    cfg = ttnn.ComputeConfigDescriptor()
+    # LoFi: the logit products at the fidelity of the QK^T program they replace (the softmax steps are SFPU / copies)
+    cfg.math_fidelity = ttnn.MathFidelity.LoFi
+    cfg.fp32_dest_acc_en = True
+    cfg.math_approx_mode = False
+    modes = [ttnn.UnpackToDestMode.Default] * 32
+    for i in (1, 3, 4, 5, 6, 7, 8, 9, 25, 26):
+        modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cfg.unpack_to_dest_mode = modes
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=os.path.join(_KERNELS, "reader_qk_softmax_stream.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=reader_ct,
+            runtime_args=rd_rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=os.path.join(_KERNELS, "writer_softmax_stream.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[Wt, 2, group, 0, 1]
+            + list(ttnn.TensorAccessorArgs(hi).get_compile_time_args())
+            + list(ttnn.TensorAccessorArgs(hi).get_compile_time_args()),
+            runtime_args=wr_rt,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=os.path.join(_KERNELS, "qk_softmax_stream.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=compute_ct,
+            runtime_args=cp_rt,
+            config=cfg,
+        ),
+    ]
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(2)] if group > 1 else []
+    prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+    ttnn.generic_op([qh, kh] + ([mask_add] if has_mask else []) + [hi], prog)
+    return out, (hi, hi)
+
+
 def fused_softmax_rows(s, mask_add, mem, split_mem=None, hi_only=False):
     """s [N, H, Sq, Sk] float32 TILE (interleaved), mask_add [N or 1, 1, 1, Sk] float32 TILE or None
     -> softmax(s + mask_add, dim=-1) float32 TILE in `mem`, bit-identical to the ttnn op chain (padding too).

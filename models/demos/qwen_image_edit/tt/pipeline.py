@@ -205,6 +205,35 @@ EXACT_QK_LANES = 1
 EXACT_QK_TERMS = 1
 
 
+# the 1024 attention's QK^T formed inside its streamed softmax (softmax_rows.fused_qk_softmax_rows): no float32 logits
+# in DRAM; only for the one-lane hi.hi LoFi QK^T that program reproduces
+QK_SOFTMAX = True
+
+
+def _qk_softmax(q, k, mask_add, split_mem):
+    """attention.QK_SOFTMAX_FN: q / k's bf16 hi limbs into fused_qk_softmax_rows, or None (their limbs re-registered
+    for the separate QK^T)."""
+    from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _precise as _tr_precise
+
+    if not (
+        EXACT_QK_TERMS == 1
+        and EXACT_QK_LANES == 1
+        and EXACT_QK_FIDELITY == ttnn.MathFidelity.LoFi
+        and len(_tr_precise.PATTERNS) == 1
+        and _tr_precise.EXACT_QK_FN is _exact_qk
+        and not MCAST_LIMB_BMM_A_LO
+    ):
+        return None
+    lmem = ttnn.L1_MEMORY_CONFIG if _tr_precise.EXACT_QK_LIMBS_L1 else None
+    qp = _tr_precise.split_bf16(q, lmem)
+    kp = _tr_precise.split_bf16(k, lmem)
+    res = _softmax_rows.fused_qk_softmax_rows(qp[0], kp[0], mask_add, split_mem)
+    if res is None:
+        _tr_precise.register_split(q, qp)
+        _tr_precise.register_split(k, kp)
+    return res
+
+
 def _exact_qk(pa, pb, lanes_per_pattern):
     """The transformer's exact-lane QK^T: three patterns + median as fused_exact_qk, one pattern as fused_lane_bmm."""
     if len(lanes_per_pattern) == 1:
@@ -500,6 +529,8 @@ class QwenImageEditTT:
         # clean 50-step PCC run (2026-11-17). Its variants that paired tiles per DEST acquire hung the e2e PCC run, so
         # the split tail stays unpaired
         _tr_attention.SOFTMAX_SPLIT = True
+        if QK_SOFTMAX:
+            _tr_attention.QK_SOFTMAX_FN = _qk_softmax
         # the transformer's exact fp32 TP reduce gathers, slices and adds each token chunk in L1
         _tr_ccl.L1_GATHER_BYTES = 48 * 1024 * 1024
         _tr_ccl.L1_GATHER_INPUT = True  # and each chunk's own partial is staged in L1 for the gather
