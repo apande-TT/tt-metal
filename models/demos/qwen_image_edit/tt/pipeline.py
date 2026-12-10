@@ -54,7 +54,7 @@ from models.demos.qwen_image_edit.tt.exact_qk import fused_exact_qk
 from models.demos.qwen_image_edit.tt.inputs import EditConfig, EncodedInputs, encode_inputs
 from models.demos.qwen_image_edit.tt.joint_heads import fused_joint_heads
 from models.demos.qwen_image_edit.tt.lane_bmm import fused_lane_bmm
-from models.demos.qwen_image_edit.tt.limb_bmm import fused_limb_bmm, fused_limb_bmm_mcast
+from models.demos.qwen_image_edit.tt.limb_bmm import _mcast_plan, fused_limb_bmm, fused_limb_bmm_mcast
 from models.demos.qwen_image_edit.tt.limb_linear import fused_limb_linear
 from models.demos.qwen_image_edit.tt.limb_split import (
     fused_gelu_hi_bf16,
@@ -208,6 +208,36 @@ EXACT_QK_TERMS = 1
 # the 1024 attention's QK^T formed inside its streamed softmax (softmax_rows.fused_qk_softmax_rows): no float32 logits
 # in DRAM; only for the one-lane hi.hi LoFi QK^T that program reproduces
 QK_SOFTMAX = True
+# row blocks of more query rows than this write their P to DRAM, not L1 (0: as the attention asks)
+QK_P_L1_ROWS = 1536
+
+
+_ROW_GRID = None  # the device's compute grid, for _row_blocks (set at pipeline init)
+
+
+def _row_blocks(B, H, Sq, D, step):
+    """attention.ROW_BLOCKS_FN: the fewest query row blocks of at most step rows (whole tiles) whose every size the
+    hi-only multicast P @ V (limb_bmm._mcast_plan) can take, the largest leading block size first; None when no
+    split works (the attention's own step blocks)."""
+    if Sq % 32 or step % 32 or D % 32:
+        return None
+    grid = _ROW_GRID
+    if grid is None:
+        return None
+    m, n_t = Sq // 32, D // 32
+    ok = lambda t: _mcast_plan(B * H, t, n_t, grid) is not None  # noqa: E731
+    best = None
+    for b in range(step // 32, 0, -1):
+        sizes = [b] * (m // b) + ([m % b] if m % b else [])
+        if all(ok(t) for t in set(sizes)) and (best is None or len(sizes) < len(best)):
+            best = sizes
+    if best is None:
+        return None
+    blocks, r0 = [], 0
+    for t in best:
+        blocks.append((r0, r0 + 32 * t))
+        r0 += 32 * t
+    return blocks
 
 
 def _qk_softmax(q, k, mask_add, split_mem):
@@ -227,6 +257,8 @@ def _qk_softmax(q, k, mask_add, split_mem):
     lmem = ttnn.L1_MEMORY_CONFIG if _tr_precise.EXACT_QK_LIMBS_L1 else None
     qp = _tr_precise.split_bf16(q, lmem)
     kp = _tr_precise.split_bf16(k, lmem)
+    if QK_P_L1_ROWS and int(q.shape[2]) > QK_P_L1_ROWS:  # a longer row block's P goes to DRAM
+        split_mem = ttnn.DRAM_MEMORY_CONFIG
     res = _softmax_rows.fused_qk_softmax_rows(qp[0], kp[0], mask_add, split_mem)
     if res is None:
         _tr_precise.register_split(q, qp)
@@ -469,7 +501,9 @@ class QwenImageEditTT:
         _tr_attention.FUSED_QKV = True
         # an attention whose float32 logits pass 128 MB per device (a large image area: 2.2 GB at 1024 x 1024 and
         # batch 8) attends in query row blocks of at most that; at 256 x 256 and batch 32 they are whole
-        _tr_attention.ATTEND_LOGITS_BYTES = 171 * 1024 * 1024  # 768-row blocks at 1024 x 1024 (24 tile rows)
+        _tr_attention.ATTEND_LOGITS_BYTES = (
+            4608 * 4 * 3 * 9696 + 4096
+        )  # 4608-row blocks at 1024 x 1024 (bf16 P in DRAM)
         _tr_attention.ATTEND_MERGE_TAIL = True  # the 480-row tail block folded into the last one (1248 rows)
         _tr_attention.V_HI_ONLY = not MCAST_LIMB_BMM_B_LO  # V's lo limb not made when the (row-blocked) P @ V drops it
         # the block stack's sharded weights (modulation) tilized on the host (see tt/upload.py)
@@ -538,6 +572,9 @@ class QwenImageEditTT:
         _tr_attention.SOFTMAX_SPLIT = True
         if QK_SOFTMAX:
             _tr_attention.QK_SOFTMAX_FN = _qk_softmax
+            _tr_attention.ROW_BLOCKS_FN = _row_blocks  # row blocks the hi-only multicast P @ V can take
+            global _ROW_GRID
+            _ROW_GRID = self.device.compute_with_storage_grid_size()
             _softmax_rows.QK_MIN_GROUP = 8  # k slice + row cache over 8 cores per row
             _softmax_rows.QK_EXP_21F = True  # its exponentials as exp_21f (~3 float32 ulp)
             _softmax_rows.QK_DEFER_NORM = True  # P @ V of the unnormalised e, its output scaled by 1 / den
