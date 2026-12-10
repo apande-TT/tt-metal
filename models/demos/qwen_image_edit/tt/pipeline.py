@@ -532,6 +532,7 @@ class QwenImageEditTT:
         if QK_SOFTMAX:
             _tr_attention.QK_SOFTMAX_FN = _qk_softmax
             _softmax_rows.QK_MIN_GROUP = 8  # k slice + row cache over 8 cores per row
+            _softmax_rows.QK_EXP_21F = True  # its exponentials as exp_21f (~3 float32 ulp)
         # the transformer's exact fp32 TP reduce gathers, slices and adds each token chunk in L1
         _tr_ccl.L1_GATHER_BYTES = 48 * 1024 * 1024
         _tr_ccl.L1_GATHER_INPUT = True  # and each chunk's own partial is staged in L1 for the gather

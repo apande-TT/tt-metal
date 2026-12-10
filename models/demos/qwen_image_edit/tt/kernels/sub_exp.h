@@ -34,6 +34,21 @@ inline void calculate_sub_exp(
     }
 }
 
+// the same exp(a - b) with the exp_21f exponential (~3 float32 ulp: Moroz et al. exp_21f, clamped to [-88.5, 88.5])
+// instead of the float32-accurate one: about half the SFPU instructions per element
+template <int ITERATIONS = 8>
+inline void calculate_sub_exp_21f(
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
+        sfpi::vFloat in1 = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
+        sfpi::vFloat v = in0 - in1;
+        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = _sfpu_exp_21f_bf16_<true>(v);
+        sfpi::dst_reg++;
+    }
+}
+
 }  // namespace ckernel::sfpu
 #endif
 
@@ -45,4 +60,9 @@ ALWI void sub_exp_tile_init() {
 ALWI void sub_exp_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
     MATH((SFPU_BINARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sub_exp, (8 /* ITERATIONS */), idst0, idst1, odst, VectorMode::RC)));
+}
+
+ALWI void sub_exp_21f_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sub_exp_21f, (8 /* ITERATIONS */), idst0, idst1, odst, VectorMode::RC)));
 }

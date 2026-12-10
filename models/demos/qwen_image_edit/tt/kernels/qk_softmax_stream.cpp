@@ -96,7 +96,7 @@ inline void load_x(uint32_t i, uint32_t d, int32_t pt, uint32_t fill_bits, bool 
 }
 
 // e = exp(x - bcast_col(mx)) of cached tile i into DST d (padding <- 0)
-template <bool has_mask>
+template <bool has_mask, bool exp21f>
 inline void load_e(uint32_t i, uint32_t d, int32_t pt, bool masked) {
     constexpr uint32_t neg_inf_bits = 0xFF800000u;  // FillPad value of ttnn.max (-inf)
     constexpr uint32_t zero_bits = 0x00000000u;      // FillPad value of ttnn.sum (0.0)
@@ -104,7 +104,11 @@ inline void load_e(uint32_t i, uint32_t d, int32_t pt, bool masked) {
     copy_init(cb_mxb);
     copy_tile(cb_mxb, 0, 2);
     sub_exp_tile_init();
-    sub_exp_tile(d, 2, d);
+    if constexpr (exp21f) {
+        sub_exp_21f_tile(d, 2, d);
+    } else {
+        sub_exp_tile(d, 2, d);
+    }
     if (pt >= 0) {
         fill_padding(pt, zero_bits, d);
     }
@@ -171,6 +175,8 @@ void kernel_main() {
     constexpr uint32_t h_mod = get_compile_time_arg_val(6);  // Sq % 32 (0: no bottom padding)
     constexpr uint32_t group = get_compile_time_arg_val(7);  // cores sharing each row
     constexpr uint32_t Kt = get_compile_time_arg_val(8);     // head dim tiles
+    // 1: the exponentials as exp_21f (~3 float32 ulp, sub_exp_21f_tile); 0: float32-accurate (sub_exp_tile)
+    constexpr bool exp21f = get_compile_time_arg_val(9) != 0;
     constexpr uint32_t num_pad = (w_mod != 0) + (h_mod != 0) + (w_mod != 0 && h_mod != 0);
     constexpr uint32_t pad_bottom = w_mod != 0 ? 1 : 0;  // index of the bottom mask in cb_pad (corner: + 1)
     constexpr uint32_t neg_inf_bits = 0xFF800000u;
@@ -262,7 +268,7 @@ void kernel_main() {
         for (uint32_t wt = w0; wt < w1;) {
             if (!plain(wt)) {
                 tile_regs_acquire();
-                load_e<has_mask>(wt - w0, 0, pad_tile(wt), wt < mask_tiles);
+                load_e<has_mask, exp21f>(wt - w0, 0, pad_tile(wt), wt < mask_tiles);
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_tile<true>(0, cb_cache, wt - w0);
@@ -283,7 +289,11 @@ void kernel_main() {
             }
             sub_exp_tile_init();
             for (uint32_t i = 0; i < n; ++i) {
-                sub_exp_tile(1 + i, 0, 1 + i);
+                if constexpr (exp21f) {
+                    sub_exp_21f_tile(1 + i, 0, 1 + i);
+                } else {
+                    sub_exp_tile(1 + i, 0, 1 + i);
+                }
             }
             tile_regs_commit();
             tile_regs_wait();

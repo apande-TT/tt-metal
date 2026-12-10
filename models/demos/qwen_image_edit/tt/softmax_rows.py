@@ -67,6 +67,8 @@ def _stream_groups(rows, units, batch, cores, cache_tiles):
 QK_CB_L1_BYTES = 900 * 1024
 # the fused QK^T + softmax's cores per row at least (its k slice / row cache split over more cores; 0: as picked)
 QK_MIN_GROUP = 0
+# its exponentials as exp_21f (~3 float32 ulp, half the SFPU work) instead of float32-accurate (False)
+QK_EXP_21F = False
 
 
 def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
@@ -177,7 +179,7 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
     reader_ct = [Wt, Ht, H, mask_batches, int(has_mask), w_mod, h_mod, batch, Kt]
     for t in (qh, kh, mask_add if has_mask else qh):
         reader_ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    compute_ct = [Wt, Ht, H, mask_batches, int(has_mask), w_mod, h_mod, group, Kt]
+    compute_ct = [Wt, Ht, H, mask_batches, int(has_mask), w_mod, h_mod, group, Kt, int(QK_EXP_21F)]
     cfg = ttnn.ComputeConfigDescriptor()
     # LoFi: the logit products at the fidelity of the QK^T program they replace (the softmax steps are SFPU / copies)
     cfg.math_fidelity = ttnn.MathFidelity.LoFi
