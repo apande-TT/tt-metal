@@ -65,6 +65,8 @@ def _stream_groups(rows, units, batch, cores, cache_tiles):
 
 # L1 bytes per core the fused QK^T + softmax's circular buffers may take (the head's resident k slice + the row cache)
 QK_CB_L1_BYTES = 900 * 1024
+# the fused QK^T + softmax's cores per row at least (its k slice / row cache split over more cores; 0: as picked)
+QK_MIN_GROUP = 0
 
 
 def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
@@ -107,6 +109,9 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
     rows = N * H * Ht
     units = Wt // batch
     group, rows_per_group = _stream_groups(rows, units, batch, cores_n, STREAM_ROW_CACHE_BYTES // page // batch * batch)
+    if QK_MIN_GROUP > group and QK_MIN_GROUP <= units:
+        group = QK_MIN_GROUP
+        rows_per_group = -(-rows // (cores_n // group))
     pages = None
     while group <= min(STREAM_MAX_GROUP, units):
         span = -(-units // group) * batch  # the widest core's tiles of a row
