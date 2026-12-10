@@ -503,6 +503,7 @@ class QwenImageEditTT:
         # the transformer's exact fp32 TP reduce gathers, slices and adds each token chunk in L1
         _tr_ccl.L1_GATHER_BYTES = 48 * 1024 * 1024
         _tr_ccl.L1_GATHER_INPUT = True  # and each chunk's own partial is staged in L1 for the gather
+        _tr_ccl.GATHER_SUM_FN = fused_block_sum  # and its 8 gathered partials summed in one C++ pass
         # where the tokens split into whole tiles per device (else the batch splits evenly): all_to_all + local
         # float32 adds + all_gather instead of gathering every partial
         _tr_ccl.A2A_REDUCE = True
