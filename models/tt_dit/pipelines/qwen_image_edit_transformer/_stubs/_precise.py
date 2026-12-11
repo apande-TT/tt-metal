@@ -69,6 +69,8 @@ LIMB_LINEAR_BIAS_FN = None
 # ids of persistent lo limbs known to be all zero (e.g. encoder_stack.GATHER_HI_ONLY's): a fused limb linear may skip
 # reading them and their product (hi @ w + 0 is hi @ w exactly)
 ZERO_LO = set()
+# linear()'s stock two-matmul path skips the lo product of a lo limb in ZERO_LO
+SKIP_ZERO_LO = True
 # the exact QK^T's q / k limbs split straight into L1 for EXACT_QK_FN (its reader re-reads k's rows per q row block);
 # False: in the input's memory (DRAM)
 EXACT_QK_LIMBS_L1 = False
@@ -180,6 +182,12 @@ def linear(x, w, bias=None, compute_kernel_config=None, parts=None):
             else ttnn.add(y, bias if bias.dtype == ttnn.float32 else ttnn.typecast(bias, ttnn.float32))
         )
     y_hi = ttnn.linear(hi, w, compute_kernel_config=cfg, dtype=ttnn.float32, **_pc_kw(hi, w))
+    if SKIP_ZERO_LO and id(lo) in ZERO_LO:  # a known-zero lo limb: its product adds nothing
+        return (
+            y_hi
+            if bias is None
+            else ttnn.add(y_hi, bias if bias.dtype == ttnn.float32 else ttnn.typecast(bias, ttnn.float32))
+        )
     fid_lo = LO_FIDELITY if LO_FIDELITY is not None else FALLBACK_LO_FIDELITY
     cfg_lo = cfg if fid_lo is None else precise_config(fid_lo)
     y_lo = ttnn.linear(lo, w, compute_kernel_config=cfg_lo, dtype=ttnn.float32, **_pc_kw(lo, w))

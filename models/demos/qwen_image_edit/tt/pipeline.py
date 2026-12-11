@@ -540,6 +540,7 @@ class QwenImageEditTT:
         # accumulated in DEST in the folded K order): no folded query operand, masks or [Sq, Sk] estimates
         _tr_precise.EXACT_QK_FN = _exact_qk
         _tr_precise.FALLBACK_LO_FIDELITY = ttnn.MathFidelity.HiFi2  # the text stream's stock lo @ w
+        _tr_precise.SKIP_ZERO_LO = True  # and no lo @ w at all for a known-zero lo limb
         _tr_precise.EXACT_QK_LIMBS_L1 = True  # with q / k's limbs split straight into L1
         # one lane pattern (no median of three): the median only outvotes a rare power-of-two glitch
         _tr_precise.PATTERNS = ("strided",)
