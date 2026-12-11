@@ -17,6 +17,7 @@ import torch
 
 import ttnn
 from models.demos.qwen_image_edit.tt.latent_pack import latent_pack_rows
+from models.demos.qwen_image_edit.tt.vae_attn import install_query_split
 from models.tt_dit.pipelines.qwen_image_edit_vae._stubs import mlp as vae_pointwise
 from models.tt_dit.pipelines.qwen_image_edit_vae._stubs import qwen_image_decoder3d, qwen_image_encoder3d
 from models.tt_dit.utils.conv3d import get_conv3d_config
@@ -107,6 +108,8 @@ def _encoder_blocking(in_channels, out_channels, kernel):
 
 # pack / unpack the latents' 2x2 patches in row major (the TILE permute pads their size-2 dims to whole tiles)
 PACK_ROW_MAJOR = True
+# the encoder's single-frame mid-block SDPA split over the mesh by query rows (vae_attn), not replicated whole
+VAE_ATTN_QUERY_SPLIT = True
 # and the row-major pack / unpack itself by one C++ kernel (latent_pack.latent_pack_rows: whole rows in, words
 # rearranged in L1, whole rows out) instead of the 6-D permute that moves 8-byte rows
 PACK_KERNEL = True
@@ -176,6 +179,8 @@ class TtQwenVAE:
             self.encoder = qwen_image_encoder3d.build(
                 device, hf_vae.encoder, batch_parallel=True, single_frame=True, blocking=_encoder_blocking, ccl_links=4
             )
+            if VAE_ATTN_QUERY_SPLIT:  # its mid-block attention: each chip attends its 1 / n of the query rows
+                install_query_split(self.encoder.encoder)
             # the latents' 1x1x1 convs (a few thousand tokens, K = 32 / 16) replicated on every chip: no token split
             # and no row-major gathers over the mesh (~6 ms each)
             vae_pointwise.REPLICATED_MAX_TOKENS = 64 * 1024
