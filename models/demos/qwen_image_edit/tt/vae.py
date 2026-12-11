@@ -187,6 +187,7 @@ class TtQwenVAE:
             # the latents' 1x1x1 convs (a few thousand tokens, K = 32 / 16) replicated on every chip: no token split
             # and no row-major gathers over the mesh (~6 ms each)
             vae_pointwise.REPLICATED_MAX_TOKENS = 64 * 1024
+            vae_pointwise.GATHER_TILED = True  # above that: token-split, its output gathered tiled
             self.quant_conv = vae_pointwise.build(device, hf_vae.quant_conv)
             self.post_quant_conv = vae_pointwise.build(device, hf_vae.post_quant_conv)
             # its gathered 3-channel output turned BCTHW by tile transposes + whole-row moves, never as 12-byte rows

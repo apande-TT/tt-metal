@@ -25,6 +25,8 @@ from models.tt_dit.pipelines.qwen_image_edit_vae._stubs._mesh import mesh_shape,
 _TOKEN_DIM = 2
 # up to this many tokens the projection runs replicated on every chip instead of token-split + gathered (0: always split)
 REPLICATED_MAX_TOKENS = 0
+# token-split path, each chip's tokens whole tiles: the output gathered tiled (no untilize before / tilize after it)
+GATHER_TILED = False
 
 
 class TtQwenImagePointwiseProj:
@@ -89,6 +91,15 @@ class TtQwenImagePointwiseProj:
 
         out = ttnn.linear(x, self.weight, bias=self.bias, compute_kernel_config=self.compute_kernel_config)
 
+        if GATHER_TILED and int(out.shape[_TOKEN_DIM]) % 32 == 0 and W % 32 == 0:
+            # each chip's token rows whole tiles: the native tiled gather (the gathered row-major form is an
+            # all_broadcast of 32-byte rows + concat), and the [.., W, C] split of the tiled tokens is a view
+            for ax in reversed(self.tp_axes):
+                out = self.ccl_manager.all_gather(out, dim=_TOKEN_DIM, mesh_axis=ax, use_hyperparams=False)
+            if out.shape[_TOKEN_DIM] != n_tokens:
+                out = ttnn.slice(out, (0, 0, 0, 0), (1, 1, n_tokens, self.out_channels))
+            out = ttnn.reshape(out, (B, T, H, W, self.out_channels))
+            return ttnn.permute(out, (0, 4, 1, 2, 3))  # BCTHW
         out = ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT)
         for ax in reversed(self.tp_axes):
             out = self.ccl_manager.all_gather(out, dim=_TOKEN_DIM, mesh_axis=ax, use_hyperparams=False)
