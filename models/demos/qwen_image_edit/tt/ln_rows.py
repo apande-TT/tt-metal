@@ -22,10 +22,6 @@ _TT_METAL = os.environ.get("TT_METAL_HOME", "")
 _WRITER = "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/writer_unary_interleaved_start_id.cpp"
 
 
-# rows fewer than the cores but more than half of them: split each row over 2 cores anyway (oversubscribed)
-LN_OVERSUB = True
-
-
 def _f32_bits(v):
     return int(np.array([v], dtype=np.float32).view(np.uint32)[0])
 
@@ -60,22 +56,14 @@ def fused_ln_modulate(x, scale1, shift, eps, mem=None, split=False, packed=False
     Wt, St = W // 32, S // 32
     rows = B * St
     device = x.device()
-    out = ttnn.allocate_tensor_on_device(
-        x.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, mem or ttnn.DRAM_MEMORY_CONFIG
-    )
+    out = ttnn.allocate_tensor_on_device(x.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, mem or ttnn.DRAM_MEMORY_CONFIG)
     if split:
         if packed:
-            hi = ttnn.allocate_tensor_on_device(
-                x.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
-            )
+            hi = ttnn.allocate_tensor_on_device(x.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
             lo = hi
         else:
-            hi = ttnn.allocate_tensor_on_device(
-                x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
-            )
-            lo = ttnn.allocate_tensor_on_device(
-                x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
-            )
+            hi = ttnn.allocate_tensor_on_device(x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+            lo = ttnn.allocate_tensor_on_device(x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
     batch = next(b for b in (4, 2, 1) if Wt % b == 0)
     reader_ct = [Wt, St, 1 if sB > 1 else 0, batch]
     for t in ts:
@@ -86,8 +74,6 @@ def fused_ln_modulate(x, scale1, shift, eps, mem=None, split=False, packed=False
     # fewer rows than cores: each row on `parts` cores, every one making the row's mean and rsqrt (the same ops,
     # no exchange) and applying / writing its own 1 / parts of the columns (whole column pairs)
     parts = max(p for p in (1, 2, 4, 8) if p == 1 or (rows * p <= grid.x * grid.y and Wt % (2 * p) == 0))
-    if LN_OVERSUB and parts == 1 and rows < grid.x * grid.y and Wt % 4 == 0:
-        parts = 2  # the idle cores take half rows (some cores then run two half rows)
     _, cores, group1, group2, per1, per2 = ttnn.split_work_to_cores(all_cores, rows * parts)
     page = 4096  # one float32 tile
     f32, b16 = (ttnn.float32, page), (ttnn.bfloat16, page // 2)
@@ -141,7 +127,6 @@ def fused_ln_modulate(x, scale1, shift, eps, mem=None, split=False, packed=False
     for i in (0, 1, 2, 3, 25):
         modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
-
     def kernels(rd_rt, wr_rt, cp_rt):
         return [
             ttnn.KernelDescriptor(
@@ -153,9 +138,7 @@ def fused_ln_modulate(x, scale1, shift, eps, mem=None, split=False, packed=False
                 config=ttnn.ReaderConfigDescriptor(),
             ),
             ttnn.KernelDescriptor(
-                kernel_source=os.path.join(_KERNELS, "writer_two_outputs.cpp")
-                if split
-                else os.path.join(_TT_METAL, _WRITER),
+                kernel_source=os.path.join(_KERNELS, "writer_two_outputs.cpp") if split else os.path.join(_TT_METAL, _WRITER),
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=cores,
                 compile_time_args=(
@@ -176,7 +159,6 @@ def fused_ln_modulate(x, scale1, shift, eps, mem=None, split=False, packed=False
                 config=cfg,
             ),
         ]
-
     def program(item_off):
         return ttnn.ProgramDescriptor(kernels=kernels(*runtime_args(item_off)), semaphores=[], cbs=cbs)
 
