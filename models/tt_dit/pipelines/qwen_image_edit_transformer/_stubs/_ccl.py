@@ -166,6 +166,8 @@ A2A_REDUCE = False
 # a plain reduce (no bias / gated update folded in) whose rows and batch do not split over the devices takes the
 # all_to_all path split over its features (whole tiles per device) when it can (False: the gather of every partial)
 A2A_WIDTH = False
+# the stock all_to_all's topology (None: Linear); Ring takes the shorter way round a ring fabric
+A2A_TOPOLOGY = None
 A2A_SUM_L1 = False  # the all_to_all's per-source slices and their float32 sum in L1 (all_gathered from there)
 # the all_to_all's received partials (the same bytes as its input, read once by the local sum) in L1 when they take at
 # most this many bytes (0: DRAM)
@@ -294,7 +296,7 @@ def _a2a_sum(y, ax, n, bias=None, gated=None, width=False):
             in_dim=0,
             out_dim=d,
             cluster_axis=ax,
-            topology=ttnn.Topology.Linear,
+            topology=A2A_TOPOLOGY if A2A_TOPOLOGY is not None else ttnn.Topology.Linear,
             **({"memory_config": ttnn.L1_MEMORY_CONFIG} if recv_l1 else {}),
         )
     )
