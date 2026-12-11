@@ -110,6 +110,8 @@ def _encoder_blocking(in_channels, out_channels, kernel):
 PACK_ROW_MAJOR = True
 # the encoder's single-frame mid-block SDPA split over the mesh by query rows (vae_attn), not replicated whole
 VAE_ATTN_QUERY_SPLIT = True
+# the decoder's mid-block attention split the same way (each batch row decodes one image)
+VAE_DECODER_ATTN_QUERY_SPLIT = True
 # and the row-major pack / unpack itself by one C++ kernel (latent_pack.latent_pack_rows: whole rows in, words
 # rearranged in L1, whole rows out) instead of the 6-D permute that moves 8-byte rows
 PACK_KERNEL = True
@@ -180,7 +182,7 @@ class TtQwenVAE:
                 device, hf_vae.encoder, batch_parallel=True, single_frame=True, blocking=_encoder_blocking, ccl_links=4
             )
             if VAE_ATTN_QUERY_SPLIT:  # its mid-block attention: each chip attends its 1 / n of the query rows
-                install_query_split(self.encoder.encoder)
+                install_query_split(self.encoder.encoder, self.encoder.ports)
             # the latents' 1x1x1 convs (a few thousand tokens, K = 32 / 16) replicated on every chip: no token split
             # and no row-major gathers over the mesh (~6 ms each)
             vae_pointwise.REPLICATED_MAX_TOKENS = 64 * 1024
@@ -197,6 +199,8 @@ class TtQwenVAE:
                 blocking=_decoder_blocking,
                 ccl_links=4,  # the decoder's gathers / halo exchanges over 4 fabric links instead of 1
             )
+            if VAE_DECODER_ATTN_QUERY_SPLIT:  # its mid-block attention too (one image per batch row: B * T = 1)
+                install_query_split(self.decoder.decoder, self.decoder.ports)
         mean = torch.tensor(cfg.latents_mean, dtype=torch.float32).reshape(1, self.z_dim, 1, 1)
         std = torch.tensor(cfg.latents_std, dtype=torch.float32).reshape(1, self.z_dim, 1, 1)
         self.mean = _replicated(device, mean)

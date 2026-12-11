@@ -88,14 +88,22 @@ def _query_split_forward(self, x_BTHWC, logical_h, logical_w=0):
     return ttnn.add(out, residual_BTHWC)
 
 
-def install_query_split(module):
-    """Bind the query-split forward on every WanAttentionBlock under module (tt_dit Module tree); returns the count."""
+def install_query_split(module, ports=()):
+    """The query-split forward on every WanAttentionBlock under module (tt_dit Module tree); returns the count.
+
+    A block wrapped by a resident port (ports: the encoder / decoder port list) keeps its port routing -- the port's
+    body forward is swapped, so the stack still enters (and the tracker still counts) the port's forward_sharded."""
+    by_body = {id(getattr(p, p.BODY_ATTR)): p for p in ports if hasattr(p, "_body_forward")}
     count = 0
     stack = [module]
     while stack:
         m = stack.pop()
         if isinstance(m, WanAttentionBlock):
-            m.forward = types.MethodType(_query_split_forward, m)
+            port = by_body.get(id(m))
+            if port is not None:
+                port._body_forward = _query_split_forward
+            else:
+                m.forward = types.MethodType(_query_split_forward, m)
             count += 1
         stack.extend(c for _, c in m.named_children())
     return count
