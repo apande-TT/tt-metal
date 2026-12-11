@@ -62,6 +62,9 @@ def _pv_out_mem(ah, bh):
     return ttnn.L1_MEMORY_CONFIG if 0 < nbytes <= PV_OUT_L1_BYTES else ttnn.DRAM_MEMORY_CONFIG
 
 
+# the vision tower's window-attention layers run per 128-row query chunk on the key tiles holding the chunk's windows
+# (tt/vision_window.py) instead of full [s, s] attention under the block mask
+VISION_WINDOW_CHUNKS = True
 # the LM attention's P @ V skips, per tile row, the key tiles the causal + padding mask zeroes (bit-identical:
 # those probabilities are exactly 0; one table for every chip's sequences: per tile row the most any sequence needs);
 # False: every P @ V accumulates all key tiles
@@ -127,6 +130,10 @@ class TtQwenTextEncoder:
             self.text_model = v_l_text_model.build(device, lm)
         finally:
             visual.blocks, lm.layers = vis_blocks, lm_layers
+        if VISION_WINDOW_CHUNKS:  # the window layers' attention over each query chunk's key band only
+            from models.demos.qwen_image_edit.tt import vision_window
+
+            vision_window.install(self.visual)
         self.rotary = v_l_rotary_embedding.build(device, lm.rotary_emb)
         # the LM's 2-limb projections run on the full core grid (ttnn.linear's own pick left it partial)
         grid = device.compute_with_storage_grid_size()
