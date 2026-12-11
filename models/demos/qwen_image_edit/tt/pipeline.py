@@ -240,6 +240,10 @@ def _row_blocks(B, H, Sq, D, step):
     return blocks
 
 
+# q / k reach the fused QK^T + softmax as bf16 casts (their hi limbs) without the lo limbs split_bf16 also writes
+QK_HI_CAST = True
+
+
 def _qk_softmax(q, k, mask_add, split_mem):
     """attention.QK_SOFTMAX_FN: q / k's bf16 hi limbs into fused_qk_softmax_rows, or None (their limbs re-registered
     for the separate QK^T)."""
@@ -255,11 +259,21 @@ def _qk_softmax(q, k, mask_add, split_mem):
     ):
         return None
     lmem = ttnn.L1_MEMORY_CONFIG if _tr_precise.EXACT_QK_LIMBS_L1 else None
-    qp = _tr_precise.split_bf16(q, lmem)
-    kp = _tr_precise.split_bf16(k, lmem)
     if QK_P_L1_ROWS and int(q.shape[2]) > QK_P_L1_ROWS:  # a longer row block's P goes to DRAM
         split_mem = ttnn.DRAM_MEMORY_CONFIG
-    res = _softmax_rows.fused_qk_softmax_rows(qp[0], kp[0], mask_add, split_mem)
+    pre = _tr_precise._PRESPLIT
+    if QK_HI_CAST and id(q) not in pre and id(k) not in pre:  # the fused QK^T reads the hi limbs only: cast them
+        kw = {"memory_config": lmem} if lmem is not None else {}
+        qh, kh = ttnn.typecast(q, ttnn.bfloat16, **kw), ttnn.typecast(k, ttnn.bfloat16, **kw)
+        res = _softmax_rows.fused_qk_softmax_rows(qh, kh, mask_add, split_mem)
+        ttnn.deallocate(qh)
+        ttnn.deallocate(kh)
+        if res is not None:
+            return res
+    tried = QK_HI_CAST and id(q) not in pre and id(k) not in pre  # (before the splits pop the presplits)
+    qp = _tr_precise.split_bf16(q, lmem)
+    kp = _tr_precise.split_bf16(k, lmem)
+    res = None if tried else _softmax_rows.fused_qk_softmax_rows(qp[0], kp[0], mask_add, split_mem)
     if res is None:
         _tr_precise.register_split(q, qp)
         _tr_precise.register_split(k, kp)
