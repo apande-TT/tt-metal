@@ -42,6 +42,10 @@ INPUT_BY_TRANSPOSE = False
 INPUT_PARTITION_FIRST = False
 
 
+# H unsplit and each chip's latent W tile aligned: the output's W gather on the tiled latent (the tilize that follows
+# it moved before it) instead of a row-major all_gather (an all_broadcast of 64-byte rows + concat); bit-identical
+W_GATHER_TILED = False
+
 # a batch of one replicated image runs whole on every batch-axis row (the caller need not pad the batch)
 REPLICATED_SINGLE = False
 
@@ -153,6 +157,8 @@ class TtQwenImageEncoder3d:
         tt_feat_idx = [0]
         out, _logical_h, _logical_w = self.encoder(x, H, feat_cache=tt_feat_cache, feat_idx=tt_feat_idx, logical_w=W)
 
+        if W_GATHER_TILED and pc.height_parallel.factor == 1 and int(out.shape[3]) % 32 == 0:
+            out = ttnn.to_layout(out, ttnn.TILE_LAYOUT)  # W (dim -2) tile aligned: the native gather, no broadcast
         out = self.ccl_manager.all_gather(out, dim=3, mesh_axis=pc.width_parallel.mesh_axis, use_hyperparams=False)
         if pc.height_parallel.factor > 1:
             out = self.ccl_manager.all_gather(out, dim=2, mesh_axis=pc.height_parallel.mesh_axis, use_hyperparams=False)
