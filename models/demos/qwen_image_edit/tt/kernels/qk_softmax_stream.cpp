@@ -31,6 +31,8 @@
 #include "api/compute/reduce.h"
 #include "api/compute/copy_dest_values.h"
 #include "div_by_recip.h"
+// exp21f_bias reads its constants from the programmable constant registers (exp_bias_consts_init before each use)
+#define EXP_BIAS_PRGM_CONSTS
 #include "sub_exp.h"
 #include "add_fold.h"
 #include "max_fold.h"
@@ -107,6 +109,7 @@ inline void load_e(uint32_t i, uint32_t d, int32_t pt, bool masked) {
     copy_tile(cb_mxb, 0, 2);
     sub_exp_tile_init();
     if constexpr (ebias) {  // cb_mxb holds the bias form (DST 3: the discarded sum)
+        exp_bias_consts_init();
         exp_fold_bias_tile<1>(d, 2, 3);
     } else if constexpr (exp21f) {
         sub_exp_21f_tile(d, 2, d);
@@ -444,6 +447,7 @@ void kernel_main() {
             sub_exp_tile_init();
             if constexpr (esum && exp21f && efold) {  // e and DST 0 <- their sum in one SFPU pass
                 if constexpr (ebias) {
+                    exp_bias_consts_init();
                     if (n == 3) {
                         exp_fold_bias_tile<3>(1, 0, 0);
                     } else if (n == 2) {

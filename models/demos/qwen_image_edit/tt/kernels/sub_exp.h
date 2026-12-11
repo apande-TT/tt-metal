@@ -75,6 +75,15 @@ inline void calculate_exp_fold(
 // (one FMA, no subtract), only its lower bound clamped (x <= m: xlog2 stays below 256); then exp_21f's integer split
 // and polynomial as _sfpu_exp_21f_bf16_<true> (~3 float32 ulp; not bit-identical to the subtract form)
 sfpi_inline sfpi::vFloat exp21f_bias(sfpi::vFloat x, sfpi::vFloat b) {
+#ifdef EXP_BIAS_PRGM_CONSTS  // 1 / ln2, c1, c2 in the programmable constant registers (exp_bias_consts): no reloads
+    sfpi::vFloat xlog2 = sfpi::max(x * sfpi::vConstFloatPrgm0 + b, 0.0f);
+    sfpi::vFloat z = sfpi::as<sfpi::vFloat>(_float_to_int32_for_exp_21f_(xlog2));
+    sfpi::vInt exponential_part = sfpi::exexp(z, sfpi::ExponentMode::Biased);
+    sfpi::vMag fractional_part = sfpi::exman(z);
+    sfpi::vFloat frac = sfpi::convert<sfpi::vFloat>(fractional_part, sfpi::RoundMode::Nearest);
+    frac = 1.0017248f + frac * (sfpi::vConstFloatPrgm1 + frac * sfpi::vConstFloatPrgm2);
+    return sfpi::setexp(frac, exponential_part);
+#else
     constexpr float ONE_LN2 = 1.4426950216293334961f;
     sfpi::vFloat xlog2 = sfpi::max(x * ONE_LN2 + b, 0.0f);
     sfpi::vFloat z = sfpi::as<sfpi::vFloat>(_float_to_int32_for_exp_21f_(xlog2));
@@ -83,6 +92,7 @@ sfpi_inline sfpi::vFloat exp21f_bias(sfpi::vFloat x, sfpi::vFloat b) {
     sfpi::vFloat frac = sfpi::convert<sfpi::vFloat>(fractional_part, sfpi::RoundMode::Nearest);
     frac = PolynomialEvaluator::eval(frac, 1.0017248f, 7.839635491371155e-08f, 4.791750143340323e-15f);
     return sfpi::setexp(frac, exponential_part);
+#endif
 }
 
 // exp_fold with t[m] holding the bias b = 127 - m / ln2 (exp21f_bias)
@@ -104,6 +114,14 @@ inline void calculate_exp_fold_bias(
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = acc;
         sfpi::dst_reg++;
     }
+}
+
+// exp21f_bias's constants into the programmable constant registers (other SFPU inits may overwrite them: call it after
+// sub_exp_tile_init, before each use)
+inline void exp_bias_consts() {
+    sfpi::vConstFloatPrgm0 = 1.4426950216293334961f;
+    sfpi::vConstFloatPrgm1 = 7.839635491371155e-08f;
+    sfpi::vConstFloatPrgm2 = 4.791750143340323e-15f;
 }
 
 // DEST tile i <- 127 - tile i / ln2 (the row max as exp21f_bias's bias)
@@ -166,3 +184,5 @@ ALWI void exp_bias_prep_tile(uint32_t idst) {
     MATH((SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_exp_bias_prep, (8 /* ITERATIONS */), idst, VectorMode::RC)));
 }
+
+ALWI void exp_bias_consts_init() { MATH((ckernel::sfpu::exp_bias_consts())); }
