@@ -55,6 +55,9 @@ def precise_config(fidelity=None):
 # optional math fidelity of linear's lo-limb product (lo ~ 2^-8 of x, so its own rounding is scaled down by
 # the same factor); None: HiFi4 like the hi product
 LO_FIDELITY = None
+# the lo-limb product's fidelity on the stock two-matmul path only (where the fused limb linears decline the shape);
+# the fused paths keep HiFi4 (None: HiFi4 here too)
+FALLBACK_LO_FIDELITY = None
 
 
 # optional fn(hi, lo, w) -> hi @ w + lo @ w (float32) as one call, e.g. a fused kernel, or None when it does not
@@ -177,7 +180,8 @@ def linear(x, w, bias=None, compute_kernel_config=None, parts=None):
             else ttnn.add(y, bias if bias.dtype == ttnn.float32 else ttnn.typecast(bias, ttnn.float32))
         )
     y_hi = ttnn.linear(hi, w, compute_kernel_config=cfg, dtype=ttnn.float32, **_pc_kw(hi, w))
-    cfg_lo = cfg if LO_FIDELITY is None else precise_config(LO_FIDELITY)
+    fid_lo = LO_FIDELITY if LO_FIDELITY is not None else FALLBACK_LO_FIDELITY
+    cfg_lo = cfg if fid_lo is None else precise_config(fid_lo)
     y_lo = ttnn.linear(lo, w, compute_kernel_config=cfg_lo, dtype=ttnn.float32, **_pc_kw(lo, w))
     return _sum_bias(y_hi, y_lo, bias)
 
