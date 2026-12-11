@@ -615,6 +615,9 @@ def _exact_linear_fn(parts, w, patterns, out_bytes, bias=None):
 # split_linear's exact-lane products take their float32 bias add inside EXACT_LINEAR_PATTERNS_FN, after the vote
 # (fn(..., bias=rows)), instead of a separate ttnn.add (False: the separate add)
 LINEAR_BIAS_FUSED = False
+# split_linear's exact-lane products of a K that is not whole tiles (the vision MLP down projection: 1176 per chip) run
+# EXACT_LINEAR_FN on x's limbs and w zero-padded to whole K tiles (False: the stock lane products)
+EXACT_PAD_K = False
 
 
 # fn(hi, lo, w) -> hi @ w + lo @ w as float32 (one call: the weight streamed once for both limbs, the same fp32
@@ -634,6 +637,18 @@ def _lo_config(fidelity=None):
     return ttnn.WormholeComputeKernelConfig(
         math_fidelity=fidelity or LO_FIDELITY, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
     )
+
+
+_PADDED_K_W = {}
+
+
+def _padded_k_weight(w, kp):
+    """w [K, N] with its K rows zero-padded to kp (built once per weight tensor)."""
+    hit = _PADDED_K_W.get(id(w))
+    if hit is None or hit[0] is not w:
+        hit = (w, ttnn.pad(w, [(0, kp - int(w.shape[0])), (0, 0)], 0.0))
+        _PADDED_K_W[id(w)] = hit
+    return hit[1]
 
 
 def split_linear(
@@ -665,7 +680,17 @@ def split_linear(
         out_bytes = 4 * math.prod([int(d) for d in x.padded_shape][:-1]) * int(w.padded_shape[-1])
         y = None
         if EXACT_LINEAR_FN is not None:
-            y, fused = _exact_linear_fn(parts, w, _patterns(exact), out_bytes, bias)
+            k = int(parts[0].shape[-1])
+            if EXACT_PAD_K and k % TILE and len(w.shape) == 2:
+                # K not whole tiles (EXACT_LINEAR_FN takes whole K tiles only): x's limbs and w zero-padded to whole
+                # tiles -- the padded entries' products are exactly 0, so every lane sum is unchanged
+                kp = -(-k // TILE) * TILE
+                pp = tuple(ttnn.pad(t, [(0, 0)] * (len(t.shape) - 1) + [(0, kp - k)], 0.0) for t in parts)
+                y, fused = _exact_linear_fn(pp, _padded_k_weight(w, kp), _patterns(exact), out_bytes, bias)
+                for t in pp:
+                    ttnn.deallocate(t)
+            else:
+                y, fused = _exact_linear_fn(parts, w, _patterns(exact), out_bytes, bias)
             bias = None if fused else bias
         if y is None:
             y = _exact_sum(mm, parts, _patterns(exact), out_bytes=out_bytes)

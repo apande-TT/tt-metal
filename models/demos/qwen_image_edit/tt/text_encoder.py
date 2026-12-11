@@ -196,6 +196,9 @@ class TtQwenTextEncoder:
         # the exact-lane linears (vision tower) likewise: a lane pattern's limb x lane products + adds as one kernel
         _te_attention.EXACT_LINEAR_FN = fused_lane_linear
         _te_attention.EXACT_LINEAR_PATTERNS_FN = fused_lane_linear_patterns  # all patterns + median in one
+        _te_attention.EXACT_PAD_K = (
+            True  # K not whole tiles (vision MLP down: 1176 per chip): limbs + w zero-padded to whole tiles
+        )
         # and the float32 bias add of those linears (vision qkv) after the median in the same program (its bias rows
         # built on host when the attention loads, so neither a trace capture nor a device op records the build)
         _te_attention.LINEAR_BIAS_FUSED = True
