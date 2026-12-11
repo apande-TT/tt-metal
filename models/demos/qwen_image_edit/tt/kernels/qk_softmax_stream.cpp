@@ -225,6 +225,8 @@ void kernel_main() {
     // 1 (defer, group > 1): a row's sum fold tile is sent, and the group's sum folded into its 1 / den only after the
     // next row's s is formed: the sum exchange's latency hides behind that matmul work
     constexpr bool lag = defer && group > 1 && get_compile_time_arg_val(13) != 0;
+    // 1 (esum + exp21f): each exp group's e and their partial sum in one SFPU pass (exp_fold_tile, bit-identical)
+    constexpr bool efold = get_compile_time_arg_val(14) != 0;
     constexpr uint32_t num_pad = (w_mod != 0) + (h_mod != 0) + (w_mod != 0 && h_mod != 0);
     constexpr uint32_t pad_bottom = w_mod != 0 ? 1 : 0;  // index of the bottom mask in cb_pad (corner: + 1)
     constexpr uint32_t neg_inf_bits = 0xFF800000u;
@@ -418,22 +420,32 @@ void kernel_main() {
                 copy_tile(cb_cache, wt - w0 + i, 1 + i);
             }
             sub_exp_tile_init();
-            for (uint32_t i = 0; i < n; ++i) {
-                if constexpr (exp21f) {
-                    sub_exp_21f_tile(1 + i, 0, 1 + i);
-                } else {
-                    sub_exp_tile(1 + i, 0, 1 + i);
-                }
-            }
-            if constexpr (esum) {  // DST 0 (the row max, used) <- e[1] + ... + e[n]
-                add_binary_tile_init();
+            if constexpr (esum && exp21f && efold) {  // e and DST 0 <- their sum in one SFPU pass
                 if (n == 3) {
-                    add_fold_to_tile<2>(1, 2, 0);
+                    exp_fold_tile<3>(1, 0, 0);
                 } else if (n == 2) {
-                    add_fold_to_tile<1>(1, 2, 0);
+                    exp_fold_tile<2>(1, 0, 0);
                 } else {
-                    copy_dest_values_init();
-                    copy_dest_values<DataFormat::Float32>(1, 0);
+                    exp_fold_tile<1>(1, 0, 0);
+                }
+            } else {
+                for (uint32_t i = 0; i < n; ++i) {
+                    if constexpr (exp21f) {
+                        sub_exp_21f_tile(1 + i, 0, 1 + i);
+                    } else {
+                        sub_exp_tile(1 + i, 0, 1 + i);
+                    }
+                }
+                if constexpr (esum) {  // DST 0 (the row max, used) <- e[1] + ... + e[n]
+                    add_binary_tile_init();
+                    if (n == 3) {
+                        add_fold_to_tile<2>(1, 2, 0);
+                    } else if (n == 2) {
+                        add_fold_to_tile<1>(1, 2, 0);
+                    } else {
+                        copy_dest_values_init();
+                        copy_dest_values<DataFormat::Float32>(1, 0);
+                    }
                 }
             }
             tile_regs_commit();

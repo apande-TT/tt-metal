@@ -581,6 +581,7 @@ class QwenImageEditTT:
             _softmax_rows.QK_XCACHE = True  # x = s + mask cached once (no second mask add, a lighter max pass)
             _softmax_rows.QK_ESUM = True  # one float32 partial sum cached per exp group (not each e)
             _softmax_rows.QK_SUM_LAG = True  # a row's sum exchange finished after the next row's s (latency hidden)
+            _softmax_rows.QK_EXP_FOLD = True  # each exp group's e + partial sum in one SFPU pass
         # the transformer's exact fp32 TP reduce gathers, slices and adds each token chunk in L1
         _tr_ccl.L1_GATHER_BYTES = 48 * 1024 * 1024
         _tr_ccl.L1_GATHER_INPUT = True  # and each chunk's own partial is staged in L1 for the gather
