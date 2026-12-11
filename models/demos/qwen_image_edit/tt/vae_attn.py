@@ -23,6 +23,9 @@ def _query_split_forward(self, x_BTHWC, logical_h, logical_w=0):
     axes = [
         (p.mesh_axis, p.factor) for p in (pc.height_parallel, pc.width_parallel) if p.factor > 1
     ]  # partitioned in this order, gathered in reverse
+    # mesh axes holding identical replicas of this activation (install's replicated_axes): their chips split the query
+    # rows too, outermost
+    axes = [a for a in getattr(self, "_qs_replicated_axes", ()) if a[0] not in {ax for ax, _ in axes}] + axes
     n = math.prod(f for _, f in axes)
     B, T = int(x_BTHWC.shape[0]), int(x_BTHWC.shape[1])
     if B * T != 1 or n <= 1:
@@ -88,17 +91,20 @@ def _query_split_forward(self, x_BTHWC, logical_h, logical_w=0):
     return ttnn.add(out, residual_BTHWC)
 
 
-def install_query_split(module, ports=()):
+def install_query_split(module, ports=(), replicated_axes=()):
     """The query-split forward on every WanAttentionBlock under module (tt_dit Module tree); returns the count.
 
     A block wrapped by a resident port (ports: the encoder / decoder port list) keeps its port routing -- the port's
-    body forward is swapped, so the stack still enters (and the tracker still counts) the port's forward_sharded."""
+    body forward is swapped, so the stack still enters (and the tracker still counts) the port's forward_sharded.
+    replicated_axes: [(mesh_axis, size)] along which every chip holds the same activation (e.g. one image run whole on
+    every batch row): those chips take distinct query rows as well."""
     by_body = {id(getattr(p, p.BODY_ATTR)): p for p in ports if hasattr(p, "_body_forward")}
     count = 0
     stack = [module]
     while stack:
         m = stack.pop()
         if isinstance(m, WanAttentionBlock):
+            m._qs_replicated_axes = tuple((int(ax), int(f)) for ax, f in replicated_axes if int(f) > 1)
             port = by_body.get(id(m))
             if port is not None:
                 port._body_forward = _query_split_forward

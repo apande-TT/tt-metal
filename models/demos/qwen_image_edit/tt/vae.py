@@ -183,7 +183,11 @@ class TtQwenVAE:
                 device, hf_vae.encoder, batch_parallel=True, single_frame=True, blocking=_encoder_blocking, ccl_links=4
             )
             if VAE_ATTN_QUERY_SPLIT:  # its mid-block attention: each chip attends its 1 / n of the query rows
-                install_query_split(self.encoder.encoder, self.encoder.ports)
+                # one image runs whole on every batch-axis row (REPLICATED_SINGLE): those rows split the queries too
+                rep = []
+                if qwen_image_encoder3d.REPLICATED_SINGLE and self.encoder.batch_axis is not None:
+                    rep = [(self.encoder.batch_axis, self.encoder.batch_factor)]
+                install_query_split(self.encoder.encoder, self.encoder.ports, replicated_axes=rep)
             # the latents' 1x1x1 convs (a few thousand tokens, K = 32 / 16) replicated on every chip: no token split
             # and no row-major gathers over the mesh (~6 ms each)
             vae_pointwise.REPLICATED_MAX_TOKENS = 64 * 1024
