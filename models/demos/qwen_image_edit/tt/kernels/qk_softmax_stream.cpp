@@ -33,6 +33,7 @@
 #include "div_by_recip.h"
 #include "sub_exp.h"
 #include "add_fold.h"
+#include "max_fold.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
@@ -232,6 +233,8 @@ void kernel_main() {
     // 1 (efold): cb_mxb holds 127 - mx / ln2 and the exponentials take it as a bias (exp21f_bias: one FMA, one-sided
     // clamp); ~3 float32 ulp like exp_21f, not bit-identical to it
     constexpr bool ebias = efold && esum && exp21f && get_compile_time_arg_val(15) != 0;
+    // 1: the max pass folds each 3-tile group in one SFPU pass (max_fold_tile: SFPSWAP max, running max in a register)
+    constexpr bool mfold = get_compile_time_arg_val(16) != 0;
     constexpr uint32_t num_pad = (w_mod != 0) + (h_mod != 0) + (w_mod != 0 && h_mod != 0);
     constexpr uint32_t pad_bottom = w_mod != 0 ? 1 : 0;  // index of the bottom mask in cb_pad (corner: + 1)
     constexpr uint32_t neg_inf_bits = 0xFF800000u;
@@ -358,9 +361,20 @@ void kernel_main() {
                 for (uint32_t j = 0; j < n; ++j) {
                     copy_tile(cb_cache, i + j, 1 + j);
                 }
-                binary_max_tile_init();
-                for (uint32_t j = 0; j < n; ++j) {
-                    binary_max_tile(0, 1 + j, 0);
+                if constexpr (mfold) {
+                    add_binary_tile_init();
+                    if (n == 3) {
+                        max_fold_tile<3>(0, 1);
+                    } else if (n == 2) {
+                        max_fold_tile<2>(0, 1);
+                    } else {
+                        max_fold_tile<1>(0, 1);
+                    }
+                } else {
+                    binary_max_tile_init();
+                    for (uint32_t j = 0; j < n; ++j) {
+                        binary_max_tile(0, 1 + j, 0);
+                    }
                 }
                 i += n;
             }
