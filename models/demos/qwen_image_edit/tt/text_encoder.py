@@ -147,6 +147,7 @@ class TtQwenTextEncoder:
         _te_attention.A2A_SUM_FN = fused_block_sum  # its local sum of the n source partials as one C++ kernel
         # and the vision MLP's reduce with its bias and the block's residual add in that pass
         _te_attention.A2A_RESIDUAL_FN = fused_block_sum_gated
+        _te_attention.A2A_ROW_FOLD = True  # one image (vision at 1024): its rows as n blocks for that fused reduce
         _te_attention.A2A_L1_BYTES = 12 * 1024 * 1024  # the all_to_all's received partials in L1
         _te_attention.A2A_GATHER_L1_BYTES = 16 * 1024 * 1024  # the vision attention reduce's gathered sum (14.4 MB)
         _te_attention.A2A_RESIDUAL_GATHER_L1_BYTES = 4 * 1024 * 1024  # the LM's residual after each fused reduce

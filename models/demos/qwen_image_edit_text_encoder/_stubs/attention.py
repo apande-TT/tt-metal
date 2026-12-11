@@ -204,6 +204,9 @@ def _a2a_sum(y, n, cluster_axis):
     return ttnn.all_gather(out, dim=0, cluster_axis=cluster_axis, num_links=1, topology=ttnn.Topology.Linear)
 
 
+# exact_all_reduce_add on one item ([1, 1, S, C], S a multiple of 32 * n): its rows split into n contiguous blocks so the
+# all_to_all reduce, bias and residual add run per block (the same float32 adds in the same order)
+A2A_ROW_FOLD = False
 # fn(g, n, part, memory_config, bias_rows, gate, residual, split_dim, cluster_axis) -> this device's
 # residual slice + (local sum [+ bias]) in one pass (block_sum.fused_block_sum_gated, gate None), for
 # exact_all_reduce_add; None: exact_all_reduce_add does not apply
@@ -218,10 +221,27 @@ def exact_all_reduce_add(y, device, residual, bias_rows=None, cluster_axis=1, ou
     out_mem: the gathered result's memory config (None: the all_gather's default)."""
     n = mesh_shape(device)[cluster_axis]
     shape = list(y.shape)
+    unfold = None
+    if (
+        A2A_ROW_FOLD
+        and n > 1
+        and len(shape) == 4
+        and shape[0] == 1
+        and shape[1] == 1
+        and shape[2] % (32 * n) == 0
+        and list(residual.shape) == shape
+    ):
+        # one item: its token rows as n contiguous blocks (a view), so each device sums / biases / adds one block
+        unfold = shape
+        shape = [n, 1, shape[2] // n, shape[3]]
+        y, residual = ttnn.reshape(y, shape), ttnn.reshape(residual, shape)
     if A2A_RESIDUAL_FN is None or n == 1 or not A2A_REDUCE or len(shape) != 4 or shape[1] != 1 or shape[0] != n:
         return None
     if list(residual.shape) != shape or residual.dtype != ttnn.float32 or y.dtype != ttnn.float32:
         return None
+    if unfold is not None:
+        r = exact_all_reduce_add(y, device, residual, bias_rows, cluster_axis, out_mem)
+        return None if r is None else (ttnn.reshape(r[0], unfold), r[1])
     g = _a2a(y, cluster_axis)
     part = [1, 1] + shape[2:]
     blocks = ttnn.reshape(g, [n, 1] + shape[2:])  # block i = source i's partial of this device's batch item
@@ -1078,7 +1098,8 @@ class TtVisionAttention:
         if not (self.precise and self.tp > 1 and A2A_RESIDUAL_FN is not None and A2A_REDUCE):
             return None
         shape = list(residual.shape)
-        if len(shape) != 4 or shape[1] != 1 or shape[0] != self.tp or residual.dtype != ttnn.float32:
+        one = A2A_ROW_FOLD and len(shape) == 4 and shape[0] == 1 and shape[2] % (32 * self.tp) == 0
+        if len(shape) != 4 or shape[1] != 1 or (shape[0] != self.tp and not one) or residual.dtype != ttnn.float32:
             return None
         return self._forward_precise(x, tt_cos, tt_sin, tt_mask, residual=residual, out_mem=out_mem)
 

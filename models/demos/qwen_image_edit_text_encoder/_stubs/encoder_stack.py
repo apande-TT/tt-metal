@@ -151,7 +151,8 @@ class TtVisionMLP:
         if not (self.precise and self.tp > 1 and _attention.A2A_RESIDUAL_FN is not None):
             return None
         shape = list(residual.shape)
-        if len(shape) != 4 or shape[1] != 1 or shape[0] != self.tp or residual.dtype != ttnn.float32:
+        one = _attention.A2A_ROW_FOLD and len(shape) == 4 and shape[0] == 1 and shape[2] % (32 * self.tp) == 0
+        if len(shape) != 4 or shape[1] != 1 or (shape[0] != self.tp and not one) or residual.dtype != ttnn.float32:
             return None
         b32 = ttnn.typecast(self.b_down, ttnn.float32) if self.b_down is not None else None
         if b32 is not None and getattr(self, "_b_rows", None) is None:
