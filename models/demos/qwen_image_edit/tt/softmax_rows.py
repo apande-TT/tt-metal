@@ -82,6 +82,8 @@ QK_ESUM = False
 QK_SUM_LAG = False
 # with QK_ESUM + QK_EXP_21F: each exp group's e and partial sum in one SFPU pass (exp_fold_tile)
 QK_EXP_FOLD = False
+# with QK_EXP_FOLD: the exponentials in bias form (b = 127 - mx / ln2 per row: one FMA, one-sided clamp; ~3 fp32 ulp)
+QK_EXP_BIAS = False
 
 
 def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
@@ -217,6 +219,7 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
         int(QK_ESUM),
         int(QK_SUM_LAG),
         int(QK_EXP_FOLD),
+        int(QK_EXP_BIAS),
     ]
     cfg = ttnn.ComputeConfigDescriptor()
     # LoFi: the logit products at the fidelity of the QK^T program they replace (the softmax steps are SFPU / copies)

@@ -71,6 +71,51 @@ inline void calculate_exp_fold(
         sfpi::dst_reg++;
     }
 }
+// exp_21f in bias form: exp(x - m) as 2^(x / ln2 - m / ln2) with b = 127 - m / ln2 precomputed: xlog2 = x / ln2 + b
+// (one FMA, no subtract), only its lower bound clamped (x <= m: xlog2 stays below 256); then exp_21f's integer split
+// and polynomial as _sfpu_exp_21f_bf16_<true> (~3 float32 ulp; not bit-identical to the subtract form)
+sfpi_inline sfpi::vFloat exp21f_bias(sfpi::vFloat x, sfpi::vFloat b) {
+    constexpr float ONE_LN2 = 1.4426950216293334961f;
+    sfpi::vFloat xlog2 = sfpi::max(x * ONE_LN2 + b, 0.0f);
+    sfpi::vFloat z = sfpi::as<sfpi::vFloat>(_float_to_int32_for_exp_21f_(xlog2));
+    sfpi::vInt exponential_part = sfpi::exexp(z, sfpi::ExponentMode::Biased);
+    sfpi::vMag fractional_part = sfpi::exman(z);
+    sfpi::vFloat frac = sfpi::convert<sfpi::vFloat>(fractional_part, sfpi::RoundMode::Nearest);
+    frac = PolynomialEvaluator::eval(frac, 1.0017248f, 7.839635491371155e-08f, 4.791750143340323e-15f);
+    return sfpi::setexp(frac, exponential_part);
+}
+
+// exp_fold with t[m] holding the bias b = 127 - m / ln2 (exp21f_bias)
+template <int N, int ITERATIONS = 8>
+inline void calculate_exp_fold_bias(
+    const std::uint32_t dst_index_first, const std::uint32_t dst_index_m, const std::uint32_t dst_index_out) {
+    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat b = sfpi::dst_reg[dst_index_m * dst_tile_size_sfpi];
+        sfpi::vFloat e = exp21f_bias(sfpi::dst_reg[dst_index_first * dst_tile_size_sfpi], b);
+        sfpi::dst_reg[dst_index_first * dst_tile_size_sfpi] = e;
+        sfpi::vFloat acc = e;
+#pragma GCC unroll 2
+        for (int k = 1; k < N; ++k) {
+            sfpi::vFloat ek = exp21f_bias(sfpi::dst_reg[(dst_index_first + k) * dst_tile_size_sfpi], b);
+            sfpi::dst_reg[(dst_index_first + k) * dst_tile_size_sfpi] = ek;
+            acc = acc + ek;
+        }
+        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = acc;
+        sfpi::dst_reg++;
+    }
+}
+
+// DEST tile i <- 127 - tile i / ln2 (the row max as exp21f_bias's bias)
+template <int ITERATIONS = 8>
+inline void calculate_exp_bias_prep() {
+    constexpr float NEG_ONE_LN2 = -1.4426950216293334961f;
+    for (int d = 0; d < ITERATIONS; ++d) {
+        sfpi::vFloat m = sfpi::dst_reg[0];
+        sfpi::dst_reg[0] = m * NEG_ONE_LN2 + 127.0f;
+        sfpi::dst_reg++;
+    }
+}
 }  // namespace ckernel::sfpu
 #endif
 
@@ -101,4 +146,23 @@ ALWI void exp_fold_tile(uint32_t idst_first, uint32_t idst_m, uint32_t odst) {
         idst_m,
         odst,
         VectorMode::RC)));
+}
+
+template <int N>
+ALWI void exp_fold_bias_tile(uint32_t idst_first, uint32_t idst_m, uint32_t odst) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_exp_fold_bias,
+        (N, 8 /* ITERATIONS */),
+        idst_first,
+        idst_m,
+        odst,
+        VectorMode::RC)));
+}
+
+ALWI void exp_bias_prep_tile(uint32_t idst) {
+    MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+    MATH((SFPU_UNARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_exp_bias_prep, (8 /* ITERATIONS */), idst, VectorMode::RC)));
 }

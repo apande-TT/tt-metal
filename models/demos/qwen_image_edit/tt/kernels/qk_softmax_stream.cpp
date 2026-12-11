@@ -97,7 +97,7 @@ inline void load_x(uint32_t i, uint32_t d, int32_t pt, uint32_t fill_bits, bool 
 }
 
 // e = exp(x - bcast_col(mx)) of cached tile i into DST d (padding <- 0)
-template <bool has_mask, bool exp21f>
+template <bool has_mask, bool exp21f, bool ebias = false>
 inline void load_e(uint32_t i, uint32_t d, int32_t pt, bool masked) {
     constexpr uint32_t neg_inf_bits = 0xFF800000u;  // FillPad value of ttnn.max (-inf)
     constexpr uint32_t zero_bits = 0x00000000u;      // FillPad value of ttnn.sum (0.0)
@@ -105,7 +105,9 @@ inline void load_e(uint32_t i, uint32_t d, int32_t pt, bool masked) {
     copy_init(cb_mxb);
     copy_tile(cb_mxb, 0, 2);
     sub_exp_tile_init();
-    if constexpr (exp21f) {
+    if constexpr (ebias) {  // cb_mxb holds the bias form (DST 3: the discarded sum)
+        exp_fold_bias_tile<1>(d, 2, 3);
+    } else if constexpr (exp21f) {
         sub_exp_21f_tile(d, 2, d);
     } else {
         sub_exp_tile(d, 2, d);
@@ -227,6 +229,9 @@ void kernel_main() {
     constexpr bool lag = defer && group > 1 && get_compile_time_arg_val(13) != 0;
     // 1 (esum + exp21f): each exp group's e and their partial sum in one SFPU pass (exp_fold_tile, bit-identical)
     constexpr bool efold = get_compile_time_arg_val(14) != 0;
+    // 1 (efold): cb_mxb holds 127 - mx / ln2 and the exponentials take it as a bias (exp21f_bias: one FMA, one-sided
+    // clamp); ~3 float32 ulp like exp_21f, not bit-identical to it
+    constexpr bool ebias = efold && esum && exp21f && get_compile_time_arg_val(15) != 0;
     constexpr uint32_t num_pad = (w_mod != 0) + (h_mod != 0) + (w_mod != 0 && h_mod != 0);
     constexpr uint32_t pad_bottom = w_mod != 0 ? 1 : 0;  // index of the bottom mask in cb_pad (corner: + 1)
     constexpr uint32_t neg_inf_bits = 0xFF800000u;
@@ -377,6 +382,9 @@ void kernel_main() {
         tile_regs_acquire();
         unary_bcast_init<ckernel::BroadcastType::COL>(cb_mx);
         unary_bcast<ckernel::BroadcastType::COL>(cb_mx, 0, 0);
+        if constexpr (ebias) {
+            exp_bias_prep_tile(0);
+        }
         tile_regs_commit();
         tile_regs_wait();
         pack_reconfig_data_format(cb_mxb);
@@ -393,7 +401,7 @@ void kernel_main() {
         for (uint32_t wt = w0; wt < w1;) {
             if (!plain(wt)) {
                 tile_regs_acquire();
-                load_e<has_mask, exp21f>(wt - w0, 0, pad_tile(wt), !xcache && wt < mask_tiles);
+                load_e<has_mask, exp21f, ebias>(wt - w0, 0, pad_tile(wt), !xcache && wt < mask_tiles);
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_tile<true>(0, cb_cache, esum ? ng++ : wt - w0);
@@ -421,7 +429,15 @@ void kernel_main() {
             }
             sub_exp_tile_init();
             if constexpr (esum && exp21f && efold) {  // e and DST 0 <- their sum in one SFPU pass
-                if (n == 3) {
+                if constexpr (ebias) {
+                    if (n == 3) {
+                        exp_fold_bias_tile<3>(1, 0, 0);
+                    } else if (n == 2) {
+                        exp_fold_bias_tile<2>(1, 0, 0);
+                    } else {
+                        exp_fold_bias_tile<1>(1, 0, 0);
+                    }
+                } else if (n == 3) {
                     exp_fold_tile<3>(1, 0, 0);
                 } else if (n == 2) {
                     exp_fold_tile<2>(1, 0, 0);
