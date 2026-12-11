@@ -172,6 +172,7 @@ class TtQwenVAE:
             qwen_image_encoder3d.BATCH_GATHER_TILED = True  # its batch gather on the tiled latent
             qwen_image_encoder3d.INPUT_BY_TRANSPOSE = True  # and its input BTHWC by two tile transposes
             qwen_image_encoder3d.INPUT_PARTITION_FIRST = True  # on each chip's part of the input only
+            qwen_image_encoder3d.REPLICATED_SINGLE = True  # one image: run whole on every batch row (no x8 pad)
             self.encoder = qwen_image_encoder3d.build(
                 device, hf_vae.encoder, batch_parallel=True, single_frame=True, blocking=_encoder_blocking, ccl_links=4
             )
@@ -256,7 +257,7 @@ class TtQwenVAE:
     def encode(self, image):
         """image [B, 3, 1, H, W] in [-1, 1] (replicated, TILE) -> packed image latents [B, S, 64] fp32."""
         B, _, _, H, W = image.shape
-        if B % self.encoder.batch_factor:
+        if B % self.encoder.batch_factor and not (B == 1 and qwen_image_encoder3d.REPLICATED_SINGLE):
             return _batch_padded(lambda x: self.encode(x), image, self.encoder.batch_factor)
         enc = self.encoder(ttnn.typecast(image, ttnn.bfloat16))  # bf16 port -> [B, 2 z, 1, h, w]
         enc = self.quant_conv(enc)

@@ -42,6 +42,10 @@ INPUT_BY_TRANSPOSE = False
 INPUT_PARTITION_FIRST = False
 
 
+# a batch of one replicated image runs whole on every batch-axis row (the caller need not pad the batch)
+REPLICATED_SINGLE = False
+
+
 class TtQwenImageEncoder3d:
     def __init__(self, device, torch_module, batch_parallel=False, single_frame=False, blocking=None, ccl_links=1):
         """batch_parallel: split the batch over mesh axis 0 (DP) instead of partitioning H there. The
@@ -101,6 +105,8 @@ class TtQwenImageEncoder3d:
         B, C, T, H, W = x.shape
         assert T == 1 or not self.single_frame, f"single_frame encoder got T={T}"
         pc = self.parallel_config
+        # one replicated image: every batch-axis row runs it whole (no batch partition, no batch gather)
+        bax = None if (REPLICATED_SINGLE and B == 1) else self.batch_axis
 
         hf, wf = pc.height_parallel.factor, pc.width_parallel.factor
         by_transpose = INPUT_BY_TRANSPOSE and T == 1 and x.layout == ttnn.TILE_LAYOUT and H % 32 == 0 and W % 32 == 0
@@ -109,11 +115,11 @@ class TtQwenImageEncoder3d:
             and INPUT_PARTITION_FIRST
             and H % (32 * hf) == 0
             and W % (32 * wf) == 0
-            and (self.batch_axis is None or B % self.batch_factor == 0)
+            and (bax is None or B % self.batch_factor == 0)
         )
         if split_first:  # each chip's part of the tiled BCTHW input (no H / W padding needed: both split evenly)
-            if self.batch_axis is not None:
-                x = ttnn.mesh_partition(x, dim=0, cluster_axis=self.batch_axis)
+            if bax is not None:
+                x = ttnn.mesh_partition(x, dim=0, cluster_axis=bax)
             if hf > 1:
                 x = ttnn.mesh_partition(x, dim=3, cluster_axis=pc.height_parallel.mesh_axis)
             if wf > 1:
@@ -131,9 +137,9 @@ class TtQwenImageEncoder3d:
         if split_first:
             Hp, Wp = H, W
         else:
-            if self.batch_axis is not None:
+            if bax is not None:
                 assert B % self.batch_factor == 0, f"batch {B} must divide the {self.batch_factor}-way batch axis"
-                x = ttnn.mesh_partition(x, dim=0, cluster_axis=self.batch_axis)
+                x = ttnn.mesh_partition(x, dim=0, cluster_axis=bax)
             # zero-pad H/W up to the grid; the Wan body masks the padding via logical_h / logical_w
             x, Hp = pad_to_multiple(x, 2, hf)[0], H + (-H) % hf
             x, Wp = pad_to_multiple(x, 3, wf)[0], W + (-W) % wf
@@ -154,10 +160,10 @@ class TtQwenImageEncoder3d:
             lh, lw = H * oh // Hp, W * ow // Wp
             if (oh, ow) != (lh, lw):
                 out = ttnn.slice(out, (0, 0, 0, 0, 0), (ob, ot, lh, lw, oc))
-        if self.batch_axis is not None:
+        if bax is not None:
             if BATCH_GATHER_TILED:  # its last two dims tile aligned: the native tiled gather, not a row-major broadcast
                 out = ttnn.to_layout(out, ttnn.TILE_LAYOUT)
-            out = self.ccl_manager.all_gather(out, dim=0, mesh_axis=self.batch_axis, use_hyperparams=False)
+            out = self.ccl_manager.all_gather(out, dim=0, mesh_axis=bax, use_hyperparams=False)
 
         out = ttnn.to_layout(out, ttnn.TILE_LAYOUT)
         out = ttnn.permute(out, (0, 4, 1, 2, 3))  # BCTHW
