@@ -33,6 +33,8 @@ _W_AXIS = 1
 # ROW_MAJOR op moves one at a time): tilize + transpose to [W * C, H], whose rows split into (W, C) as a view, a
 # whole-row permute to [C, W, H], then tilize + transpose back to [C, H, W]. Data movement only (bit-identical).
 CHANNELS_BY_TRANSPOSE = False
+# with CHANNELS_BY_TRANSPOSE, H unsplit: the output's W / batch gathers on the tiled [B, 1, H, W * C] rows (bit-identical)
+GATHER_TILED = False
 
 
 class TtQwenImageDecoder3d:
@@ -135,6 +137,18 @@ class TtQwenImageDecoder3d:
         # (12-byte rows) corrupts it (row 0 of some W-shards came back zero, other pixels off by up to 1.0)
         ob, ot, oh, ow, oc = out.shape
         out = ttnn.reshape(out, (ob, ot, oh, ow * oc))
+        if (
+            GATHER_TILED
+            and CHANNELS_BY_TRANSPOSE
+            and ot == 1
+            and pc.height_parallel.factor == 1
+            and oh % 32 == 0
+            and (ow * oc) % 32 == 0
+            and (ow * pc.width_parallel.factor) % 32 == 0
+        ):
+            # the tilize CHANNELS_BY_TRANSPOSE runs after the gathers, before them: tile-aligned W * C rows gather
+            # natively (the row-major form is an all_broadcast + concat per gather)
+            out = ttnn.to_layout(out, ttnn.TILE_LAYOUT)
         out = self.ccl_manager.all_gather(out, dim=3, mesh_axis=pc.width_parallel.mesh_axis, use_hyperparams=False)
         if pc.height_parallel.factor > 1:
             out = self.ccl_manager.all_gather(out, dim=2, mesh_axis=pc.height_parallel.mesh_axis, use_hyperparams=False)
