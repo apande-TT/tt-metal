@@ -74,14 +74,14 @@ inline void calculate_exp_fold(
 // exp_21f in bias form: exp(x - m) as 2^(x / ln2 - m / ln2) with b = 127 - m / ln2 precomputed: xlog2 = x / ln2 + b
 // (one FMA, no subtract), only its lower bound clamped (x <= m: xlog2 stays below 256); then exp_21f's integer split
 // and polynomial as _sfpu_exp_21f_bf16_<true> (~3 float32 ulp; not bit-identical to the subtract form)
-sfpi_inline sfpi::vFloat exp21f_bias(sfpi::vFloat x, sfpi::vFloat b) {
+sfpi_inline sfpi::vFloat exp21f_bias(sfpi::vFloat x, sfpi::vFloat b, sfpi::vFloat c0 = 1.0017248f) {
 #ifdef EXP_BIAS_PRGM_CONSTS  // 1 / ln2, c1, c2 in the programmable constant registers (exp_bias_consts): no reloads
     sfpi::vFloat xlog2 = sfpi::max(x * sfpi::vConstFloatPrgm0 + b, 0.0f);
     sfpi::vFloat z = sfpi::as<sfpi::vFloat>(_float_to_int32_for_exp_21f_(xlog2));
     sfpi::vInt exponential_part = sfpi::exexp(z, sfpi::ExponentMode::Biased);
     sfpi::vMag fractional_part = sfpi::exman(z);
     sfpi::vFloat frac = sfpi::convert<sfpi::vFloat>(fractional_part, sfpi::RoundMode::Nearest);
-    frac = 1.0017248f + frac * (sfpi::vConstFloatPrgm1 + frac * sfpi::vConstFloatPrgm2);
+    frac = c0 + frac * (sfpi::vConstFloatPrgm1 + frac * sfpi::vConstFloatPrgm2);
     return sfpi::setexp(frac, exponential_part);
 #else
     constexpr float ONE_LN2 = 1.4426950216293334961f;
@@ -100,14 +100,15 @@ template <int N, int ITERATIONS = 8>
 inline void calculate_exp_fold_bias(
     const std::uint32_t dst_index_first, const std::uint32_t dst_index_m, const std::uint32_t dst_index_out) {
     constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    const sfpi::vFloat c0 = 1.0017248f;  // the polynomial's c0 held in a register over the 8 rows (no per-exp reload)
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat b = sfpi::dst_reg[dst_index_m * dst_tile_size_sfpi];
-        sfpi::vFloat e = exp21f_bias(sfpi::dst_reg[dst_index_first * dst_tile_size_sfpi], b);
+        sfpi::vFloat e = exp21f_bias(sfpi::dst_reg[dst_index_first * dst_tile_size_sfpi], b, c0);
         sfpi::dst_reg[dst_index_first * dst_tile_size_sfpi] = e;
         sfpi::vFloat acc = e;
 #pragma GCC unroll 2
         for (int k = 1; k < N; ++k) {
-            sfpi::vFloat ek = exp21f_bias(sfpi::dst_reg[(dst_index_first + k) * dst_tile_size_sfpi], b);
+            sfpi::vFloat ek = exp21f_bias(sfpi::dst_reg[(dst_index_first + k) * dst_tile_size_sfpi], b, c0);
             sfpi::dst_reg[(dst_index_first + k) * dst_tile_size_sfpi] = ek;
             acc = acc + ek;
         }
