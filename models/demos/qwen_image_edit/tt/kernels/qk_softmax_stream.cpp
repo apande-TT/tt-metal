@@ -238,6 +238,9 @@ void kernel_main() {
     constexpr bool ebias = efold && esum && exp21f && get_compile_time_arg_val(15) != 0;
     // 1: the max pass folds each 3-tile group in one SFPU pass (max_fold_tile: SFPSWAP max, running max in a register)
     constexpr bool mfold = get_compile_time_arg_val(16) != 0;
+    // 1 (esum): the exp groups' partial sums accumulate in ONE cache tile (tile 0, its x already read) by packer L1
+    // accumulation, so the sum pass is a single copy instead of a fold over the partials (fp32 reassociated)
+    constexpr bool sacc = esum && get_compile_time_arg_val(17) != 0;
     constexpr uint32_t num_pad = (w_mod != 0) + (h_mod != 0) + (w_mod != 0 && h_mod != 0);
     constexpr uint32_t pad_bottom = w_mod != 0 ? 1 : 0;  // index of the bottom mask in cb_pad (corner: + 1)
     constexpr uint32_t neg_inf_bits = 0xFF800000u;
@@ -421,7 +424,13 @@ void kernel_main() {
                 load_e<has_mask, exp21f, ebias>(wt - w0, 0, pad_tile(wt), !xcache && wt < mask_tiles);
                 tile_regs_commit();
                 tile_regs_wait();
-                pack_tile<true>(0, cb_cache, esum ? ng++ : wt - w0);
+                if constexpr (sacc) {
+                    pack_reconfig_l1_acc(ng++ > 0 ? 1 : 0);
+                    pack_tile<true>(0, cb_cache, 0);
+                    pack_reconfig_l1_acc(0);
+                } else {
+                    pack_tile<true>(0, cb_cache, esum ? ng++ : wt - w0);
+                }
                 if constexpr (defer) {
                     pack_reconfig_data_format(cb_out);
                     out.reserve_back(1);
@@ -484,7 +493,11 @@ void kernel_main() {
             }
             tile_regs_commit();
             tile_regs_wait();
-            if constexpr (esum) {
+            if constexpr (sacc) {
+                pack_reconfig_l1_acc(ng++ > 0 ? 1 : 0);
+                pack_tile<true>(0, cb_cache, 0);
+                pack_reconfig_l1_acc(0);
+            } else if constexpr (esum) {
                 pack_tile<true>(0, cb_cache, ng++);
             } else {
                 for (uint32_t i = 0; i < n; ++i) {
@@ -508,7 +521,7 @@ void kernel_main() {
         tile_regs_acquire();
         copy_init(cb_cache);
         copy_tile(cb_cache, 0, 0);
-        const uint32_t nsum = esum ? ng : span;  // the cached tiles the sum folds
+        const uint32_t nsum = sacc ? 1 : esum ? ng : span;  // the cached tiles the sum folds
         uint32_t k = 1;
         for (; k + 3 <= nsum; k += 3) {
             copy_init(cb_cache);

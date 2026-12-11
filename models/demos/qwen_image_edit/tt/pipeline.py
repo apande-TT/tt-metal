@@ -600,6 +600,7 @@ class QwenImageEditTT:
             _softmax_rows.QK_EXP_FOLD = True  # each exp group's e + partial sum in one SFPU pass
             _softmax_rows.QK_EXP_BIAS = True  # exp in bias form (127 - mx / ln2 per row): one FMA, one-sided clamp
             _softmax_rows.QK_MAX_FOLD = True  # max pass: 3 tiles per SFPU pass
+            _softmax_rows.QK_SUM_ACC = True  # exp partial sums by packer L1 accumulation into one tile
         # the transformer's exact fp32 TP reduce gathers, slices and adds each token chunk in L1
         _tr_ccl.L1_GATHER_BYTES = 48 * 1024 * 1024
         _tr_ccl.L1_GATHER_INPUT = True  # and each chunk's own partial is staged in L1 for the gather

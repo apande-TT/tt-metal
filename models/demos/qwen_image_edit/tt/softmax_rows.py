@@ -86,6 +86,8 @@ QK_EXP_FOLD = False
 QK_EXP_BIAS = False
 # its max pass folds each 3-tile group in one SFPU pass (max_fold_tile)
 QK_MAX_FOLD = False
+# with QK_ESUM: the exp groups' partial sums accumulate in one cached tile by packer L1 accumulation (no fold over them)
+QK_SUM_ACC = False
 
 
 def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
@@ -223,6 +225,7 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
         int(QK_EXP_FOLD),
         int(QK_EXP_BIAS),
         int(QK_MAX_FOLD),
+        int(QK_SUM_ACC),
     ]
     cfg = ttnn.ComputeConfigDescriptor()
     # LoFi: the logit products at the fidelity of the QK^T program they replace (the softmax steps are SFPU / copies)
