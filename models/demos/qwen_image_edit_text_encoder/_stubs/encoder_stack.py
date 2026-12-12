@@ -117,6 +117,28 @@ class TtRMSNorm:
         return ttnn.rms_norm(x, epsilon=self.eps, weight=self.weight, compute_kernel_config=self.compute_cfg)
 
 
+# the vision MLP's gate / up shared limbs of x split straight into L1 when they take at most this many bytes (0: the
+# split's default placement)
+VISION_MLP_LIMBS_L1_BYTES = 0
+
+
+def _shared_limbs(x, L):
+    """(gate / up's shared limbs of x or None, whether they are L1 limbs the caller frees after up)."""
+    if not _attention.SHARE_SPLIT:
+        return None, False
+    if (
+        L == 2
+        and VISION_MLP_LIMBS_L1_BYTES
+        and _attention.SPLIT_FN is not None
+        and x.dtype == ttnn.float32
+        and x.layout == ttnn.TILE_LAYOUT
+        and not x.is_sharded()
+        and 2 * 2 * math.prod(int(d) for d in x.padded_shape) <= VISION_MLP_LIMBS_L1_BYTES
+    ):
+        return tuple(_attention.SPLIT_FN(x, ttnn.L1_MEMORY_CONFIG)), True
+    return split_bf16(x, L), False
+
+
 class TtVisionMLP:
     """down(act(gate(x)) * up(x)) -- gate/up column-parallel, down row-parallel + all_reduce."""
 
@@ -175,9 +197,12 @@ class TtVisionMLP:
         cfg = self.compute_cfg
         L = getattr(self, "limbs", 2)
         ex = getattr(self, "exact", True)
-        xp = split_bf16(x, L) if _attention.SHARE_SPLIT else None  # gate and up share x's limbs
+        xp, own = _shared_limbs(x, L)  # gate and up share x's limbs (L1 limbs freed after up)
         gate = split_linear(x, self.w_gate, bias=self.b_gate, compute_kernel_config=cfg, exact=ex, limbs=L, parts=xp)
         up = split_linear(x, self.w_up, bias=self.b_up, compute_kernel_config=cfg, exact=ex, limbs=L, parts=xp)
+        if own:
+            for t in xp:
+                ttnn.deallocate(t)
         if VISION_MLP_FUSED_SILU:
             h = ttnn.multiply(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
         else:
