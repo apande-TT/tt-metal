@@ -426,6 +426,8 @@ def _mcast_limb_bmm(ah, al, bh, bl):
 MCAST_LIMB_BMM_A_LO = False
 # and V's lo limb product ah @ bl (False: dropped, bl not multicast -- bf16 P @ bf16 V, as stock attention)
 MCAST_LIMB_BMM_B_LO = False
+# the hi-only (row-blocked) P @ V writes its float32 output to L1 while it is at most this many bytes (0: DRAM)
+PV_OUT_L1_BYTES = 8 * 1024 * 1024
 
 
 def _limb_matmul(ah, al, bh, bl):
@@ -433,7 +435,11 @@ def _limb_matmul(ah, al, bh, bl):
     if al is ah or bl is bh:  # hi-only limbs ((hi, hi)): only the matching lo-free multicast product is exact
         if (al is ah and MCAST_LIMB_BMM_A_LO) or (bl is bh and MCAST_LIMB_BMM_B_LO):
             raise RuntimeError("hi-only limbs reached a P @ V configured to read the lo limb")
-        y = fused_limb_bmm_mcast(ah, al, bh, bl, ttnn.DRAM_MEMORY_CONFIG, MCAST_LIMB_BMM_A_LO, MCAST_LIMB_BMM_B_LO)
+        mem = ttnn.DRAM_MEMORY_CONFIG
+        if PV_OUT_L1_BYTES:  # its float32 output in L1 while it fits (the deferred 1 / den scale reads it there)
+            out_bytes = 4 * math.prod([int(d) for d in ah.padded_shape][:-1]) * int(bh.padded_shape[-1])
+            mem = ttnn.L1_MEMORY_CONFIG if out_bytes <= PV_OUT_L1_BYTES else mem
+        y = fused_limb_bmm_mcast(ah, al, bh, bl, mem, MCAST_LIMB_BMM_A_LO, MCAST_LIMB_BMM_B_LO)
         if y is None:
             raise RuntimeError("hi-only limbs reached a P @ V that reads the lo limb")
         return y
