@@ -480,6 +480,8 @@ class TtQwenJointAttention:
     def _out_parts(self, parts, wb):  # _out from x's (hi, lo) limbs [B, 1, S, W] (MERGE_SPLIT_FN)
         w, b = wb
         hi, lo = (ttnn.reshape(t, [int(t.shape[0]), int(t.shape[2]), int(t.shape[3])]) for t in parts)
+        if TXT_OUT_HI_ONLY and wb is self.txt_out:
+            hi, lo = _hi_only((hi, lo), self.device)
         y = _precise.linear(hi, w, parts=(hi, lo))
         if self.tp > 1:
             return _ccl.all_reduce(y, self.device, axis=self.tp_axis, bias=b)
@@ -488,7 +490,8 @@ class TtQwenJointAttention:
     def _out(self, x, wb):  # row-parallel + all_reduce, bias once
         w, b = wb
         if _precise.ENABLED:
-            y = _precise.linear(x, w)
+            hi_only = TXT_OUT_HI_ONLY and wb is self.txt_out
+            y = _precise.linear(x, w, parts=_hi_only(_precise.split_bf16(x), self.device) if hi_only else None)
         else:
             y = ttnn.linear(x, w, dtype=ttnn.float32, compute_kernel_config=self.hifi)
         if self.tp > 1:
@@ -654,6 +657,8 @@ FUSED_QKV = False
 TXT_QKV_DTYPE = None
 # the text stream's attention output projection (to_add_out) weight dtype (None: bfloat16)
 TXT_OUT_DTYPE = None
+# and that projection from its input's bf16 hi limb only (a known-zero lo: no lo @ w product)
+TXT_OUT_HI_ONLY = False
 # the text stream's fused q/k/v from its activation's bf16 hi limb only (a known-zero lo: no lo @ w product)
 TXT_QKV_HI_ONLY = False
 _ZERO_LO = {}
