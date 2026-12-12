@@ -461,6 +461,9 @@ def _exact_sum(mm, parts, patterns=LANE_PATTERNS, out_bytes=0):
     return ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG) if l1 else out
 
 
+# split_linear's exact-lane products (EXACT_LINEAR_FN) split x's two bf16 limbs straight into L1 when they take at
+# most this many bytes (0: the split's default placement)
+EXACT_PARTS_L1_BYTES = 0
 # projections of one activation share its bf16 limb split (MLP gate / up)
 SHARE_SPLIT = False
 # core grid for the non-exact split_linear products (None: ttnn.linear picks its own)
@@ -680,6 +683,20 @@ def split_linear(
     lo_fidelity: this call's lower-limb fidelity on the stock non-exact path (None: LO_FIDELITY).
     bias_out_mem: memory config of the separate float32 bias add's output (None: the add's default)."""
     cfg = precise_config()
+    own_l1 = (
+        parts is None
+        and exact
+        and limbs == 2
+        and bool(EXACT_PARTS_L1_BYTES)
+        and EXACT_LINEAR_FN is not None
+        and SPLIT_FN is not None
+        and x.dtype == ttnn.float32
+        and x.layout == ttnn.TILE_LAYOUT
+        and not x.is_sharded()
+        and 2 * 2 * math.prod(int(d) for d in x.padded_shape) <= EXACT_PARTS_L1_BYTES
+    )
+    if own_l1:  # the fused lane linear reads its limbs from L1 (freed after the product)
+        parts = tuple(SPLIT_FN(x, ttnn.L1_MEMORY_CONFIG))
     parts = split_bf16(x, limbs) if parts is None else parts
 
     staged = []
@@ -716,6 +733,9 @@ def split_linear(
             y = _exact_sum(mm, parts, _patterns(exact), out_bytes=out_bytes)
         for t in staged:
             ttnn.deallocate(t)
+        if own_l1:
+            for t in parts:
+                ttnn.deallocate(t)
     else:
         y = None
         if LIMB_LINEAR_FN is not None and len(parts) == 2:
