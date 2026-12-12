@@ -242,6 +242,17 @@ def _row_blocks(B, H, Sq, D, step):
 
 # q / k reach the fused QK^T + softmax as bf16 casts (their hi limbs) without the lo limbs split_bf16 also writes
 QK_HI_CAST = True
+# and k's cast made once per attention (in DRAM) and shared by its query row blocks, not made again per block
+QK_HI_CAST_SHARE = True
+_KH_SHARED = [None, None]  # (k, its bf16 cast) of the attention whose row blocks are running
+
+
+def _kh_release():
+    """attention.ROW_BLOCKS_END_FN: the shared cast of k freed with its attention's row blocks (allocated and freed
+    within the same attention, so a trace capture never keeps it)."""
+    if _KH_SHARED[1] is not None:
+        ttnn.deallocate(_KH_SHARED[1])
+    _KH_SHARED[0] = _KH_SHARED[1] = None
 
 
 def _qk_softmax(q, k, mask_add, split_mem):
@@ -264,12 +275,24 @@ def _qk_softmax(q, k, mask_add, split_mem):
     pre = _tr_precise._PRESPLIT
     if QK_HI_CAST and id(q) not in pre and id(k) not in pre:  # the fused QK^T reads the hi limbs only: cast them
         kw = {"memory_config": lmem} if lmem is not None else {}
-        qh, kh = ttnn.typecast(q, ttnn.bfloat16, **kw), ttnn.typecast(k, ttnn.bfloat16, **kw)
+        qh = ttnn.typecast(q, ttnn.bfloat16, **kw)
+        if QK_HI_CAST_SHARE:
+            if _KH_SHARED[0] is not k:  # a new attention's k: the previous one's cast freed, this one's made once
+                if _KH_SHARED[1] is not None:
+                    ttnn.deallocate(_KH_SHARED[1])
+                _KH_SHARED[0] = k
+                _KH_SHARED[1] = ttnn.typecast(k, ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            kh = _KH_SHARED[1]
+        else:
+            kh = ttnn.typecast(k, ttnn.bfloat16, **kw)
         res = _softmax_rows.fused_qk_softmax_rows(qh, kh, mask_add, split_mem)
         ttnn.deallocate(qh)
-        ttnn.deallocate(kh)
+        if not QK_HI_CAST_SHARE:
+            ttnn.deallocate(kh)
         if res is not None:
             return res
+        if QK_HI_CAST_SHARE:  # declined: nothing shares the cast
+            _kh_release()
     tried = QK_HI_CAST and id(q) not in pre and id(k) not in pre  # (before the splits pop the presplits)
     qp = _tr_precise.split_bf16(q, lmem)
     kp = _tr_precise.split_bf16(k, lmem)
@@ -589,6 +612,7 @@ class QwenImageEditTT:
         if QK_SOFTMAX:
             _tr_attention.QK_SOFTMAX_FN = _qk_softmax
             _tr_attention.ROW_BLOCKS_FN = _row_blocks  # row blocks the hi-only multicast P @ V can take
+            _tr_attention.ROW_BLOCKS_END_FN = _kh_release  # QK_HI_CAST_SHARE's k cast freed after the blocks
             global _ROW_GRID
             _ROW_GRID = self.device.compute_with_storage_grid_size()
             _softmax_rows.QK_MIN_GROUP = 6  # k slice + row cache over 6 cores per row (the 4608-row blocks)
