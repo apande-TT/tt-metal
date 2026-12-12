@@ -328,7 +328,7 @@ class TtQwenTextEncoder:
             b.attn.limbs = min(vl, VISION_ATTN_LIMBS)
             # the MLP input carried as 2 bf16 limbs (~16 mantissa bits) instead of 3: 48 lane products, not 72
             b.mlp.limbs = min(vl, VISION_MLP_LIMBS)
-            b.attn.exact = VISION_EXACT
+            b.attn.exact = False  # the attention linears and products as two-limb dense products too
             b.mlp.exact = False  # the MLP's three linears as two-limb dense products (LIMB_LINEAR_FN)
         self.visual.merger.merger.precise = on
         self.visual.merger.merger.ln_q.precise = on
