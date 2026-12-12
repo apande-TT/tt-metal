@@ -155,13 +155,15 @@ A2A_RESIDUAL_GATHER_L1_BYTES = 0
 A2A_FOLD = False
 # the folded all_to_all's received partials in L1 up to this many bytes (0: A2A_L1_BYTES)
 A2A_FOLD_L1_BYTES = 0
+# the unfolded (one item per device) all_to_all's received partials in L1 up to this many bytes (0: A2A_L1_BYTES)
+A2A_ITEM_L1_BYTES = 0
 
 
 def _a2a(y, cluster_axis, l1_bytes=None):
     """all_to_all of the reduce: split out_dim 0, stack the sources along in_dim 1 (L1 per A2A_L1_BYTES, or
     l1_bytes)."""
     kw = {}
-    l1_bytes = A2A_L1_BYTES if l1_bytes is None else l1_bytes
+    l1_bytes = max(A2A_L1_BYTES, A2A_ITEM_L1_BYTES) if l1_bytes is None else l1_bytes
     if l1_bytes and math.prod(list(y.shape)) * 4 <= l1_bytes:
         kw["memory_config"] = ttnn.L1_MEMORY_CONFIG
     return ttnn.experimental.all_to_all_async_generic(
