@@ -850,6 +850,9 @@ def _bmm_split_m_config(a, b, transpose_b):
 # split_matmul's exact-lane product over K chunks of at most this many tiles when EXACT_BMM_FN cannot take the whole K
 # at once (each chunk exact, the chunk outputs added in float32; 0: the stock lane products then)
 EXACT_BMM_K_CHUNK = 0
+# split_matmul's exact-lane products (EXACT_BMM_FN) split both operands' two bf16 limbs straight into L1 when together
+# they take at most this many bytes (0: the split's default placement)
+EXACT_BMM_LIMBS_L1_BYTES = 0
 # split_matmul's plain products on _bmm_split_m_config (M split over the grid) instead of BMM_CORE_GRID alone
 BMM_SPLIT_M = False
 # split_linear: LIMB_LINEAR_FN's float32 product written to L1 (LIMB_LINEAR_FN(..., mem=)) when its separate bias add
@@ -929,8 +932,26 @@ def split_matmul(a, b, transpose_b=False, compute_kernel_config=None, exact=True
             ttnn.deallocate(t)
         if y is not None:
             return y
-    pa_all = split_bf16(a, limbs)
-    pb_all = split_bf16(b, limbs)
+    own = (
+        exact
+        and limbs == 2
+        and bool(EXACT_BMM_LIMBS_L1_BYTES)
+        and EXACT_BMM_FN is not None
+        and SPLIT_FN is not None
+        and all(t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT and not t.is_sharded() for t in (a, b))
+        and 2 * 2 * sum(math.prod(int(d) for d in t.padded_shape) for t in (a, b)) <= EXACT_BMM_LIMBS_L1_BYTES
+    )
+    if own:  # both operands' limbs split straight into L1 (freed before returning)
+        pa_all, pb_all = tuple(SPLIT_FN(a, ttnn.L1_MEMORY_CONFIG)), tuple(SPLIT_FN(b, ttnn.L1_MEMORY_CONFIG))
+    else:
+        pa_all = split_bf16(a, limbs)
+        pb_all = split_bf16(b, limbs)
+
+    def _free():
+        if own:
+            for t in pa_all + pb_all:
+                ttnn.deallocate(t)
+
     terms = [(pa_all[i], pb_all[j]) for i in range(limbs) for j in range(limbs) if i + j < limbs]
     pc = _bmm_full_k_config(pa_all[0], pb_all[0], transpose_b) if exact and EXACT_CORE_GRID is not None else None
     if pc is None and not exact and BMM_SPLIT_M and BMM_CORE_GRID is not None:
@@ -983,11 +1004,13 @@ def split_matmul(a, b, transpose_b=False, compute_kernel_config=None, exact=True
             ests.append(y)
         else:
             out = _vote(ests)
+            _free()
             return ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG) if l1 else out
         ests = []
         if EXACT_BMM_K_CHUNK and not transpose_b:
             out = _exact_bmm_k_chunks(pa_all, pb_all, _patterns(exact), mem)
             if out is not None:
+                _free()
                 return ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG) if l1 else out
     for pattern in _patterns(exact):
         y = None
@@ -999,6 +1022,7 @@ def split_matmul(a, b, transpose_b=False, compute_kernel_config=None, exact=True
                 y = t if y is None else ttnn.add(y, t, **kw)
         ests.append(y)
     out = _vote(ests)
+    _free()
     return ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG) if l1 else out
 
 
