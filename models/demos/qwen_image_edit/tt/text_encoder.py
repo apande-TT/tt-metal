@@ -157,6 +157,8 @@ class TtQwenTextEncoder:
         _te_attention.A2A_FOLD = True  # several items per device: one fused sum over row-folded blocks
         # (its local sum in L1 too when it fits A2A_L1_BYTES)
         _te_attention.A2A_FOLD_L1_BYTES = 24 * 1024 * 1024  # and its received partials (22 MB) in L1
+        # the one-item-per-device all_to_all's received partials (the vision reduce's 28 MB) in L1 too
+        _te_attention.A2A_ITEM_L1_BYTES = 32 * 1024 * 1024
         # the row-stage hand-off moves one piece per row instead of every row's full copy
         v_l_text_model.SPLIT_HANDOFF = True
         # its row-stage hand-off / row split take each row's block straight from the replicated tensor (no [x] * stages)
