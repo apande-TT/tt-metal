@@ -120,13 +120,13 @@ class TtQwenJointAttention:
             self.txt_k = w_col(m.add_k_proj, True)
             self.txt_v = w_col(m.add_v_proj, False)
 
-        def w_row(lin):
+        def w_row(lin, dtype=ttnn.bfloat16):
             w = lin.weight.detach().to(torch.float32)
             b = lin.bias.detach().to(torch.float32) if lin.bias is not None else torch.zeros(w.shape[0])
-            return _sharded(w.t(), device, dim=-2), _replicated(b.reshape(1, -1), device)
+            return _sharded(w.t(), device, dim=-2, dtype=dtype), _replicated(b.reshape(1, -1), device)
 
         self.img_out = w_row(m.to_out[0])
-        self.txt_out = w_row(m.to_add_out)
+        self.txt_out = w_row(m.to_add_out, TXT_OUT_DTYPE or ttnn.bfloat16)
 
         scale = 1.0 / (hd**0.5)
 
@@ -652,6 +652,8 @@ HEADS_BY_SLICES = False
 FUSED_QKV = False
 # the text stream's fused q/k/v weight dtype (None: bfloat16)
 TXT_QKV_DTYPE = None
+# the text stream's attention output projection (to_add_out) weight dtype (None: bfloat16)
+TXT_OUT_DTYPE = None
 # the text stream's fused q/k/v from its activation's bf16 hi limb only (a known-zero lo: no lo @ w product)
 TXT_QKV_HI_ONLY = False
 _ZERO_LO = {}
