@@ -38,6 +38,50 @@ from models.demos.qwen_image_edit_text_encoder._stubs.encoder_stack import _bf16
 # precise path: the token permutations as one bf16 matmul per limb of x (True) instead of split_matmul's
 # exact-lane decomposition (each output of a one-hot product is a single 1 * v term, already exact)
 ONEHOT_PERMUTE = False
+# precise path with ONEHOT_PERMUTE: the token permutations as a row gather (ttnn.embedding) of each bf16 limb of x
+# instead of a one-hot matmul per limb -- each output row is one input row either way, so the gathered limbs, cast
+# to float32 and added, are the one-hot products' sum bit for bit (the padded output rows are zeros in both)
+EMBED_PERMUTE = False
+
+
+def _gather_index(device, src_rows, n_images, rows_in, rows_out):
+    """uint32 [N, rows_out] row-major replicated: output row i of image n reads row n * rows_in + src_rows[i] of the
+    images' rows stacked as one table; rows past len(src_rows) read the sentinel (padding_idx) -> zeros. Returns
+    (index tensor, sentinel or None)."""
+    import torch
+
+    k = len(src_rows)
+    sentinel = n_images * rows_in - 1 if k < rows_out else None
+    if sentinel is not None and (rows_in - 1) in set(int(v) for v in src_rows):
+        return None, None  # the last input row is a real source: no free sentinel
+    idx = np.full((n_images, rows_out), sentinel if sentinel is not None else 0, dtype=np.int64)
+    for n in range(n_images):
+        idx[n, :k] = n * rows_in + np.asarray(src_rows, dtype=np.int64)
+    is_mesh = device.__class__.__name__ == "MeshDevice"
+    t = ttnn.from_torch(
+        torch.from_numpy(idx.astype(np.int32)),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(device) if is_mesh else None,
+    )
+    return t, sentinel
+
+
+def _embed_permute(index, x, limbs):
+    """(index, sentinel) from _gather_index, x [N, 1, R, C] float32 TILE -> [N, 1, rows_out, C] float32: each bf16
+    limb of x gathered by row, cast to float32 and summed (the one-hot products of _onehot_matmul, bit for bit)."""
+    idx, sentinel = index
+    n, _, r, c = (int(d) for d in x.shape)
+    rows_out = int(idx.shape[-1])
+    y = None
+    for part in split_bf16(x, limbs):
+        t = ttnn.embedding(
+            idx, ttnn.reshape(part, (1, 1, n * r, c)), padding_idx=sentinel, layout=ttnn.TILE_LAYOUT, dtype=ttnn.float32
+        )
+        t = ttnn.reshape(t, (n, 1, rows_out, c))
+        y = t if y is None else ttnn.add(y, t)
+    return y
 
 
 def _onehot_matmul(p, x, limbs):
@@ -111,7 +155,13 @@ class TtVisionTransformer:
         m_pad = pad_to_tile(s_pad // self.unit)
         perm = np.repeat(_one_hot(rows, s_pad), n_images, axis=0)
         unperm = np.repeat(_one_hot(np.argsort(window_index), m_pad), n_images, axis=0)
-        return VisionConsts(
+        perm_idx = unperm_idx = None
+        if self.precise and ONEHOT_PERMUTE and EMBED_PERMUTE:
+            perm_idx = _gather_index(self.device, rows, n_images, s_pad, s_pad)
+            unperm_idx = _gather_index(self.device, np.argsort(window_index), n_images, m_pad, m_pad)
+            perm_idx = None if perm_idx[0] is None else perm_idx
+            unperm_idx = None if unperm_idx[0] is None else unperm_idx
+        c = VisionConsts(
             cos,
             sin,
             mask_full,
@@ -123,6 +173,8 @@ class TtVisionTransformer:
             m,
             m_pad,
         )
+        c.perm_idx, c.unperm_idx = perm_idx, unperm_idx
+        return c
 
     # ---- device forward ---------------------------------------------------------------------------
     def forward_batched(self, pixels, c: VisionConsts):
@@ -132,7 +184,9 @@ class TtVisionTransformer:
         cfg = self.compute_cfg
         if self.precise:
             x = self.patch_embed(pixels, dtype=ttnn.float32, precise=True)
-            if ONEHOT_PERMUTE:
+            if ONEHOT_PERMUTE and getattr(c, "perm_idx", None) is not None:
+                x = _embed_permute(c.perm_idx, x, getattr(self, "limbs", 2))
+            elif ONEHOT_PERMUTE:
                 x = _onehot_matmul(c.perm, x, getattr(self, "limbs", 2))
             else:
                 x = split_matmul(
@@ -152,7 +206,9 @@ class TtVisionTransformer:
         m_rows = merged.shape[-2]
         if c.m_pad != m_rows:
             merged = ttnn.pad(merged, [(0, 0), (0, 0), (0, c.m_pad - m_rows), (0, 0)], 0.0)
-        if self.precise and ONEHOT_PERMUTE:
+        if self.precise and ONEHOT_PERMUTE and getattr(c, "unperm_idx", None) is not None:
+            merged = _embed_permute(c.unperm_idx, merged, getattr(self, "limbs", 2))
+        elif self.precise and ONEHOT_PERMUTE:
             merged = _onehot_matmul(c.unperm, merged, getattr(self, "limbs", 2))
         elif self.precise:
             merged = split_matmul(
