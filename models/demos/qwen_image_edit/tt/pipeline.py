@@ -542,6 +542,7 @@ class QwenImageEditTT:
         # q/k/v (and the text stream's add_q/k/v) as one fused column-parallel weight per stream: one limb
         # linear pair reads the activation limbs and the weights once instead of three times
         _tr_attention.FUSED_QKV = True
+        _tr_attention.TXT_QKV_DTYPE = ttnn.bfloat8_b  # the text stream's q/k/v weight (stock matmul) in bf8_b
         # an attention whose float32 logits pass 128 MB per device (a large image area: 2.2 GB at 1024 x 1024 and
         # batch 8) attends in query row blocks of at most that; at 256 x 256 and batch 32 they are whole
         _tr_attention.ATTEND_LOGITS_BYTES = (
