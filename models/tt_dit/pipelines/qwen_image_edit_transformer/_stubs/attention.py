@@ -93,7 +93,7 @@ class TtQwenJointAttention:
                 w, b = w[perm], b[perm]
             return _sharded(w.t(), device, dim=-1), _sharded(b.reshape(1, -1), device, dim=-1, dtype=ttnn.float32)
 
-        def w_qkv(lq, lk, lv):
+        def w_qkv(lq, lk, lv, dtype=ttnn.bfloat16):
             # one column-parallel weight per chip: [this chip's q | k | v] columns, so a single (limb) matmul
             # reads the activation and the three weights once
             ws, bs = [], []
@@ -106,12 +106,12 @@ class TtQwenJointAttention:
                 bs.append(b.reshape(1, self.tp, -1))
             w = torch.stack(ws, dim=2).reshape(ws[0].shape[0], -1)
             b = torch.stack(bs, dim=2).reshape(1, -1)
-            return _sharded(w, device, dim=-1), _sharded(b, device, dim=-1, dtype=ttnn.float32)
+            return _sharded(w, device, dim=-1, dtype=dtype), _sharded(b, device, dim=-1, dtype=ttnn.float32)
 
         self.fused_qkv = FUSED_QKV
         if self.fused_qkv:
             self.img_qkv = w_qkv(m.to_q, m.to_k, m.to_v)
-            self.txt_qkv = w_qkv(m.add_q_proj, m.add_k_proj, m.add_v_proj)
+            self.txt_qkv = w_qkv(m.add_q_proj, m.add_k_proj, m.add_v_proj, TXT_QKV_DTYPE or ttnn.bfloat16)
         else:
             self.img_q = w_col(m.to_q, True)
             self.img_k = w_col(m.to_k, True)
@@ -648,6 +648,8 @@ HEADS_INPUT_L1 = False
 HEADS_BY_SLICES = False
 # q/k/v (and add_q/k/v) projections as one column-parallel weight per stream (read at build: set before building)
 FUSED_QKV = False
+# the text stream's fused q/k/v weight dtype (None: bfloat16)
+TXT_QKV_DTYPE = None
 # the image and text queries attend as one joint query block (one QK^T / softmax / P @ V) instead of two
 JOINT_QUERIES = False
 # with FUSED_QKV + JOINT_QUERIES: the two streams' q/k/v outputs joined as [txt; img] rows once, then one head split,
