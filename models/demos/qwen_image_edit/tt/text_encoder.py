@@ -78,13 +78,15 @@ def _replicated(device, t, dtype, layout=ttnn.TILE_LAYOUT):
 
 
 LM_EXACT = False
-# the vision tower needs the exact 8-lane K reduction (without it the image PCC measured 0.55), but it
+# 2026-12-12: the whole vision tower as two-limb dense products (LIMB_LINEAR_FN, HiFi3) holds e2e PCC 0.9968 at
+# 1024 (vision 1548 -> ~1000 ms trace); the older 0.55 measure predates the 2-limb fp32-dest kernels. When True,
+# the exact 8-lane K reduction, formed
 # forms it with one lane pattern instead of the median of three: the median only outvotes a rare
 # power-of-two glitch, and it triples the ~24 matmuls + masks + adds of every vision linear.
 # True = every LANE_PATTERNS pattern; TtQwenTextEncoder sets LANE_PATTERNS / VISION_QK_PATTERNS / VISION_PV_PATTERNS
 # to the single "strided" pattern (2026-11-05: e2e gate PCC 0.9508 -> 0.9636, vision 823 -> 391 ms; on tt-metal
 # f6b166e383 one image's min PCC had fallen to 0.942 with a single pattern).
-VISION_EXACT = True
+VISION_EXACT = False
 # bf16 limbs of the vision MLP's input in the precise path (the rest of the tower uses 3)
 VISION_MLP_LIMBS = 2
 # bf16 limbs of the vision attention's operands in the precise path
@@ -328,14 +330,11 @@ class TtQwenTextEncoder:
             b.attn.limbs = min(vl, VISION_ATTN_LIMBS)
             # the MLP input carried as 2 bf16 limbs (~16 mantissa bits) instead of 3: 48 lane products, not 72
             b.mlp.limbs = min(vl, VISION_MLP_LIMBS)
-            b.attn.exact = False  # the attention linears and products as two-limb dense products too
-            b.mlp.exact = False  # the MLP's three linears as two-limb dense products (LIMB_LINEAR_FN)
+            b.attn.exact = b.mlp.exact = VISION_EXACT
         self.visual.merger.merger.precise = on
         self.visual.merger.merger.ln_q.precise = on
         self.visual.merger.merger.limbs = vl
-        # the merger's two linears (K = 5120 / 1280 per chip: the exact-lane kernel declines K = 5120) as two-limb
-        # dense products through LIMB_LINEAR_FN instead of the stock 8-lane exact reduction
-        self.visual.merger.merger.exact = False
+        self.visual.merger.merger.exact = VISION_EXACT
         for lyr in self.text_model.layers:
             lyr.self_attn.precise = lyr.mlp.precise = on
             # the LM is well conditioned: 2-limb dense products hold it at PCC ~1 - 2e-6 on HF inputs,
