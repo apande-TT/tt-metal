@@ -399,7 +399,7 @@ class TtQwenJointAttention:
                 o = _precise.matmul(p, v, b_parts=v_parts)
                 if r is not None:
                     o_un = o
-                    o = ttnn.multiply(o_un, r)
+                    o = ttnn.multiply(o_un, r, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # (o_un may be in L1)
                     ttnn.deallocate(o_un)
                     ttnn.deallocate(r)
                 return o
