@@ -61,6 +61,9 @@ class TtRMSNorm32:
 
 # norm_out on each device's token slice of the image stream (then gathered) instead of on the gathered stream
 NORM_OUT_SLICED = True
+# img_in on each device's token slice of the latent (the image stream enters the blocks as that _ccl.Sliced slice,
+# the form every block after the first already takes) instead of projecting every token on every device
+IMG_IN_SLICED = True
 
 
 class TtQwenImageTransformer:
@@ -121,6 +124,19 @@ class TtQwenImageTransformer:
         for blk in self.transformer_blocks:
             blk.stack.blocks[0].attn.joint_norm_tables(int(txt_len), int(img_len))
 
+    def _img_in(self, x):
+        """img_in(x), as this device's token slice (a _ccl.Sliced) where the blocks keep the image stream sliced."""
+        if IMG_IN_SLICED and _ccl.KEEP_SLICES and _ccl.A2A_REDUCE and isinstance(x, ttnn.Tensor) and len(x.shape) == 3:
+            axes = _ccl.mesh_axes(self.device, self.transformer_blocks[0].stack.tp_axis)
+            if len(axes) == 1:
+                ax = axes[0]
+                n = _ccl.tp_size(self.device, self.transformer_blocks[0].stack.tp_axis)
+                shape = list(x.shape)
+                if n > 1 and _ccl._a2a_split_dim([1] + shape, n) == 2:
+                    y = self.img_in(ttnn.mesh_partition(x, dim=1, cluster_axis=ax))
+                    return _ccl.Sliced(y, 1, ax, shape[:2] + [int(y.shape[-1])])
+        return self.img_in(x)
+
     def embed_txt(self, encoder_hidden_states):
         """txt_in(txt_norm(prompt embeds)) -> [B, L, 3072] fp32: a function of the prompt alone, so a caller that
         runs several scheduler steps on one prompt can compute it once and pass it with txt_embedded=True."""
@@ -130,9 +146,9 @@ class TtQwenImageTransformer:
         """hidden_states [B, S_img, 64] fp32, encoder_hidden_states [B, L, 3584] fp32 (or embed_txt's output with
         txt_embedded=True), timestep [B] (= t/1000), rotary from rope(), attention_mask [B, 1, 1, L + S_img]
         (1 = attend) or None. -> [B, S_img, 64] fp32."""
-        img = self.img_in(hidden_states)
+        img = self._img_in(hidden_states)
         txt = encoder_hidden_states if txt_embedded else self.embed_txt(encoder_hidden_states)
-        temb = self.time_text_embed(timestep, img)
+        temb = self.time_text_embed(timestep, img.t if isinstance(img, _ccl.Sliced) else img)
         jak = {"attention_mask": attention_mask} if attention_mask is not None else None
         for blk in self.transformer_blocks:
             txt, img = blk(
