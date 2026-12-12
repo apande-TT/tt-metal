@@ -200,6 +200,8 @@ class TtQwenTextEncoder:
         _te_attention.EXACT_BMM_FN = fused_lane_bmm
         # over K chunks where the whole K does not fit it (the vision P @ V at 1024: K = 172 tiles; 14 fit L1)
         _te_attention.EXACT_BMM_K_CHUNK = 14
+        # and their operands' limb splits (q / k / P / v of each window chunk) straight into L1 within 16 MB
+        _te_attention.EXACT_BMM_LIMBS_L1_BYTES = 16 * 1024 * 1024
         # the exact-lane linears (vision tower) likewise: a lane pattern's limb x lane products + adds as one kernel
         _te_attention.EXACT_LINEAR_FN = fused_lane_linear
         _te_attention.EXACT_LINEAR_PATTERNS_FN = fused_lane_linear_patterns  # all patterns + median in one
