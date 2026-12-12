@@ -516,6 +516,8 @@ class TtQwenJointAttention:
         share = _precise.ENABLED and _precise.SHARE_SPLIT
         hp = _precise.split_bf16(hs) if share else None  # q/k/v of one stream share its hi/lo split
         ep = _precise.split_bf16(ehs) if share else None
+        if TXT_QKV_HI_ONLY and ep is not None:
+            ep = _hi_only(ep, self.device)
         joint = None
         if self.fused_qkv and JOINT_HEADS and JOINT_QUERIES:  # one [txt; img] row block, heads / norm / rope once
             n = self.local_heads * self.head_dim
@@ -650,6 +652,31 @@ HEADS_BY_SLICES = False
 FUSED_QKV = False
 # the text stream's fused q/k/v weight dtype (None: bfloat16)
 TXT_QKV_DTYPE = None
+# the text stream's fused q/k/v from its activation's bf16 hi limb only (a known-zero lo: no lo @ w product)
+TXT_QKV_HI_ONLY = False
+_ZERO_LO = {}
+
+
+def _hi_only(parts, device):
+    """(hi, persistent zero) in place of an activation's (hi, lo) limbs, the zero registered in _precise.ZERO_LO so
+    linear() skips its product; parts unchanged where the limbs are paired per page (only the fused kernel reads them).
+    """
+    if isinstance(parts, _precise.PackedLimbs):
+        if parts.t.dtype == ttnn.float32:
+            return parts
+        parts = parts.unpack()
+    if isinstance(parts, _precise.StackedLimbs):
+        parts = parts.parts
+    hi = parts[0]
+    key = (tuple(hi.padded_shape), tuple(hi.shape), hi.dtype)
+    if key not in _ZERO_LO:
+        _ZERO_LO[key] = ttnn.zeros(
+            hi.shape, dtype=hi.dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        _precise.ZERO_LO.add(id(_ZERO_LO[key]))
+    return hi, _ZERO_LO[key]
+
+
 # the image and text queries attend as one joint query block (one QK^T / softmax / P @ V) instead of two
 JOINT_QUERIES = False
 # with FUSED_QKV + JOINT_QUERIES: the two streams' q/k/v outputs joined as [txt; img] rows once, then one head split,
