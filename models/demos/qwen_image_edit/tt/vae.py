@@ -108,13 +108,13 @@ def _encoder_blocking(in_channels, out_channels, kernel):
 
 # pack / unpack the latents' 2x2 patches in row major (the TILE permute pads their size-2 dims to whole tiles)
 PACK_ROW_MAJOR = True
+# and the row-major pack / unpack itself by one C++ kernel (latent_pack.latent_pack_rows: whole rows in, words
+# rearranged in L1, whole rows out) instead of the 6-D permute that moves 8-byte rows
+PACK_KERNEL = True
 # the encoder's single-frame mid-block SDPA split over the mesh by query rows (vae_attn), not replicated whole
 VAE_ATTN_QUERY_SPLIT = True
 # the decoder's mid-block attention split the same way (each batch row decodes one image)
 VAE_DECODER_ATTN_QUERY_SPLIT = True
-# and the row-major pack / unpack itself by one C++ kernel (latent_pack.latent_pack_rows: whole rows in, words
-# rearranged in L1, whole rows out) instead of the 6-D permute that moves 8-byte rows
-PACK_KERNEL = True
 
 
 def pack_latents(z, B, C, H, W):
