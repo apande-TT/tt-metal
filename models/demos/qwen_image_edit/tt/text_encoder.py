@@ -332,7 +332,9 @@ class TtQwenTextEncoder:
         self.visual.merger.merger.precise = on
         self.visual.merger.merger.ln_q.precise = on
         self.visual.merger.merger.limbs = vl
-        self.visual.merger.merger.exact = VISION_EXACT
+        # the merger's two linears (K = 5120 / 1280 per chip: the exact-lane kernel declines K = 5120) as two-limb
+        # dense products through LIMB_LINEAR_FN instead of the stock 8-lane exact reduction
+        self.visual.merger.merger.exact = False
         for lyr in self.text_model.layers:
             lyr.self_attn.precise = lyr.mlp.precise = on
             # the LM is well conditioned: 2-limb dense products hold it at PCC ~1 - 2e-6 on HF inputs,
