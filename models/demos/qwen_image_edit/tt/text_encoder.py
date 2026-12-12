@@ -182,6 +182,8 @@ class TtQwenTextEncoder:
         # with their weight and activation limbs (vision qkv / proj / MLP: <= 4 MB per chip) staged in L1 once
         # per projection instead of re-read from DRAM by each lane product
         _te_attention.EXACT_OPERANDS_L1_BYTES = 4 * 1024 * 1024
+        # the fused exact-lane linears' own limb splits of x into L1 (vision MLP down: 5504 x 864 -> 19 MB of limbs)
+        _te_attention.EXACT_PARTS_L1_BYTES = 20 * 1024 * 1024
         # and keeps the lane copies / products / sums of products up to 6 MB in L1
         _te_attention.EXACT_SUM_L1_BYTES = 6 * 1024 * 1024
         # and the attention's exact-lane products (QK^T ~7.9 MB, PV ~2.2 MB) likewise
