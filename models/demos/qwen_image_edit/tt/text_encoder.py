@@ -184,6 +184,10 @@ class TtQwenTextEncoder:
         _te_attention.EXACT_OPERANDS_L1_BYTES = 4 * 1024 * 1024
         # the fused exact-lane linears' own limb splits of x into L1 (vision qkv: 5504 x 1280 -> 28 MB of limbs)
         _te_attention.EXACT_PARTS_L1_BYTES = 32 * 1024 * 1024
+        # and the vision MLP's gate / up shared limbs of x (5504 x 1280: 28 MB) likewise
+        from models.demos.qwen_image_edit_text_encoder._stubs import encoder_stack as _te_encoder_stack
+
+        _te_encoder_stack.VISION_MLP_LIMBS_L1_BYTES = 32 * 1024 * 1024
         # and keeps the lane copies / products / sums of products up to 6 MB in L1
         _te_attention.EXACT_SUM_L1_BYTES = 6 * 1024 * 1024
         # and the attention's exact-lane products (QK^T ~7.9 MB, PV ~2.2 MB) likewise
