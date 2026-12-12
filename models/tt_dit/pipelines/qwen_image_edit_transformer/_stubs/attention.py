@@ -341,6 +341,8 @@ class TtQwenJointAttention:
             step = max(32, ATTEND_LOGITS_BYTES // row_bytes // 32 * 32)
         if step >= Sq:
             o = self._attend_rows(q, kh, kl, v, mask_add, shared)
+            if ROW_BLOCKS_END_FN is not None:
+                ROW_BLOCKS_END_FN()
         else:
             # the registered limbs of q / K (ROPE_SPLIT_FN hi limbs) are taken once here: every block's product
             # reads K's and its own rows' slice of q's, registered again for it
@@ -369,6 +371,8 @@ class TtQwenJointAttention:
                 if qp is not None:
                     for t in qcp:
                         ttnn.deallocate(t)
+            if ROW_BLOCKS_END_FN is not None:  # what the row blocks shared (e.g. a cast of K) freed with them
+                ROW_BLOCKS_END_FN()
             o = ttnn.concat(outs, dim=2)
             for t in outs:
                 ttnn.deallocate(t)
@@ -725,6 +729,8 @@ ATTEND_MERGE_TAIL = False
 # ROW_BLOCKS_FN(B, H, Sq, D, step) -> [(r0, r1), ...] covering [0, Sq) in blocks of at most step rows, or None (the
 # step blocks above): lets the model pick block sizes its P @ V program can take
 ROW_BLOCKS_FN = None
+# ROW_BLOCKS_END_FN() -> None, called once _attend's query rows (all its row blocks) are done (None: no call)
+ROW_BLOCKS_END_FN = None
 # the shared V (SHARE_SPLIT) as its bf16 hi limb only, (hi, hi): for a P @ V that never reads V's lo limb
 V_HI_ONLY = False
 # the attention softmax's float32 logits in L1 (subtract / exp in place), only the probabilities written to DRAM
