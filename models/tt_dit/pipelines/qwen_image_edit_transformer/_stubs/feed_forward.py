@@ -38,9 +38,17 @@ def _sharded(t, device, dim, dtype=ttnn.bfloat16):
     return _replicated(t, device, dtype=dtype)
 
 
+# the text stream's FF (txt_mlp): its up projection from the input's bf16 hi limb only (a known-zero lo: no lo @ w
+# product), and its weights' dtype (None: bfloat16)
+TXT_UP_HI_ONLY = False
+TXT_DTYPE = None
+
+
 class TtQwenFeedForward:
-    def __init__(self, device, torch_module):
+    def __init__(self, device, torch_module, txt=False):
         self.device = device
+        self.txt = txt
+        wdt = (TXT_DTYPE if txt else None) or ttnn.bfloat16
         self.tp_axis = _ccl.get_tp_axis()  # mesh axis of the TP split (None = every device)
         self.tp = _ccl.tp_size(device, self.tp_axis)
         proj, out = torch_module.net[0].proj, torch_module.net[2]
@@ -49,11 +57,11 @@ class TtQwenFeedForward:
 
         w1 = proj.weight.detach().to(torch.float32)
         b1 = proj.bias.detach().to(torch.float32)
-        self.w1 = _sharded(w1.t(), device, dim=-1)
+        self.w1 = _sharded(w1.t(), device, dim=-1, dtype=wdt)
         self.b1 = _sharded(b1.reshape(1, -1), device, dim=-1, dtype=ttnn.float32)
         w2 = out.weight.detach().to(torch.float32)
         b2 = out.bias.detach().to(torch.float32)
-        self.w2 = _sharded(w2.t(), device, dim=-2)
+        self.w2 = _sharded(w2.t(), device, dim=-2, dtype=wdt)
         self.b2 = _replicated(b2.reshape(1, -1), device)
 
         self.hifi = ttnn.init_device_compute_kernel_config(
@@ -72,7 +80,12 @@ class TtQwenFeedForward:
             fuse = _precise.FF_UP_GELU and _precise.ZERO_LO_FN is not None and self.variant == ttnn.GeluVariant.Tanh
             _precise.GELU_OUT = fuse
             try:
-                pre = _precise.linear(x, self.w1, bias=self.b1)
+                parts = None
+                if self.txt and TXT_UP_HI_ONLY:
+                    from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs.attention import _hi_only
+
+                    parts = _hi_only(_precise.split_bf16(x), self.device)
+                pre = _precise.linear(x, self.w1, bias=self.b1, parts=parts)
             finally:
                 _precise.GELU_OUT = False
             if fuse and pre.dtype == ttnn.bfloat16:

@@ -106,7 +106,7 @@ class _TtBlock:
         self.txt_mod = col(block.txt_mod[1])
         # The graduated FeedForward port (column/row-parallel + all_reduce, bias once) for both streams.
         self.img_ff = TtQwenFeedForward(device, block.img_mlp)
-        self.txt_ff = TtQwenFeedForward(device, block.txt_mlp)
+        self.txt_ff = TtQwenFeedForward(device, block.txt_mlp, txt=True)
 
     def _gather(self, y):
         if self.tp > 1:
