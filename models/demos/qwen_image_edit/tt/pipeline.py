@@ -545,6 +545,7 @@ class QwenImageEditTT:
         _tr_attention.TXT_QKV_DTYPE = ttnn.bfloat8_b  # the text stream's q/k/v weight (stock matmul) in bf8_b
         _tr_attention.TXT_QKV_HI_ONLY = True  # and from its activation's hi limb only (no lo @ w product)
         _tr_attention.TXT_OUT_DTYPE = ttnn.bfloat8_b  # the text stream's attention out weight (stock matmul) in bf8_b
+        _tr_attention.TXT_OUT_HI_ONLY = True  # and from its input's hi limb only (no lo @ w product)
         # an attention whose float32 logits pass 128 MB per device (a large image area: 2.2 GB at 1024 x 1024 and
         # batch 8) attends in query row blocks of at most that; at 256 x 256 and batch 32 they are whole
         _tr_attention.ATTEND_LOGITS_BYTES = (
