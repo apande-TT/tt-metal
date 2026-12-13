@@ -679,6 +679,8 @@ LIMB_LINEAR_FN = None
 # split_linear's non-exact two-limb products from the hi limb alone (no lo @ w product) while set; the caller scopes
 # it (e.g. the vision tower's forward)
 DENSE_HI_ONLY = False
+# with DENSE_HI_ONLY: the stock path's single hi @ w product's math fidelity (None: HiFi4)
+DENSE_HI_FIDELITY = None
 # math fidelity of the lower-limb products of split_linear's stock non-exact two-limb path (the linears LIMB_LINEAR_FN
 # declines; the lower limb is ~2^-8 of the value, so a lower fidelity's error on it sits below the leading product's
 # rounding); None: HiFi4 for every term
@@ -803,6 +805,8 @@ def split_linear(
         l1 = y is None and len(parts) == 2 and out_bytes <= LIMB_PRODUCTS_L1_BYTES
         if y is None and DENSE_HI_ONLY and len(parts) == 2:
             parts = parts[:1]  # the lo limb is a known zero: no product
+            if DENSE_HI_FIDELITY is not None:  # the one bf16 x bf16 product at this fidelity
+                cfg = _lo_config(DENSE_HI_FIDELITY)
         l1 = l1 and len(parts) == 2
         for i, part in enumerate(parts if y is None else ()):
             c = cfg if i == 0 or (lo_fidelity or LO_FIDELITY) is None else _lo_config(lo_fidelity)
