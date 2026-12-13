@@ -149,6 +149,7 @@ class TtQwenTextEncoder:
         _te_attention.LINEAR_BLOCK_MOST_CORES = True  # per shape, the orientation that occupies more cores
         # the hi-only (DENSE_HI_ONLY) stock dense products at HiFi2 (one bf16 x bf16 product, no lo limb to carry)
         _te_attention.DENSE_HI_FIDELITY = ttnn.MathFidelity.HiFi2
+        _te_attention.DENSE_HI_CAST = True  # and their inputs cast to bf16 once, not split into two limbs
         # the exact fp32 TP all-reduce gathers and sums in L1, in chunks of at most 48 MB per gather
         _te_attention.EXACT_REDUCE_L1_BYTES = 48 * 1024 * 1024
         # where the batch splits over the TP devices: all_to_all + local adds + all_gather instead
