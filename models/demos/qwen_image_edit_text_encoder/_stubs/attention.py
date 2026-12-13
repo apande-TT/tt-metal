@@ -681,6 +681,8 @@ LIMB_LINEAR_FN = None
 DENSE_HI_ONLY = False
 # with DENSE_HI_ONLY: the stock path's single hi @ w product's math fidelity (None: HiFi4)
 DENSE_HI_FIDELITY = None
+# with DENSE_HI_ONLY: split_linear's own split of x as one bf16 cast (its hi limb) instead of the two-limb split
+DENSE_HI_CAST = False
 # math fidelity of the lower-limb products of split_linear's stock non-exact two-limb path (the linears LIMB_LINEAR_FN
 # declines; the lower limb is ~2^-8 of the value, so a lower fidelity's error on it sits below the leading product's
 # rounding); None: HiFi4 for every term
@@ -750,6 +752,10 @@ def split_linear(
     )
     if own_l1:  # the fused lane linear reads its limbs from L1 (freed after the product)
         parts = tuple(SPLIT_FN(x, ttnn.L1_MEMORY_CONFIG))
+    if parts is None and DENSE_HI_ONLY and DENSE_HI_CAST and not exact and limbs == 2:
+        # only the hi limb is read: one bf16 cast of x instead of the two-limb split
+        x32 = x if x.dtype == ttnn.float32 else ttnn.typecast(x, ttnn.float32)
+        parts = _dense_hi_only((ttnn.typecast(x32, ttnn.bfloat16), None))
     parts = split_bf16(x, limbs) if parts is None else parts
 
     staged = []
