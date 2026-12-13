@@ -676,6 +676,9 @@ EXACT_PAD_K = False
 # fn(hi, lo, w) -> hi @ w + lo @ w as float32 (one call: the weight streamed once for both limbs, the same fp32
 # products and add) or None to run the stock ops; used by split_linear's non-exact two-limb products
 LIMB_LINEAR_FN = None
+# split_linear's non-exact two-limb products from the hi limb alone (no lo @ w product) while set; the caller scopes
+# it (e.g. the vision tower's forward)
+DENSE_HI_ONLY = False
 # math fidelity of the lower-limb products of split_linear's stock non-exact two-limb path (the linears LIMB_LINEAR_FN
 # declines; the lower limb is ~2^-8 of the value, so a lower fidelity's error on it sits below the leading product's
 # rounding); None: HiFi4 for every term
@@ -683,6 +686,24 @@ LO_FIDELITY = None
 # split_linear's stock non-exact two-limb path: limb products of at most this many float32 bytes each are written to
 # L1 for their add (0: DRAM)
 LIMB_PRODUCTS_L1_BYTES = 0
+
+
+_DENSE_ZERO = {}
+
+
+def _dense_hi_only(parts):
+    """(hi, persistent zero registered in the transformer's _precise.ZERO_LO): the fused limb linear skips the lo
+    product; the stock path drops it (see split_linear)."""
+    from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _precise as _tr_precise
+
+    hi = parts[0]
+    key = (tuple(hi.padded_shape), tuple(hi.shape), hi.dtype)
+    if key not in _DENSE_ZERO:
+        _DENSE_ZERO[key] = ttnn.zeros(
+            hi.shape, dtype=hi.dtype, layout=ttnn.TILE_LAYOUT, device=hi.device(), memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        _tr_precise.ZERO_LO.add(id(_DENSE_ZERO[key]))
+    return hi, _DENSE_ZERO[key]
 
 
 def _lo_config(fidelity=None):
@@ -768,6 +789,8 @@ def split_linear(
                 ttnn.deallocate(t)
     else:
         y = None
+        if DENSE_HI_ONLY and len(parts) == 2:
+            parts = _dense_hi_only(parts)
         if LIMB_LINEAR_FN is not None and len(parts) == 2:
             # LIMB_OUT_L1_WITH_BIAS: the product in L1 too when the bias add writes L1 (freed after the add)
             l1y = LIMB_OUT_L1_WITH_BIAS and bias is not None and bias_out_mem is not None
@@ -778,6 +801,9 @@ def split_linear(
         kw = dict(program_config=pc) if pc is not None else dict(core_grid=LINEAR_CORE_GRID)
         out_bytes = 4 * math.prod([int(d) for d in x.padded_shape][:-1]) * int(w.padded_shape[-1])
         l1 = y is None and len(parts) == 2 and out_bytes <= LIMB_PRODUCTS_L1_BYTES
+        if y is None and DENSE_HI_ONLY and len(parts) == 2:
+            parts = parts[:1]  # the lo limb is a known zero: no product
+        l1 = l1 and len(parts) == 2
         for i, part in enumerate(parts if y is None else ()):
             c = cfg if i == 0 or (lo_fidelity or LO_FIDELITY) is None else _lo_config(lo_fidelity)
             mem = dict(memory_config=ttnn.L1_MEMORY_CONFIG) if l1 else {}
