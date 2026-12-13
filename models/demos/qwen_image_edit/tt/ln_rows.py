@@ -26,7 +26,7 @@ def _f32_bits(v):
     return int(np.array([v], dtype=np.float32).view(np.uint32)[0])
 
 
-def fused_ln_modulate(x, scale1, shift, eps, mem=None, split=False, packed=False, batch_split=None):
+def fused_ln_modulate(x, scale1, shift, eps, mem=None, split=False, packed=False, batch_split=None, hi_only=False):
     """x [B, S, W] float32 TILE (interleaved, S and W tile multiples), scale1 = 1 + scale and shift [B or 1, 1, W]
     (or [B or 1, W], B <= 32: item b in row b) float32 TILE -> LN(x) * scale1 + shift, bit-identical to the ttnn chain; None when the shapes do not fit.
     split: -> (y, (hi, lo)) with y's bf16 limbs as limb_split.fused_split_bf16 makes them (DRAM), and y itself
@@ -34,7 +34,9 @@ def fused_ln_modulate(x, scale1, shift, eps, mem=None, split=False, packed=False
     in one tensor typed float32 [B, S, W] whose 4 KB page t holds bf16 tile t of hi then of lo -> (y, paired) (moved
     by a collective in whole 4 KB pages; fused_limb_linear reads it with lo None). batch_split: (n, cluster_axis) when x
     is each device's B batch items of a stream split over n devices along that mesh axis and the [B * n, W] row
-    tables are whole: device k reads items k * B + b (one program per device, no table partition)."""
+    tables are whole: device k reads items k * B + b (one program per device, no table partition). hi_only (with split,
+    not packed): the lo limb is made but not written (its tensor is allocated, its contents undefined) -- for a caller
+    that reads hi alone."""
     ts = (x, scale1, shift)
     if any(t.dtype != ttnn.float32 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() for t in ts):
         return None
@@ -110,7 +112,13 @@ def fused_ln_modulate(x, scale1, shift, eps, mem=None, split=False, packed=False
                         t0, nt = row * Wt + c0, n * (c1 - c0)
                         rd_rt[cx][cy] = addrs + [n, row, c0, c1, int(table_rows), item_off]
                         wr_rt[cx][cy] = (
-                            [hi.buffer_address(), lo.buffer_address(), nt, t0, 0xFFFFFFFF if packed else 0]
+                            [
+                                hi.buffer_address(),
+                                lo.buffer_address(),
+                                nt,
+                                t0,
+                                0xFFFFFFFF if packed else 0xFFFFFFFE if hi_only else 0,
+                            ]
                             if split
                             else [out.buffer_address(), nt, t0]
                         )

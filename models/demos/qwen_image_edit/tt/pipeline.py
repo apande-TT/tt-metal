@@ -736,6 +736,7 @@ class QwenImageEditTT:
         _tr_stack.MOD_GATHER_L1 = True  # with the modulation's gather in L1 while its tables are sliced out
         _tr_stack.GATHER_PACKED = True  # a sliced stream's limbs stacked in one tensor: one all_gather, not two
         _tr_stack.GATHER_HI_ONLY = True  # only the hi limb is gathered (half the bytes); the lo limb is zero
+        _tr_stack.MODULATE_HI_ONLY = True  # and where only hi is read, the modulation does not write lo at all
         from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import timestep_embedding as _tr_temb
 
         _tr_temb.LIMBS_L1 = True  # the timestep MLP's activation limbs in L1
