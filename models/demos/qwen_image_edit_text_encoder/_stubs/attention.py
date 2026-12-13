@@ -526,6 +526,8 @@ VISION_QK_PATTERNS = None
 LINEAR_BLOCK = False
 # True: M over the grid columns (x), N over the rows (y)
 LINEAR_BLOCK_TRANSPOSE = False
+# per shape, the multicast orientation whose per-core shares occupy more of the grid (False: LINEAR_BLOCK_TRANSPOSE)
+LINEAR_BLOCK_MOST_CORES = False
 # L1 tiles per core for the float32 output block
 _OUT_BLOCK_TILES = 160
 
@@ -554,11 +556,20 @@ def _block_config(x, w, lofi=False):
     if m % TILE or ws[-2] % TILE or ws[-1] % TILE or m // TILE < 2:
         return None
     m_t, k_t, n_t = m // TILE, ws[-2] // TILE, ws[-1] // TILE
-    rows, cols = (grid.x, grid.y) if LINEAR_BLOCK_TRANSPOSE else (grid.y, grid.x)
     # rounded up to even only past one tile: a single-tile-row share would otherwise double to two and leave half
     # the grid rows idle (the LM MLP down on its 8 suffix tile rows: 32 of 64 cores)
     even = lambda v: v + (v % 2) if v > 1 else v  # noqa: E731
-    per_m, per_n = even(-(-m_t // rows)), even(-(-n_t // cols))
+
+    def shares(transpose):
+        rows, cols = (grid.x, grid.y) if transpose else (grid.y, grid.x)
+        pm, pn = even(-(-m_t // rows)), even(-(-n_t // cols))
+        return pm, pn, -(-m_t // pm) * -(-n_t // pn)  # per-core M / N tiles, cores occupied
+
+    transpose = LINEAR_BLOCK_TRANSPOSE
+    if LINEAR_BLOCK_MOST_CORES:  # the orientation whose shares occupy more cores (ties: LINEAR_BLOCK_TRANSPOSE)
+        if shares(not transpose)[2] > shares(transpose)[2]:
+            transpose = not transpose
+    per_m, per_n, _ = shares(transpose)
     blocks = [(h, w_) for h in _divisors(per_m) for w_ in _divisors(per_n) if h * w_ <= _OUT_BLOCK_TILES]
 
     def subblocks(out_h, out_w):
@@ -586,7 +597,7 @@ def _block_config(x, w, lofi=False):
         out_block_w=out_w,
         per_core_M=per_m,
         per_core_N=per_n,
-        transpose_mcast=LINEAR_BLOCK_TRANSPOSE,
+        transpose_mcast=transpose,
         fused_activation=None,
         fuse_batch=True,
     )
