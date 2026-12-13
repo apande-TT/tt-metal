@@ -303,6 +303,37 @@ void kernel_main() {
         // s = q @ k^T over [w0, w1) into the cache, up to qk_group tiles per DEST acquire
         pack_reconfig_data_format(cb_cache);
         for (uint32_t i0 = 0; i0 < span;) {
+            if (xcache && has_mask && w0 + i0 < mask_tiles && pad_tile(w0 + i0) < 0) {
+                // masked, unpadded tiles: up to 3 per acquire (s in DST 0..n-1, each mask row bcast into DST 3)
+                uint32_t n = 1;
+                while (n < 3 && i0 + n < span && w0 + i0 + n < mask_tiles && pad_tile(w0 + i0 + n) < 0) {
+                    ++n;
+                }
+                CircularBuffer mask(cb_mask);
+                mask.wait_front(n);
+                tile_regs_acquire();
+                matmul_init(cb_q, cb_k, 1);
+                for (uint32_t j = 0; j < n; ++j) {
+                    for (uint32_t kt = 0; kt < Kt; ++kt) {
+                        matmul_tiles(cb_q, cb_k, kt, (i0 + j) * Kt + kt, j);
+                    }
+                }
+                for (uint32_t j = 0; j < n; ++j) {
+                    unary_bcast_init<ckernel::BroadcastType::ROW>(cb_mask);
+                    unary_bcast<ckernel::BroadcastType::ROW>(cb_mask, j, 3);
+                    add_binary_tile_init();
+                    add_binary_tile<ckernel::DstRoundingMode::NearestEven>(j, 3, j);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t j = 0; j < n; ++j) {
+                    pack_tile<true>(j, cb_cache, i0 + j);
+                }
+                tile_regs_release();
+                mask.pop_front(n);
+                i0 += n;
+                continue;
+            }
             if (xcache && ((has_mask && w0 + i0 < mask_tiles) || pad_tile(w0 + i0) >= 0)) {
                 // a masked / padded tile alone: x = s + bcast_row(mask) (as load_x adds it), padding <- -inf
                 tile_regs_acquire();
