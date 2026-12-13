@@ -63,6 +63,34 @@ def _stream_groups(rows, units, batch, cores, cache_tiles):
     return best[1], best[2]
 
 
+# the fused QK^T + softmax's cost of a column unit holding masked logit tiles (each formed alone in stage 0, its mask read
+# and added) relative to a plain one: a row group's columns are split so its cores' costs, not unit counts, even out
+# (1.0: the even unit split)
+QK_MASK_UNIT_COST = 1.5
+
+
+def _qk_parts(units, group, masked_units):
+    """[(u0, u1)] per group member: contiguous column-unit ranges whose costs (QK_MASK_UNIT_COST per masked unit, the
+    leading masked_units, 1 per other) are as even as whole units allow, none wider than the even split's widest
+    (the even unit split when nothing is masked)."""
+    if QK_MASK_UNIT_COST == 1.0 or masked_units <= 0:
+        return [(i * units // group, (i + 1) * units // group) for i in range(group)]
+    cost = [QK_MASK_UNIT_COST if u < masked_units else 1.0 for u in range(units)]
+    total = sum(cost)
+    cap = -(-units // group)  # no core wider than the even split's widest (its buffers keep their size)
+    bounds, acc, u = [0], 0.0, 0
+    for i in range(1, group):
+        target = total * i / group
+        while u < units - (group - i) and acc + cost[u] / 2 < target and u - bounds[-1] < cap:
+            acc += cost[u]
+            u += 1
+        u = max(u, units - (group - i) * cap)  # the members left can take the rest
+        acc = sum(cost[:u])
+        bounds.append(u)
+    bounds.append(units)
+    return [(bounds[i], bounds[i + 1]) for i in range(group)]
+
+
 # L1 bytes per core the fused QK^T + softmax's circular buffers may take (the head's resident k slice + the row cache)
 QK_CB_L1_BYTES = 900 * 1024
 # the fused QK^T + softmax's cores per row at least (its k slice / row cache split over more cores; 0: as picked)
@@ -133,9 +161,15 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
     if QK_MIN_GROUP > group and QK_MIN_GROUP <= units:
         group = QK_MIN_GROUP
         rows_per_group = -(-rows // (cores_n // group))
+    mask_tiles = Wt
+    if has_mask and 0 < MASK_ZERO_TAIL_COLS < Sk:
+        live = -(-(Sk - MASK_ZERO_TAIL_COLS) // 32)
+        mask_tiles = min(Wt, -(-live // batch) * batch)
+    masked_units = mask_tiles // batch if has_mask and mask_tiles < Wt else 0
     pages = None
     while group <= min(STREAM_MAX_GROUP, units):
-        span = -(-units // group) * batch  # the widest core's tiles of a row
+        parts = _qk_parts(units, group, masked_units)
+        span = max(u1 - u0 for u0, u1 in parts) * batch  # the widest core's tiles of a row
         fp = [(3, 1), (4, 1), (25, 1), (26, 1), (27, 1), (6, span)]
         if has_mask:
             fp.append((1, 2 * batch))
@@ -159,10 +193,6 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
     fp, bf = pages
     if group * -(-rows // rows_per_group) > cores_n:
         return None
-    mask_tiles = Wt
-    if has_mask and 0 < MASK_ZERO_TAIL_COLS < Sk:
-        live = -(-(Sk - MASK_ZERO_TAIL_COLS) // 32)
-        mask_tiles = min(Wt, -(-live // batch) * batch)
 
     s_shape = ttnn.Shape([N, H, Sq, Sk])
     out = ttnn.allocate_tensor_on_device(s_shape, ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
@@ -180,7 +210,7 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
         n = min(rows_per_group, rows - r0)
         members = logical[g0 : g0 + group]
         for i, c in enumerate(members):
-            plan.append((c, r0, n, (i * units // group) * batch, ((i + 1) * units // group) * batch, i, members))
+            plan.append((c, r0, n, parts[i][0] * batch, parts[i][1] * batch, i, members))
         r0 += n
         g0 += group
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(p_[0], p_[0]) for p_ in plan])
