@@ -89,6 +89,8 @@ LM_EXACT = False
 VISION_EXACT = False
 # the vision tower's dense two-limb linears from their input's bf16 hi limb only (no lo @ w product)
 VISION_HI_ONLY = True
+# and the LM's (text_encode)
+LM_HI_ONLY = True
 # bf16 limbs of the vision MLP's input in the precise path (the rest of the tower uses 3)
 VISION_MLP_LIMBS = 2
 # bf16 limbs of the vision attention's operands in the precise path
@@ -489,6 +491,14 @@ class TtQwenTextEncoder:
         return self.encode_text(p, self.encode_vision(p))
 
     def encode_text(self, p, img):
+        """_encode_text with the LM's dense two-limb products from the hi limb alone (LM_HI_ONLY)."""
+        _te_attention.DENSE_HI_ONLY = LM_HI_ONLY
+        try:
+            return self._encode_text(p, img)
+        finally:
+            _te_attention.DENSE_HI_ONLY = False
+
+    def _encode_text(self, p, img):
         """Token embed + splice the image embeddings + 28 LM layers, for the prompts [0, B) and the
         negative prompts [B, 2B). The 2B sequences run as TEXT_CHUNKS programs of B each: the text-encode
         peak must fit beside the 896 MB trace region that the precise denoise trace needs. Measured at
