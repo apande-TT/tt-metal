@@ -4,19 +4,19 @@
   "source": "checkpoint bytes + HF config",
   "total_params": 27627912755,
   "params_basis": "read set for unit=unknown: lookup-only and tower-only tensors excluded",
-  "device_weight_bytes": 8203464300,
+  "device_weight_bytes": 7672622700,
   "device_census_complete": false,
   "device_section_bytes": {
-    "stacks": 7395144064,
-    "denoise": 4859392008,
-    "stack": 4836126720,
-    "blocks": 4836126720,
+    "stacks": 6864302464,
+    "denoise": 4328550408,
+    "blocks": 4305285120,
+    "stack": 4305285120,
     "text_encode": 1652499968,
     "mlp": 1643573248,
-    "txt_ff": 1133568000,
     "img_ff": 1133568000,
     "attn": 979845120,
     "block": 958075456,
+    "txt_ff": 602726400,
     "conv2": 554903808,
     "vae_encode": 517540608,
     "ccl_manager": 489854208,
@@ -56,5 +56,5 @@
     "post_attention_layernorm": 301056,
     "input_layernorm": 301056
   },
-  "bytes_per_param": 1.9832
+  "bytes_per_param": 1.8549
 }

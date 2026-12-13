@@ -549,6 +549,7 @@ class QwenImageEditTT:
         from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import feed_forward as _tr_ff
 
         _tr_ff.TXT_UP_HI_ONLY = True  # the text FF up projection (stock matmuls at 1504 rows) from the hi limb only
+        _tr_ff.TXT_DTYPE = ttnn.bfloat8_b  # and the text FF's weights (stock matmuls) in bf8_b
         # an attention whose float32 logits pass 128 MB per device (a large image area: 2.2 GB at 1024 x 1024 and
         # batch 8) attends in query row blocks of at most that; at 256 x 256 and batch 32 they are whole
         _tr_attention.ATTEND_LOGITS_BYTES = (
