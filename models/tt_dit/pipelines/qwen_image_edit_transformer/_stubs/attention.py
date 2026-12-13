@@ -158,10 +158,14 @@ class TtQwenJointAttention:
         )
 
     # ---- helpers -------------------------------------------------------------------------------
+    def _txt_cfg(self, wb):
+        txt = TXT_FIDELITY is not None and (wb is self.txt_out or wb is getattr(self, "txt_qkv", None))
+        return _precise.precise_config(TXT_FIDELITY) if txt else None
+
     def _proj(self, x, wb, dtype=ttnn.float32, parts=None):
         w, b = wb
         if _precise.ENABLED:
-            return _precise.linear(x, w, bias=b, parts=parts)
+            return _precise.linear(x, w, bias=b, parts=parts, compute_kernel_config=self._txt_cfg(wb))
         return ttnn.linear(x, w, bias=b, dtype=dtype, compute_kernel_config=self.hifi)
 
     def _heads(self, x, off=0):  # [B, S, Hl*D] (at column off of x) -> [B, Hl, S, D]
@@ -482,7 +486,7 @@ class TtQwenJointAttention:
         hi, lo = (ttnn.reshape(t, [int(t.shape[0]), int(t.shape[2]), int(t.shape[3])]) for t in parts)
         if TXT_OUT_HI_ONLY and wb is self.txt_out:
             hi, lo = _hi_only((hi, lo), self.device)
-        y = _precise.linear(hi, w, parts=(hi, lo))
+        y = _precise.linear(hi, w, parts=(hi, lo), compute_kernel_config=self._txt_cfg(wb))
         if self.tp > 1:
             return _ccl.all_reduce(y, self.device, axis=self.tp_axis, bias=b)
         return ttnn.add(y, b)
@@ -491,7 +495,12 @@ class TtQwenJointAttention:
         w, b = wb
         if _precise.ENABLED:
             hi_only = TXT_OUT_HI_ONLY and wb is self.txt_out
-            y = _precise.linear(x, w, parts=_hi_only(_precise.split_bf16(x), self.device) if hi_only else None)
+            y = _precise.linear(
+                x,
+                w,
+                parts=_hi_only(_precise.split_bf16(x), self.device) if hi_only else None,
+                compute_kernel_config=self._txt_cfg(wb),
+            )
         else:
             y = ttnn.linear(x, w, dtype=ttnn.float32, compute_kernel_config=self.hifi)
         if self.tp > 1:
@@ -659,6 +668,8 @@ TXT_QKV_DTYPE = None
 TXT_OUT_DTYPE = None
 # and that projection from its input's bf16 hi limb only (a known-zero lo: no lo @ w product)
 TXT_OUT_HI_ONLY = False
+# the text stream's q/k/v and attention out projections' math fidelity on the stock path (None: HiFi4)
+TXT_FIDELITY = None
 # the text stream's fused q/k/v from its activation's bf16 hi limb only (a known-zero lo: no lo @ w product)
 TXT_QKV_HI_ONLY = False
 _ZERO_LO = {}

@@ -42,8 +42,9 @@ def _sharded(t, device, dim, dtype=ttnn.bfloat16):
 # product), and its weights' dtype (None: bfloat16)
 TXT_UP_HI_ONLY = False
 TXT_DTYPE = None
-# the text FF up projection's math fidelity on the stock path (None: HiFi4)
+# the text FF up / down projections' math fidelity on the stock path (None: HiFi4)
 TXT_UP_FIDELITY = None
+TXT_DOWN_FIDELITY = None
 
 
 class TtQwenFeedForward:
@@ -96,7 +97,10 @@ class TtQwenFeedForward:
                 y = _precise.linear(None, self.w2, parts=(pre, _precise.ZERO_LO_FN(pre)))
             elif _precise.GELU_SPLIT_FN is not None and self.variant == ttnn.GeluVariant.Tanh:
                 # GELU fused into the down projection's limb split (its output never round-trips DRAM)
-                y = _precise.linear(None, self.w2, parts=_precise.GELU_SPLIT_FN(pre))
+                cfg2 = (
+                    _precise.precise_config(TXT_DOWN_FIDELITY) if self.txt and TXT_DOWN_FIDELITY is not None else None
+                )
+                y = _precise.linear(None, self.w2, parts=_precise.GELU_SPLIT_FN(pre), compute_kernel_config=cfg2)
             else:
                 kw = {"memory_config": ttnn.L1_MEMORY_CONFIG} if _precise.FF_HIDDEN_L1 else {}
                 h = ttnn.gelu(pre, variant=self.variant, **kw)
