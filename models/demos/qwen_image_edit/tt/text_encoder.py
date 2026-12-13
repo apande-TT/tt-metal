@@ -87,6 +87,8 @@ LM_EXACT = False
 # to the single "strided" pattern (2026-11-05: e2e gate PCC 0.9508 -> 0.9636, vision 823 -> 391 ms; on tt-metal
 # f6b166e383 one image's min PCC had fallen to 0.942 with a single pattern).
 VISION_EXACT = False
+# the vision tower's dense two-limb linears from their input's bf16 hi limb only (no lo @ w product)
+VISION_HI_ONLY = True
 # bf16 limbs of the vision MLP's input in the precise path (the rest of the tower uses 3)
 VISION_MLP_LIMBS = 2
 # bf16 limbs of the vision attention's operands in the precise path
@@ -473,7 +475,11 @@ class TtQwenTextEncoder:
 
     def encode_vision(self, p):
         """Vision tower over all B condition images -> image embeddings [B, m, 3584] (replicated)."""
-        _, img = self.visual.forward_batched(p.pixels, p.vision_consts)
+        _te_attention.DENSE_HI_ONLY = VISION_HI_ONLY  # the tower's dense two-limb products from the hi limb alone
+        try:
+            _, img = self.visual.forward_batched(p.pixels, p.vision_consts)
+        finally:
+            _te_attention.DENSE_HI_ONLY = False
         if p.vision_dp > 1:  # each row's images -> the whole batch on every chip (exact data movement)
             img = ttnn.all_gather(img, dim=0, cluster_axis=VISION_DP_AXIS, num_links=1, topology=ttnn.Topology.Linear)
         return img
