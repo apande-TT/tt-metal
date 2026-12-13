@@ -148,10 +148,12 @@ def split_bf16(x, mem=None):
     return hi, lo
 
 
-def linear(x, w, bias=None, compute_kernel_config=None, parts=None):
+def linear(x, w, bias=None, compute_kernel_config=None, parts=None, out_mem=None):
     """float32 x @ bf16 w -> float32, x as bf16 hi + lo; bias (float32) added separately. parts: x's
     (hi, lo) from split_bf16 when several projections share x (split once, not once per projection).
-    compute_kernel_config: the stock path's hi-limb product config (None: precise_config(), HiFi4)."""
+    compute_kernel_config: the stock path's hi-limb product config (None: precise_config(), HiFi4).
+    out_mem: the output's memory config on the stock path when the lo product is skipped (the hi product is then
+    the output itself; None: ttnn.linear's default, DRAM)."""
     cfg = compute_kernel_config if compute_kernel_config is not None else precise_config()
     limbs = split_bf16(x) if parts is None else parts
     if isinstance(limbs, PackedLimbs):  # both limbs in one tensor: the fused limb linear reads them there
@@ -182,8 +184,10 @@ def linear(x, w, bias=None, compute_kernel_config=None, parts=None):
             if bias is None
             else ttnn.add(y, bias if bias.dtype == ttnn.float32 else ttnn.typecast(bias, ttnn.float32))
         )
-    y_hi = ttnn.linear(hi, w, compute_kernel_config=cfg, dtype=ttnn.float32, **_pc_kw(hi, w))
-    if SKIP_ZERO_LO and id(lo) in ZERO_LO:  # a known-zero lo limb: its product adds nothing
+    zero_lo = SKIP_ZERO_LO and id(lo) in ZERO_LO
+    kw = {"memory_config": out_mem} if zero_lo and out_mem is not None and bias is None else {}
+    y_hi = ttnn.linear(hi, w, compute_kernel_config=cfg, dtype=ttnn.float32, **_pc_kw(hi, w), **kw)
+    if zero_lo:  # a known-zero lo limb: its product adds nothing
         return (
             y_hi
             if bias is None

@@ -31,6 +31,7 @@ unchanged.
 Rotary input convention (the harness stages complex tensors this way): each freqs tensor is a
 float32 ttnn tensor [S, 2*(D/2)] = [cos | sin].
 """
+
 from __future__ import annotations
 
 import torch
@@ -486,10 +487,22 @@ class TtQwenJointAttention:
         hi, lo = (ttnn.reshape(t, [int(t.shape[0]), int(t.shape[2]), int(t.shape[3])]) for t in parts)
         if (TXT_OUT_HI_ONLY and wb is self.txt_out) or (IMG_OUT_HI_ONLY and wb is self.img_out):
             hi, lo = _hi_only((hi, lo), self.device)
-        y = _precise.linear(hi, w, parts=(hi, lo), compute_kernel_config=self._txt_cfg(wb))
+        y = _precise.linear(
+            hi, w, parts=(hi, lo), compute_kernel_config=self._txt_cfg(wb), out_mem=self._out_mem(hi, w, wb)
+        )
         if self.tp > 1:
             return _ccl.all_reduce(y, self.device, axis=self.tp_axis, bias=b)
         return ttnn.add(y, b)
+
+    def _out_mem(self, x, w, wb):
+        """L1 for the text stream's out projection's float32 partial (the all_to_all reduce's input) when it takes
+        at most TXT_OUT_L1_BYTES; None: DRAM."""
+        if wb is not self.txt_out or self.tp <= 1 or TXT_OUT_L1_BYTES <= 0:
+            return None
+        rows = 1
+        for d in list(x.shape)[:-1]:
+            rows *= int(d)
+        return ttnn.L1_MEMORY_CONFIG if rows * int(w.shape[-1]) * 4 <= TXT_OUT_L1_BYTES else None
 
     def _out(self, x, wb):  # row-parallel + all_reduce, bias once
         w, b = wb
@@ -500,6 +513,7 @@ class TtQwenJointAttention:
                 w,
                 parts=_hi_only(_precise.split_bf16(x), self.device) if hi_only else None,
                 compute_kernel_config=self._txt_cfg(wb),
+                out_mem=self._out_mem(x, w, wb) if hi_only else None,
             )
         else:
             y = ttnn.linear(x, w, dtype=ttnn.float32, compute_kernel_config=self.hifi)
@@ -668,6 +682,9 @@ TXT_QKV_DTYPE = None
 TXT_OUT_DTYPE = None
 # and that projection from its input's bf16 hi limb only (a known-zero lo: no lo @ w product)
 TXT_OUT_HI_ONLY = False
+# the text stream's hi-only attention out projection's float32 partial written to L1 when it takes at most this many
+# bytes (the all_to_all reduce then reads it from there; 0: DRAM)
+TXT_OUT_L1_BYTES = 0
 # the image stream's attention output projection (to_out) from its input's bf16 hi limb only (no lo @ w product)
 IMG_OUT_HI_ONLY = False
 # the text stream's q/k/v and attention out projections' math fidelity on the stock path (None: HiFi4)
