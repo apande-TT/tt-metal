@@ -150,8 +150,9 @@ def split_bf16(x, mem=None):
 
 def linear(x, w, bias=None, compute_kernel_config=None, parts=None):
     """float32 x @ bf16 w -> float32, x as bf16 hi + lo; bias (float32) added separately. parts: x's
-    (hi, lo) from split_bf16 when several projections share x (split once, not once per projection)."""
-    cfg = precise_config()
+    (hi, lo) from split_bf16 when several projections share x (split once, not once per projection).
+    compute_kernel_config: the stock path's hi-limb product config (None: precise_config(), HiFi4)."""
+    cfg = compute_kernel_config if compute_kernel_config is not None else precise_config()
     limbs = split_bf16(x) if parts is None else parts
     if isinstance(limbs, PackedLimbs):  # both limbs in one tensor: the fused limb linear reads them there
         y = _packed_linear(limbs.t, w, bias)

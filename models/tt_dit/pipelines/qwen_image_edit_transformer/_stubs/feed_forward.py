@@ -42,6 +42,8 @@ def _sharded(t, device, dim, dtype=ttnn.bfloat16):
 # product), and its weights' dtype (None: bfloat16)
 TXT_UP_HI_ONLY = False
 TXT_DTYPE = None
+# the text FF up projection's math fidelity on the stock path (None: HiFi4)
+TXT_UP_FIDELITY = None
 
 
 class TtQwenFeedForward:
@@ -85,7 +87,8 @@ class TtQwenFeedForward:
                     from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs.attention import _hi_only
 
                     parts = _hi_only(_precise.split_bf16(x), self.device)
-                pre = _precise.linear(x, self.w1, bias=self.b1, parts=parts)
+                cfg = _precise.precise_config(TXT_UP_FIDELITY) if self.txt and TXT_UP_FIDELITY is not None else None
+                pre = _precise.linear(x, self.w1, bias=self.b1, parts=parts, compute_kernel_config=cfg)
             finally:
                 _precise.GELU_OUT = False
             if fuse and pre.dtype == ttnn.bfloat16:
