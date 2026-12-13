@@ -157,6 +157,8 @@ A2A_FOLD = False
 A2A_FOLD_L1_BYTES = 0
 # the unfolded (one item per device) all_to_all's received partials in L1 up to this many bytes (0: A2A_L1_BYTES)
 A2A_ITEM_L1_BYTES = 0
+# exact_all_reduce_add's fused sum + bias + residual slice in L1 (read once by its all_gather) up to this many bytes
+A2A_RESIDUAL_SUM_L1_BYTES = 0
 
 
 def _a2a(y, cluster_axis, l1_bytes=None):
@@ -248,7 +250,18 @@ def exact_all_reduce_add(y, device, residual, bias_rows=None, cluster_axis=1, ou
     part = [1, 1] + shape[2:]
     blocks = ttnn.reshape(g, [n, 1] + shape[2:])  # block i = source i's partial of this device's batch item
     r3 = ttnn.reshape(residual, [shape[0]] + shape[2:])
-    out = A2A_RESIDUAL_FN(blocks, n, part, ttnn.DRAM_MEMORY_CONFIG, bias_rows, None, r3, 1, cluster_axis)
+    sum_l1 = 0 < math.prod(part) * 4 <= A2A_RESIDUAL_SUM_L1_BYTES
+    out = A2A_RESIDUAL_FN(
+        blocks,
+        n,
+        part,
+        ttnn.L1_MEMORY_CONFIG if sum_l1 else ttnn.DRAM_MEMORY_CONFIG,
+        bias_rows,
+        None,
+        r3,
+        1,
+        cluster_axis,
+    )
     if out is None:  # shapes the kernel does not take: sum, bias and residual add as separate ops
         out = A2A_SUM_FN(blocks, n, part, ttnn.DRAM_MEMORY_CONFIG) if A2A_SUM_FN is not None else None
         if out is None:
@@ -260,7 +273,11 @@ def exact_all_reduce_add(y, device, residual, bias_rows=None, cluster_axis=1, ou
         return ttnn.all_gather(out, dim=0, cluster_axis=cluster_axis, num_links=1, topology=ttnn.Topology.Linear), False
     ttnn.deallocate(g)
     kw = {} if out_mem is None else {"memory_config": out_mem}
+    if sum_l1 and out_mem is None:
+        kw = {"memory_config": ttnn.DRAM_MEMORY_CONFIG}  # the gathered result where the L1 slice's would have gone
     res = ttnn.all_gather(out, dim=0, cluster_axis=cluster_axis, num_links=1, topology=ttnn.Topology.Linear, **kw)
+    if sum_l1:
+        ttnn.deallocate(out)
     return res, True
 
 
