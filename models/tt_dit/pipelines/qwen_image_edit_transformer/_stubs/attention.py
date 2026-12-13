@@ -484,7 +484,7 @@ class TtQwenJointAttention:
     def _out_parts(self, parts, wb):  # _out from x's (hi, lo) limbs [B, 1, S, W] (MERGE_SPLIT_FN)
         w, b = wb
         hi, lo = (ttnn.reshape(t, [int(t.shape[0]), int(t.shape[2]), int(t.shape[3])]) for t in parts)
-        if TXT_OUT_HI_ONLY and wb is self.txt_out:
+        if (TXT_OUT_HI_ONLY and wb is self.txt_out) or (IMG_OUT_HI_ONLY and wb is self.img_out):
             hi, lo = _hi_only((hi, lo), self.device)
         y = _precise.linear(hi, w, parts=(hi, lo), compute_kernel_config=self._txt_cfg(wb))
         if self.tp > 1:
@@ -494,7 +494,7 @@ class TtQwenJointAttention:
     def _out(self, x, wb):  # row-parallel + all_reduce, bias once
         w, b = wb
         if _precise.ENABLED:
-            hi_only = TXT_OUT_HI_ONLY and wb is self.txt_out
+            hi_only = (TXT_OUT_HI_ONLY and wb is self.txt_out) or (IMG_OUT_HI_ONLY and wb is self.img_out)
             y = _precise.linear(
                 x,
                 w,
@@ -668,6 +668,8 @@ TXT_QKV_DTYPE = None
 TXT_OUT_DTYPE = None
 # and that projection from its input's bf16 hi limb only (a known-zero lo: no lo @ w product)
 TXT_OUT_HI_ONLY = False
+# the image stream's attention output projection (to_out) from its input's bf16 hi limb only (no lo @ w product)
+IMG_OUT_HI_ONLY = False
 # the text stream's q/k/v and attention out projections' math fidelity on the stock path (None: HiFi4)
 TXT_FIDELITY = None
 # the text stream's fused q/k/v from its activation's bf16 hi limb only (a known-zero lo: no lo @ w product)
