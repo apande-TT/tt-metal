@@ -142,6 +142,7 @@ class TtQwenTextEncoder:
         _te_attention.LINEAR_CORE_GRID = ttnn.CoreGrid(y=grid.y, x=grid.x)
         _te_attention.LINEAR_BLOCK = True
         _te_attention.LINEAR_BLOCK_TRANSPOSE = True  # (single-tile-row shares stay one row: the whole grid)
+        _te_attention.LINEAR_BLOCK_MOST_CORES = True  # per shape, the orientation that occupies more cores
         # the exact fp32 TP all-reduce gathers and sums in L1, in chunks of at most 48 MB per gather
         _te_attention.EXACT_REDUCE_L1_BYTES = 48 * 1024 * 1024
         # where the batch splits over the TP devices: all_to_all + local adds + all_gather instead
