@@ -71,6 +71,9 @@ MODULATE_SPLIT = False
 TABLE_ROWS = False
 # with TABLE_ROWS: the modulation's all_gather lands in L1 and only the six sliced tables are written to DRAM
 MOD_GATHER_L1 = False
+# MODULATE_FN(..., hi_only=True) where only the hi limb is read (a hi-only gather; the text stream's hi-only q/k/v
+# and FF up): the lo limb is not written
+MODULATE_HI_ONLY = False
 # a sliced stream's MODULATE_FN(..., split=True, packed=True) writes its limbs stacked in one tensor, gathered by one
 # all_gather and read from there by the fused limb linears (_precise.PackedLimbs); False: two limb tensors, two gathers
 GATHER_PACKED = False
@@ -157,6 +160,8 @@ class _TtBlock:
             return None
         scale1 = ttnn.add(scale, 1.0)
         kw = {"packed": True} if GATHER_PACKED and not GATHER_HI_ONLY else {}
+        if GATHER_HI_ONLY and MODULATE_HI_ONLY:  # only hi is gathered: lo need not be written
+            kw["hi_only"] = True
         if x.dim == 0 and int(shift.shape[0]) > 1:  # a slice of the batch items: their own modulation rows
             if len(shift.shape) == 2:  # whole [B, dim] tables, each device reading its own items' rows
                 kw["batch_split"] = (int(x.shape[0]) // int(x.t.shape[0]), x.axis)
@@ -199,7 +204,8 @@ class _TtBlock:
         _precise.register_split(full, parts)
         return full
 
-    def _modulate(self, x, shift, scale):
+    def _modulate(self, x, shift, scale, hi_only=False):
+        """hi_only: every reader of the result's limbs takes the hi limb alone (MODULATE_HI_ONLY: lo not written)."""
         if isinstance(x, _ccl.Sliced):
             y = self._modulate_slice(x, shift, scale)
             if y is not None:
@@ -208,7 +214,8 @@ class _TtBlock:
         if MODULATE_FN is not None:
             if MODULATE_SPLIT and _precise.ENABLED and SKIP_SAME_CAST:
                 # the modulated activation is only ever split into its bf16 limbs (q/k/v, FF up): make them here
-                r = MODULATE_FN(x, ttnn.add(scale, 1.0), shift, self.eps, split=True)
+                kw = {"hi_only": True} if hi_only and MODULATE_HI_ONLY else {}
+                r = MODULATE_FN(x, ttnn.add(scale, 1.0), shift, self.eps, split=True, **kw)
                 if r is not None:
                     _precise.register_split(r[0], r[1])
                     return r[0]
@@ -218,6 +225,16 @@ class _TtBlock:
         shift, scale = _t3(shift), _t3(scale)
         return ttnn.add(ttnn.multiply(self._ln(x), ttnn.add(scale, 1.0)), shift)
 
+    def attn_txt_hi_only(self):
+        from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import attention as _attention
+
+        return bool(_attention.TXT_QKV_HI_ONLY) and bool(getattr(self.attn, "fused_qkv", False))
+
+    def ff_txt_hi_only(self):
+        from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import feed_forward as _ff
+
+        return bool(_ff.TXT_UP_HI_ONLY) and bool(getattr(self.txt_ff, "txt", False))
+
     def __call__(self, img, txt, silu_temb, rotary, mask, temb_parts=None):
         i_sh1, i_sc1, i_g1, i_sh2, i_sc2, i_g2 = self._mod_params(silu_temb, self.img_mod, temb_parts)
         t_sh1, t_sc1, t_g1, t_sh2, t_sc2, t_g2 = self._mod_params(silu_temb, self.txt_mod, temb_parts)
@@ -225,7 +242,7 @@ class _TtBlock:
         mdt = ttnn.float32 if _precise.ENABLED else ttnn.bfloat16
         cast = lambda t: t if SKIP_SAME_CAST and t.dtype == mdt else ttnn.typecast(t, mdt)  # noqa: E731
         img_m = cast(self._modulate(img, i_sh1, i_sc1))
-        txt_m = cast(self._modulate(txt, t_sh1, t_sc1))
+        txt_m = cast(self._modulate(txt, t_sh1, t_sc1, hi_only=self.attn_txt_hi_only()))
 
         # residual += gate * branch; a TP reduce may apply it on its own slice (_ccl.gated_residual), else here
         def gated(r, g, branch, entry):
@@ -251,7 +268,7 @@ class _TtBlock:
         img = gated(img, i_g2, f, e[0] if e else None)
         if need_txt:
             with _ccl.gated_residual((t_g2, txt), keep=True) as e:
-                f = self.txt_ff(self._modulate(txt, t_sh2, t_sc2))
+                f = self.txt_ff(self._modulate(txt, t_sh2, t_sc2, hi_only=self.ff_txt_hi_only()))
             txt = gated(txt, t_g2, f, e[0] if e else None)
         return img, txt
 
