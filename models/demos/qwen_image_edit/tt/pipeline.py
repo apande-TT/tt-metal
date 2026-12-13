@@ -546,6 +546,7 @@ class QwenImageEditTT:
         _tr_attention.TXT_QKV_HI_ONLY = True  # and from its activation's hi limb only (no lo @ w product)
         _tr_attention.TXT_OUT_DTYPE = ttnn.bfloat8_b  # the text stream's attention out weight (stock matmul) in bf8_b
         _tr_attention.TXT_OUT_HI_ONLY = True  # and from its input's hi limb only (no lo @ w product)
+        _tr_attention.TXT_OUT_L1_BYTES = 24 * 1024 * 1024  # and its float32 partial (the all_to_all's input) in L1
         _tr_attention.IMG_OUT_HI_ONLY = True  # the image attention out projection from the hi limb only, too
         from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import feed_forward as _tr_ff
 
