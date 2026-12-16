@@ -44,26 +44,46 @@ constexpr uint32_t cb_y = 25;    // split: scratch y (float32)
 
 template <bool centered>
 inline void row_mean_of(CircularBuffer& x, uint32_t inv_w_bits) {
-    // DST 0 accumulates, DST 2 takes each later tile, DST 3 holds mu (centered pass)
+    // DST 0 accumulates, DST 1 / 2 take the next two tiles (one init of each op per pair), DST 3 holds mu (centered
+    // pass); the adds run in tile order (acc + t1, then + t2), as one tile at a time would
     if constexpr (centered) {
         unary_bcast_init<ckernel::BroadcastType::COL>(cb_mu);
         unary_bcast<ckernel::BroadcastType::COL>(cb_mu, 0, 3);
     }
     constexpr uint32_t Wt = get_compile_time_arg_val(0);
     reconfig_data_format_srca(cb_x);
-    for (uint32_t wt = 0; wt < Wt; ++wt) {
-        const uint32_t d = wt == 0 ? 0 : 2;
-        x.wait_front(wt + 1);  // the row stays in cb_x (popped after the apply pass)
+    x.wait_front(1);  // the row stays in cb_x (popped after the apply pass)
+    copy_init(cb_x);
+    copy_tile(cb_x, 0, 0);
+    if constexpr (centered) {
+        sub_binary_tile_init();
+        sub_binary_tile<ckernel::DstRoundingMode::NearestEven>(0, 3, 0);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 0, 0);
+    }
+    for (uint32_t wt = 1; wt < Wt; wt += 2) {
+        const bool two = wt + 1 < Wt;
+        x.wait_front(two ? wt + 2 : wt + 1);
         copy_init(cb_x);
-        copy_tile(cb_x, wt, d);
+        copy_tile(cb_x, wt, 1);
+        if (two) {
+            copy_tile(cb_x, wt + 1, 2);
+        }
         if constexpr (centered) {
             sub_binary_tile_init();
-            sub_binary_tile<ckernel::DstRoundingMode::NearestEven>(d, 3, d);
+            sub_binary_tile<ckernel::DstRoundingMode::NearestEven>(1, 3, 1);
+            if (two) {
+                sub_binary_tile<ckernel::DstRoundingMode::NearestEven>(2, 3, 2);
+            }
             mul_binary_tile_init();
-            mul_binary_tile(d, d, d);
+            mul_binary_tile(1, 1, 1);
+            if (two) {
+                mul_binary_tile(2, 2, 2);
+            }
         }
-        if (wt > 0) {
-            add_binary_tile_init();
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+        if (two) {
             add_binary_tile(0, 2, 0);
         }
     }
@@ -82,6 +102,7 @@ void kernel_main() {
     constexpr uint32_t inv_w_bits = get_compile_time_arg_val(1);  // float32 bits of 1 / W
     constexpr uint32_t eps_bits = get_compile_time_arg_val(2);    // float32 bits of eps
     constexpr bool split = get_compile_time_arg_val(3) != 0;      // write y's bf16 limbs (hi, lo) instead of y
+    constexpr bool hi_only = get_compile_time_arg_val(4) != 0;    // split: hi alone (lo neither made nor pushed)
 
     CircularBuffer x(cb_x);
     CircularBuffer mu(cb_mu);
@@ -159,7 +180,14 @@ void kernel_main() {
             add_binary_tile<ckernel::DstRoundingMode::NearestEven>(2, 3, 2);
             tile_regs_commit();
             out.reserve_back(2);
-            if constexpr (!split) {
+            if constexpr (split && hi_only) {
+                tile_regs_wait();
+                pack_reconfig_data_format(cb_out);
+                pack_tile(0, cb_out);
+                pack_tile(2, cb_out);
+                tile_regs_release();
+                out.push_back(2);
+            } else if constexpr (!split) {
                 tile_regs_wait();
                 pack_reconfig_data_format(cb_out);
                 pack_tile(0, cb_out);

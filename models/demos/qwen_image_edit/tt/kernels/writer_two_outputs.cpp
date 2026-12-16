@@ -17,7 +17,7 @@ void kernel_main() {
     const uint32_t start_tile = get_arg_val<uint32_t>(3);
     // out1's page offset (out0 and out1 one tensor: its 2nd half), or kPaired: out0 and out1 one tensor whose page t
     // holds tile t of both, out0's then out1's
-    // or kSkip: out1 is not written (its tiles are consumed and dropped; a caller that reads out0 only)
+    // or kSkip: out1 is not written and its cb is not read (its producer makes no out1 tiles; a caller that reads out0 only)
     const uint32_t off1 = get_arg_val<uint32_t>(4);
     constexpr uint32_t kPaired = 0xFFFFFFFFu;
     constexpr uint32_t kSkip = 0xFFFFFFFEu;
@@ -37,9 +37,13 @@ void kernel_main() {
     for (uint32_t t = start_tile; t < start_tile + num_tiles; ++t) {
         d0.wait_front(1);
         noc.async_write(d0, s0, page0, {}, {.page_id = t});
+        if (off1 == kSkip) {  // the producer pushes no out1 tiles
+            noc.async_writes_flushed();
+            d0.pop_front(1);
+            continue;
+        }
         d1.wait_front(1);
-        if (off1 == kSkip) {
-        } else if (off1 == kPaired) {
+        if (off1 == kPaired) {
             noc.async_write(d1, s0, page1, {}, {.page_id = t, .offset_bytes = page0});
         } else {
             noc.async_write(d1, s1, page1, {}, {.page_id = t + off1});
