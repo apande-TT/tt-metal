@@ -181,6 +181,8 @@ A2A_RS_FN = None
 # the same for a feature-split (dim 3) reduce, either received case: a callable (y4, n, cluster_axis, dim, mem) -> this
 # device's summed [1, ...] slice along dim 3 in `mem`, or None to use the all_to_all (None: never)
 A2A_RS_WIDTH_FN = None
+# a reduce_scatter's already-reduced slice gathered as it is (no one-block A2A_SUM_FN copy when there is no bias)
+A2A_SKIP_ONE_SUM = False
 
 
 # optional replacement for the all_to_all reduce's local sum of its n source blocks: a callable
@@ -323,6 +325,8 @@ def _a2a_sum(y, ax, n, bias=None, gated=None, width=False):
         gated_done = True
     elif bias is not None:
         out = A2A_SUM_BIAS_FN(g, nsum, part, kw.get("memory_config", ttnn.DRAM_MEMORY_CONFIG), bias)
+    elif nsum == 1 and A2A_SKIP_ONE_SUM:  # already reduced (reduce_scatter): no one-block copy
+        out = g
     elif A2A_SUM_FN is not None:
         out = A2A_SUM_FN(g, nsum, part, kw.get("memory_config", ttnn.DRAM_MEMORY_CONFIG))
     else:
@@ -330,7 +334,7 @@ def _a2a_sum(y, ax, n, bias=None, gated=None, width=False):
         for i in range(nsum):
             p = ttnn.slice(g, [i * part[0], 0, 0, 0], [(i + 1) * part[0]] + part[1:], **kw)
             out = p if out is None else ttnn.add(out, p, **kw)
-    if not gated_done:
+    if not gated_done and out is not g:
         ttnn.deallocate(g)
     if gated is not None and not gated_done:
         if local:
