@@ -178,6 +178,9 @@ A2A_FN = None
 # optional replacement for the whole all_to_all + local block sum (DRAM-received case): a callable (y4, n, cluster_axis)
 # -> this device's summed [1, ...] slice along dim 2 (e.g. a ring reduce_scatter), or None to use the all_to_all
 A2A_RS_FN = None
+# the same for a feature-split (dim 3) reduce, either received case: a callable (y4, n, cluster_axis, dim, mem) -> this
+# device's summed [1, ...] slice along dim 3 in `mem`, or None to use the all_to_all (None: never)
+A2A_RS_WIDTH_FN = None
 
 
 # optional replacement for the all_to_all reduce's local sum of its n source blocks: a callable
@@ -286,6 +289,8 @@ def _a2a_sum(y, ax, n, bias=None, gated=None, width=False):
         nbytes *= v
     recv_l1 = 0 < nbytes <= A2A_RECV_L1_BYTES
     g = A2A_RS_FN(y4, n, ax) if A2A_RS_FN is not None and d == 2 and not recv_l1 else None
+    if g is None and A2A_RS_WIDTH_FN is not None and d == 3:
+        g = A2A_RS_WIDTH_FN(y4, n, ax, 3, ttnn.L1_MEMORY_CONFIG if A2A_SUM_L1 else ttnn.DRAM_MEMORY_CONFIG)
     nsum = 1 if g is not None else n  # source blocks left to sum locally (1: already reduced)
     g = g if g is not None else A2A_FN(y4, n, ax) if A2A_FN is not None and d == 2 and not recv_l1 else None
     g = (
