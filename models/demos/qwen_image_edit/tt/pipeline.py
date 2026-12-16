@@ -668,6 +668,7 @@ class QwenImageEditTT:
         _tr_ccl.A2A_RS_FN = ring_reduce_scatter
         # and the text stream's feature-split reduce likewise (its scattered 1/8 sum straight into L1)
         _tr_ccl.A2A_RS_WIDTH_FN = ring_reduce_scatter
+        _tr_ccl.A2A_SKIP_ONE_SUM = True  # its scattered sum gathered as is (no one-block copy pass)
         # the image stream stays each device's token slice between the blocks' updates: its LN + modulation runs on
         # the slice and only the modulated activation's bf16 limbs are gathered, not the float32 residual
         _tr_ccl.KEEP_SLICES = True
