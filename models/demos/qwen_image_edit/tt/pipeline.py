@@ -546,7 +546,8 @@ class QwenImageEditTT:
         _tr_attention.TXT_QKV_HI_ONLY = True  # and from its activation's hi limb only (no lo @ w product)
         _tr_attention.TXT_OUT_DTYPE = ttnn.bfloat8_b  # the text stream's attention out weight (stock matmul) in bf8_b
         _tr_attention.TXT_OUT_HI_ONLY = True  # and from its input's hi limb only (no lo @ w product)
-        _tr_attention.TXT_OUT_L1_BYTES = 24 * 1024 * 1024  # and its float32 partial (the all_to_all's input) in L1
+        # (its float32 partial stays in DRAM: the ring reduce_scatter's static CBs clash with an 18.5 MB L1 input)
+        _tr_attention.TXT_OUT_L1_BYTES = 0
         _tr_attention.IMG_OUT_HI_ONLY = True  # the image attention out projection from the hi limb only, too
         from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import feed_forward as _tr_ff
 
@@ -665,6 +666,8 @@ class QwenImageEditTT:
         _tr_ccl.A2A_FN = fabric_all_to_all  # the image stream's all_to_all itself as a C++ fabric kernel
         # structural: the image stream's all_to_all + block sum as one ring reduce_scatter (less link traffic)
         _tr_ccl.A2A_RS_FN = ring_reduce_scatter
+        # and the text stream's feature-split reduce likewise (its scattered 1/8 sum straight into L1)
+        _tr_ccl.A2A_RS_WIDTH_FN = ring_reduce_scatter
         # the image stream stays each device's token slice between the blocks' updates: its LN + modulation runs on
         # the slice and only the modulated activation's bf16 limbs are gathered, not the float32 residual
         _tr_ccl.KEEP_SLICES = True

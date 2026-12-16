@@ -186,13 +186,16 @@ def fabric_all_to_all(y4, n, cluster_axis):
     return ttnn.generic_op([y4, out], mesh_prog)
 
 
-def ring_reduce_scatter(y4, n, cluster_axis):
+def ring_reduce_scatter(y4, n, cluster_axis, dim=2, mem=None):
     """y4 [1, B, R, W] float32 TILE partials -> this device's float32 sum of rows k * R / n .. (k + 1) * R / n
     ([1, B, R / n, W]) as one ring reduce_scatter (each link carries (n - 1) / 2n of the tensor instead of the
     all_to_all's multi-hop blocks); None when the shape or fabric does not fit. The partials are summed in ring
-    order rather than source order, so the result is not bit-identical to the all_to_all + block sum."""
+    order rather than source order, so the result is not bit-identical to the all_to_all + block sum.
+    dim: the dim scattered over the devices (2: rows, 3: features); mem: the output's memory config (None: DRAM)."""
     shape = [int(v) for v in y4.shape]
-    if len(shape) != 4 or shape[0] != 1 or shape[2] % (32 * n) or y4.dtype != ttnn.float32 or y4.is_sharded():
+    if len(shape) != 4 or shape[0] != 1 or dim not in (2, 3) or y4.dtype != ttnn.float32 or y4.is_sharded():
+        return None
+    if shape[dim] % (32 * n):
         return None
     if ttnn.get_fabric_config() != ttnn.FabricConfig.FABRIC_1D_RING:
         return None
@@ -201,10 +204,10 @@ def ring_reduce_scatter(y4, n, cluster_axis):
     )
     return ttnn.reduce_scatter(
         y4,
-        dim=2,
+        dim=dim,
         cluster_axis=cluster_axis,
         num_links=LINKS,
         topology=ttnn.Topology.Ring,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        memory_config=mem if mem is not None else ttnn.DRAM_MEMORY_CONFIG,
         compute_kernel_config=cfg,
     )
