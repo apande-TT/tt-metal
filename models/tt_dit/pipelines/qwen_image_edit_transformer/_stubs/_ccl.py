@@ -183,6 +183,8 @@ A2A_RS_FN = None
 A2A_RS_WIDTH_FN = None
 # a reduce_scatter's already-reduced slice gathered as it is (no one-block A2A_SUM_FN copy when there is no bias)
 A2A_SKIP_ONE_SUM = False
+# all_reduce's bias add after a feature-split reduce folded into the scattered slice's local sum (A2A_SUM_BIAS_FN)
+A2A_WIDTH_BIAS = False
 
 
 # optional replacement for the all_to_all reduce's local sum of its n source blocks: a callable
@@ -410,6 +412,9 @@ def all_reduce(y, device, axis=_CURRENT, bias=None):
         and _a2a_ok(y, tuple(device.shape)[axes[0]])
     )
     gated = _take_gated(y) if _PENDING and len(axes) == 1 and _a2a_ok(y, tuple(device.shape)[axes[0]]) else None
+    if not fold and gated is None and _width_bias_ok(y, device, axes, bias):
+        ax = axes[0]
+        return _a2a_sum(y, ax, tuple(device.shape)[ax], bias=_width_bias_rows(bias, ax), width=True)
     if fold:
         from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _precise
 
@@ -421,6 +426,31 @@ def all_reduce(y, device, axis=_CURRENT, bias=None):
     for ax in axes:
         y = _gather_sum(y, device, ax)
     return y if bias is None else ttnn.add(y, bias)
+
+
+_WIDTH_BIAS = {}  # id(bias) -> (bias, this device's feature slice of its [32, N] rows)
+
+
+def _width_bias_ok(y, device, axes, bias):
+    """A2A_WIDTH_BIAS: a bias add after a feature-split (dim 3) reduce folds into its scattered local sum."""
+    if not A2A_WIDTH_BIAS or bias is None or A2A_SUM_BIAS_FN is None or A2A_RS_WIDTH_FN is None or len(axes) != 1:
+        return False
+    if bias.dtype != ttnn.float32 or y.dtype != ttnn.float32 or int(bias.padded_shape[-1]) != int(y.padded_shape[-1]):
+        return False
+    n = tuple(device.shape)[axes[0]]
+    shape = list(y.shape)
+    if not 2 <= len(shape) <= 4 or _a2a_ok(y, n):
+        return False
+    return _a2a_split_dim([1] * (4 - len(shape)) + shape, n, True) == 3
+
+
+def _width_bias_rows(bias, ax):
+    if id(bias) not in _WIDTH_BIAS:
+        from models.tt_dit.pipelines.qwen_image_edit_transformer._stubs import _precise
+
+        rows = _precise._bias_rows(bias)
+        _WIDTH_BIAS[id(bias)] = (bias, ttnn.mesh_partition(rows, dim=1, cluster_axis=ax))
+    return _WIDTH_BIAS[id(bias)][1]
 
 
 def all_gather(y, device, dim=-1, axis=_CURRENT):
