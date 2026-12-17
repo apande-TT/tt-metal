@@ -65,7 +65,7 @@ from models.demos.qwen_image_edit.tt.limb_split import (
 )
 from models.demos.qwen_image_edit.tt.ln_rows import fused_ln_modulate
 from models.demos.qwen_image_edit.tt.rms_rows import fused_rms_norm
-from models.demos.qwen_image_edit.tt.rope_rows import fused_rope, fused_rope_split
+from models.demos.qwen_image_edit.tt.rope_rows import fused_rms_rope, fused_rms_rope_split, fused_rope, fused_rope_split
 from models.demos.qwen_image_edit.tt.softmax_rows import fused_softmax_rows
 from models.demos.qwen_image_edit.tt.text_encoder import TtQwenTextEncoder
 from models.demos.qwen_image_edit.tt.tracker import InvocationTracker
@@ -611,6 +611,10 @@ class QwenImageEditTT:
         _tr_attention.ROPE_SPLIT_FN = fused_rope_split
         _tr_precise.PRESPLIT_ANY_MEM = True
         _tr_attention.RMS_FN = _qk_rms  # and the q / k RMSNorm as the two rms_rows C++ programs
+        # structural: the joint q / k's norm applied inside the RoPE + limb split program (no normalised float32 q / k)
+        _tr_attention.RMS_ROPE_SPLIT_FN = fused_rms_rope_split
+        # and each stream's own q / k norm + RoPE (1024 x 1024: no joint heads) as one program, float32 out
+        _tr_attention.RMS_ROPE_FN = fused_rms_rope
         _rms_rows.RS_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG  # with its row scale in L1 between them
         _tr_attention.NLP_SPLIT = True  # the joint q/k/v heads split by one nlp_create_qkv_heads tile copy
         # and q / k / v each written head-major straight from the two streams' projections by one C++ copy program
