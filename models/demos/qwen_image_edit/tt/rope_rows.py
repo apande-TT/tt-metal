@@ -293,24 +293,24 @@ def fused_rms_rope(x, w, eps, cos, sin, mem=None, split=False):
                 for _ in range(2)]
     else:
         outs = [ttnn.allocate_tensor_on_device(ttnn.Shape([B, H, S, D]), ttnn.float32, ttnn.TILE_LAYOUT, device, mem)]
-    n_rows = B * H * St
-    reader_ct = [Dt, St, int(row_w)]
+    n_units = B * St  # one table row of all H heads per unit (the w / cos / sin tiles read once for the heads)
+    reader_ct = [Dt, St, int(row_w), H]
     for t in (x, w, cos, sin):
         reader_ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     grid = device.compute_with_storage_grid_size()
     all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
-    _, cores, group1, group2, per1, per2 = ttnn.split_work_to_cores(all_cores, n_rows)
+    _, cores, group1, group2, per1, per2 = ttnn.split_work_to_cores(all_cores, n_units)
     cbs = [
         ttnn.CBDescriptor(
             total_size=pages * pg,
             core_ranges=cores,
             format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=pg)],
         )
-        # a row of x, the row scale, a column pair's six table tiles and a row of each limb, double-buffered
-        for i, pages, dt, pg in ((0, 2 * Dt, ttnn.float32, 4096), (1, 2, ttnn.float32, 4096),
+        # a unit's H rows of x, their H row scales, a column pair's six table tiles and a unit of each output
+        for i, pages, dt, pg in ((0, 2 * H * Dt, ttnn.float32, 4096), (1, H, ttnn.float32, 4096),
                                  (2, 12, ttnn.float32, 4096),
-                                 *(((16, 2 * Dt, ttnn.bfloat16, 2048), (17, 2 * Dt, ttnn.bfloat16, 2048)) if split
-                                   else ((16, 2 * Dt, ttnn.float32, 4096),)))
+                                 *(((16, 2 * H * Dt, ttnn.bfloat16, 2048), (17, 2 * H * Dt, ttnn.bfloat16, 2048))
+                                   if split else ((16, 2 * H * Dt, ttnn.float32, 4096),)))
     ]
     rd_rt, wr_rt, cp_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     addrs = [x.buffer_address(), w.buffer_address(), cos.buffer_address(), sin.buffer_address()]
@@ -320,10 +320,7 @@ def fused_rms_rope(x, w, eps, cos, sin, mem=None, split=False):
             for cx in range(r.start.x, r.end.x + 1):
                 for cy in range(r.start.y, r.end.y + 1):
                     rd_rt[cx][cy] = addrs + [per, start]
-                    if split:
-                        wr_rt[cx][cy] = [outs[0].buffer_address(), outs[1].buffer_address(), per * Dt, start * Dt, 0]
-                    else:
-                        wr_rt[cx][cy] = [outs[0].buffer_address(), per * Dt, start * Dt]
+                    wr_rt[cx][cy] = [outs[0].buffer_address(), outs[-1].buffer_address(), per, start]
                     cp_rt[cx][cy] = [per]
                     start += per
     cfg = ttnn.ComputeConfigDescriptor()
@@ -336,13 +333,10 @@ def fused_rms_rope(x, w, eps, cos, sin, mem=None, split=False):
     modes[1] = ttnn.UnpackToDestMode.UnpackToDestFp32
     modes[2] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
-    if split:
-        writer, writer_ct = os.path.join(_KERNELS, "writer_two_outputs.cpp"), []
-        for t in outs:
-            writer_ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    else:
-        writer = os.path.join(_TT_METAL, _WRITER)
-        writer_ct = [16] + list(ttnn.TensorAccessorArgs(outs[0]).get_compile_time_args())
+    writer = os.path.join(_KERNELS, "writer_rms_rope.cpp")
+    writer_ct = [Dt, St, H, int(split)]
+    for t in (outs[0], outs[-1]):
+        writer_ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=os.path.join(_KERNELS, "reader_rms_rope.cpp"),
@@ -364,7 +358,7 @@ def fused_rms_rope(x, w, eps, cos, sin, mem=None, split=False):
             kernel_source=os.path.join(_KERNELS, "rms_rope_split_bf16.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[Dt, rms_rows._f32_bits(1.0 / D), rms_rows._f32_bits(eps), int(row_w), int(split)],
+            compile_time_args=[Dt, rms_rows._f32_bits(1.0 / D), rms_rows._f32_bits(eps), int(row_w), int(split), H],
             runtime_args=cp_rt,
             config=cfg,
         ),
