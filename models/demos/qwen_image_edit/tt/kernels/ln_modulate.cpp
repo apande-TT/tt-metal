@@ -32,6 +32,7 @@
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/circular_buffer.h"
+#include "ln_mod_sfpu.h"
 
 constexpr uint32_t cb_x = 0;
 constexpr uint32_t cb_mu = 1;
@@ -41,6 +42,10 @@ constexpr uint32_t cb_out = 16;  // y (float32), or with `split` its bf16 hi lim
 constexpr uint32_t cb_lo = 17;   // split: bf16(y - float32(hi))
 constexpr uint32_t cb_tmp = 24;  // split: scratch hi (bf16)
 constexpr uint32_t cb_y = 25;    // split: scratch y (float32)
+
+// onepass (compile-time arg 5): the per-tile subtract / square / add chains as one SFPU body each (ln_mod_sfpu.h)
+// instead of one SFPU pass per op; the apply pass then needs DEST in full-sync mode (8 float32 tiles)
+constexpr bool onepass = get_compile_time_arg_val(5) != 0;
 
 template <bool centered>
 inline void row_mean_of(CircularBuffer& x, uint32_t inv_w_bits) {
@@ -68,6 +73,15 @@ inline void row_mean_of(CircularBuffer& x, uint32_t inv_w_bits) {
         copy_tile(cb_x, wt, 1);
         if (two) {
             copy_tile(cb_x, wt + 1, 2);
+        }
+        if constexpr (onepass) {
+            ln_mod_sfpu_init();
+            if (two) {
+                row_acc_tile<centered, true>();
+            } else {
+                row_acc_tile<centered, false>();
+            }
+            continue;
         }
         if constexpr (centered) {
             sub_binary_tile_init();
@@ -150,6 +164,23 @@ void kernel_main() {
         for (uint32_t wt = c0; wt < c1; wt += 2) {
             ss.wait_front(4);  // (1 + scale, shift) of columns wt and wt + 1
             tile_regs_acquire();
+            if constexpr (onepass) {
+                reconfig_data_format_srca(cb_x);
+                copy_init(cb_x);
+                copy_tile(cb_x, wt, 0);
+                copy_tile(cb_x, wt + 1, 1);
+                unary_bcast_init<ckernel::BroadcastType::COL>(cb_mu);
+                unary_bcast<ckernel::BroadcastType::COL>(cb_mu, 0, 2);
+                unary_bcast_init<ckernel::BroadcastType::COL>(cb_r);
+                unary_bcast<ckernel::BroadcastType::COL>(cb_r, 0, 3);
+                unary_bcast_init<ckernel::BroadcastType::ROW>(cb_ss);
+                unary_bcast<ckernel::BroadcastType::ROW>(cb_ss, 0, 4);
+                unary_bcast<ckernel::BroadcastType::ROW>(cb_ss, 2, 5);
+                unary_bcast<ckernel::BroadcastType::ROW>(cb_ss, 1, 6);
+                unary_bcast<ckernel::BroadcastType::ROW>(cb_ss, 3, 7);
+                ln_mod_sfpu_init();
+                ln_apply_pair_tile();
+            } else {
             reconfig_data_format_srca(cb_x);
             copy_init(cb_x);
             copy_tile(cb_x, wt, 0);
@@ -178,20 +209,22 @@ void kernel_main() {
             add_binary_tile_init();
             add_binary_tile<ckernel::DstRoundingMode::NearestEven>(0, 1, 0);
             add_binary_tile<ckernel::DstRoundingMode::NearestEven>(2, 3, 2);
+            }
             tile_regs_commit();
+            constexpr uint32_t d1 = onepass ? 1 : 2;  // the pair's second output tile in DEST
             out.reserve_back(2);
             if constexpr (split && hi_only) {
                 tile_regs_wait();
                 pack_reconfig_data_format(cb_out);
                 pack_tile(0, cb_out);
-                pack_tile(2, cb_out);
+                pack_tile(d1, cb_out);
                 tile_regs_release();
                 out.push_back(2);
             } else if constexpr (!split) {
                 tile_regs_wait();
                 pack_reconfig_data_format(cb_out);
                 pack_tile(0, cb_out);
-                pack_tile(2, cb_out);
+                pack_tile(d1, cb_out);
                 tile_regs_release();
                 out.push_back(2);
             } else {
@@ -201,12 +234,12 @@ void kernel_main() {
                 tile_regs_wait();
                 pack_reconfig_data_format(cb_out);
                 pack_tile(0, cb_out);
-                pack_tile(2, cb_out);
+                pack_tile(d1, cb_out);
                 pack_tile(0, cb_tmp);
-                pack_tile(2, cb_tmp);
+                pack_tile(d1, cb_tmp);
                 pack_reconfig_data_format(cb_y);
                 pack_tile(0, cb_y);
-                pack_tile(2, cb_y);
+                pack_tile(d1, cb_y);
                 tile_regs_release();
                 out.push_back(2);
                 tmp.push_back(2);

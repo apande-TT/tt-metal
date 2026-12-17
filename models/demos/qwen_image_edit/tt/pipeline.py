@@ -744,6 +744,9 @@ class QwenImageEditTT:
         )
         # the blocks' float32 LayerNorm + modulation as one C++ program (ln_rows: no float32 intermediates)
         _tr_stack.MODULATE_FN = fused_ln_modulate
+        from models.demos.qwen_image_edit.tt import ln_rows as _ln_rows
+
+        _ln_rows.ONEPASS = True  # its subtract / square / add chains and apply pass as single SFPU bodies
         _tr_stack.MODULATE_SPLIT = True  # writing its bf16 limbs (the q/k/v and FF-up inputs) instead of float32
         _tr_stack.TABLE_ROWS = True  # the modulation tables as [B, dim] rows the kernels index (no reshape per table)
         _tr_stack.MOD_GATHER_L1 = True  # with the modulation's gather in L1 while its tables are sliced out

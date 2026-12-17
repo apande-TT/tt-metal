@@ -19,6 +19,9 @@ import ttnn
 # the kernels live next to this module; the stock writer is found under TT_METAL_HOME
 _KERNELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 _TT_METAL = os.environ.get("TT_METAL_HOME", "")
+# the per-tile subtract / square / add chains and the apply pass as single SFPU bodies (kernels/ln_mod_sfpu.h; DEST in
+# full-sync mode for the apply pass's 8 tiles); the same float32 ops on the same operands
+ONEPASS = False
 _WRITER = "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/writer_unary_interleaved_start_id.cpp"
 
 
@@ -130,6 +133,7 @@ def fused_ln_modulate(x, scale1, shift, eps, mem=None, split=False, packed=False
     cfg = ttnn.ComputeConfigDescriptor()
     cfg.math_fidelity = ttnn.MathFidelity.HiFi4
     cfg.fp32_dest_acc_en = True
+    cfg.dst_full_sync_en = ONEPASS
     cfg.math_approx_mode = False
     modes = [ttnn.UnpackToDestMode.Default] * 32
     for i in (0, 1, 2, 3, 25):
@@ -162,7 +166,7 @@ def fused_ln_modulate(x, scale1, shift, eps, mem=None, split=False, packed=False
                 kernel_source=os.path.join(_KERNELS, "ln_modulate.cpp"),
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=cores,
-                compile_time_args=[Wt, _f32_bits(1.0 / W), _f32_bits(eps), 1 if split else 0, int(split and hi_only and not packed)],
+                compile_time_args=[Wt, _f32_bits(1.0 / W), _f32_bits(eps), 1 if split else 0, int(split and hi_only and not packed), int(ONEPASS)],
                 runtime_args=cp_rt,
                 config=cfg,
             ),
