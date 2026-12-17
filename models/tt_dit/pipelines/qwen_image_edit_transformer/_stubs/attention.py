@@ -207,6 +207,29 @@ class TtQwenJointAttention:
         r = ttnn.rsqrt(ttnn.add(ms, self.eps))
         return ttnn.multiply(ttnn.multiply(x, r), w)
 
+    def _rms_rope(self, x, w, freqs):
+        """RMS_ROPE_SPLIT_FN: _rope(_rms(x, w), freqs, limbs=True) as one call (the norm applied inside the RoPE + limb
+        split, no normalised float32 tensor) -> the hi limb registered with its split; None where it does not apply."""
+        if RMS_ROPE_SPLIT_FN is None or freqs is None or not (ROPE_SWAP and _precise.ENABLED and _precise.EXACT_QK):
+            return None
+        mem = ttnn.L1_MEMORY_CONFIG if _precise.EXACT_QK_LIMBS_L1 else ttnn.DRAM_MEMORY_CONFIG
+        parts = RMS_ROPE_SPLIT_FN(x, w, self.eps, *_rope_tables(freqs, self.half, rot=True), mem)
+        if parts is None:
+            return None
+        _precise.register_split(parts[0], tuple(parts))
+        _LIMB_HANDLES.add(id(parts[0]))
+        return parts[0]
+
+    def _norm_rope(self, x, w, freqs):
+        """_rope(_rms(x, w), freqs): as one RMS_ROPE_FN program (the norm, its row scale and the RoPE in DEST, no row
+        scale or normalised float32 tensor) where it takes the shapes and the two steps would run the same C++ kernels
+        (RMS_FN, ROPE_SWAP + ROPE_FN); else the two steps."""
+        if RMS_ROPE_FN is not None and freqs is not None and ROPE_SWAP and ROPE_FN is not None and RMS_FN is not None:
+            out = RMS_ROPE_FN(x, w, self.eps, *_rope_tables(freqs, self.half, rot=True), ttnn.DRAM_MEMORY_CONFIG)
+            if out is not None:
+                return out
+        return self._rope(self._rms(x, w), freqs)
+
     def _rope(self, x, freqs, limbs=False):  # x [B, Hl, S, D] half-split; freqs [S, D] = [cos | sin]
         """limbs: the result is only ever split into its bf16 limbs (by the exact QK^T product): ROPE_SPLIT_FN may
         make the limbs instead, the hi limb then returned with both registered as its split (_precise.register_split).
@@ -580,8 +603,9 @@ class TtQwenJointAttention:
                 q, k, v = self._heads(y), self._heads(y, n), self._heads(y, 2 * n)
             l1n = fj is not None  # the normalised q / k go straight to the rope: they may stay in L1
             # (limbs: q / k are read only by the exact QK^T product's limb split)
-            q = self._rope(self._rms(q, wq, l1_out=l1n), fj, limbs=True)
-            k = self._rope(self._rms(k, wk, l1_out=l1n), fj, limbs=True)
+            qr, kr = self._rms_rope(q, wq, fj), self._rms_rope(k, wk, fj)
+            q = qr if qr is not None else self._rope(self._rms(q, wq, l1_out=l1n), fj, limbs=True)
+            k = kr if kr is not None else self._rope(self._rms(k, wk, l1_out=l1n), fj, limbs=True)
             if vdt != ttnn.float32:
                 v = ttnn.typecast(v, vdt)
             if y is not None:
@@ -591,11 +615,11 @@ class TtQwenJointAttention:
             n = self.local_heads * self.head_dim
             yi = self._proj(hs, self.img_qkv, parts=hp)
             yt = self._proj(ehs, self.txt_qkv, parts=ep)
-            qi = self._rope(self._rms(self._heads(yi), self.nw_img_q), img_f)
-            ki = self._rope(self._rms(self._heads(yi, n), self.nw_img_k), img_f)
+            qi = self._norm_rope(self._heads(yi), self.nw_img_q, img_f)
+            ki = self._norm_rope(self._heads(yi, n), self.nw_img_k, img_f)
             vi = self._heads(yi, 2 * n)
-            qt = self._rope(self._rms(self._heads(yt), self.nw_txt_q), txt_f)
-            kt = self._rope(self._rms(self._heads(yt, n), self.nw_txt_k), txt_f)
+            qt = self._norm_rope(self._heads(yt), self.nw_txt_q, txt_f)
+            kt = self._norm_rope(self._heads(yt, n), self.nw_txt_k, txt_f)
             vt = self._heads(yt, 2 * n)
             if vdt != ttnn.float32:
                 vi, vt = ttnn.typecast(vi, vdt), ttnn.typecast(vt, vdt)
@@ -756,6 +780,12 @@ ROPE_SWAP = False
 # fn(x, w, eps, mem) -> the q / k RMSNorm (x * rsqrt(mean(x * x, -1) + eps)) * w in one call (w [1, 1, 1, D] or a
 # per-row [1, 1, S, D] table), or None where it does not take the shapes (None: the stock chain)
 RMS_FN = None
+# JOINT_HEADS: fn(x, w, eps, cos, sin, mem) -> the (hi, lo) bf16 limbs of the rotate_half RoPE of RMSNorm(x) * w (w a
+# per-row table), or None where it does not apply (then RMS_FN + ROPE_SPLIT_FN as two steps)
+RMS_ROPE_SPLIT_FN = None
+# fn(x, w, eps, cos, sin, mem) -> the float32 rotate_half RoPE of RMSNorm(x) * w (w a [1, D] row or a per-row table)
+# in one program, or None where it does not apply (the streams' own heads: then RMS_FN + ROPE_FN)
+RMS_ROPE_FN = None
 # with ROPE_SWAP: fn(x, [cos | cos], [sin | sin], mem) -> x * [cos | cos] + rotate_half(x) * [sin | sin] in one pass
 # (e.g. rope_rows.fused_rope: -x2 * sin is x2 * -sin exactly), or None where it does not take the shapes
 ROPE_FN = None
