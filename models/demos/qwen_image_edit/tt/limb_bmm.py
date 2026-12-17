@@ -191,14 +191,17 @@ def _mcast_plan(batch, m_t, n_t, grid):
     return None if best is None else best[1]
 
 
-def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True):
+def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None):
     """(ah @ bh + ah @ bl) + al @ bh in float32 [..., M, N] for operands whose K is too long for fused_limb_bmm: one
     C++ program in which every core forms R output rows x all N columns, all three products in one float32 DEST
     accumulator per output tile over the whole K (the sum order of a single accumulator, as fused_limb_bmm's KC
     variant), a's rows streamed from DRAM once in K chunks, and b streamed from DRAM ONCE per group of cores
     sharing a batch item and multicast to all of them (the group's first core sends, loopback), instead of every
     core re-reading all of b. a_lo False: al @ bh is dropped and al never read (ah @ bh + ah @ bl), for an a whose lo
-    limb sits under the products' rounding; b_lo False: ah @ bl dropped too, bl never read or multicast. None when the operands do not fit it."""
+    limb sits under the products' rounding; b_lo False: ah @ bl dropped too, bl never read or multicast. scale: float32
+    [..., M, 1] TILE (a row's factor in column 0 of its tile, e.g. a softmax's deferred 1 / den): the output is
+    y * scale (the float32 SFPU multiply of ttnn.multiply(y, scale), on y as packed) instead of y. None when the
+    operands do not fit it."""
     ts = (ah, al, bh, bl)
     if any(t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() for t in ts):
         return None
@@ -221,7 +224,14 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True):
     if kc == 0:
         return None
     chunk = 2 * kc * n_t
-    if (2 * 2 * R * kc + 2 * 3 * chunk) * 2048 + rpg * R * n_t * 4096 > 900 * 1024:
+    if scale is not None:
+        ss = [int(v) for v in scale.padded_shape]
+        if scale.dtype != ttnn.float32 or scale.layout != ttnn.TILE_LAYOUT or scale.is_sharded():
+            return None
+        if ss[:-1] != a_s[:-1] or ss[-1] != _TILE:
+            return None
+    scale_bytes = 0 if scale is None else (R * n_t + 2 * R) * 4096  # the unscaled round (cb 24), its factors (cb 3)
+    if (2 * 2 * R * kc + 2 * 3 * chunk) * 2048 + rpg * R * n_t * 4096 + scale_bytes > 900 * 1024:
         return None
 
     out_shape = list(ah.shape)[:-1] + [int(bh.shape[-1])]
@@ -255,6 +265,8 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True):
         _cb(2, ttnn.bfloat16, 2048, 3 * chunk),  # the sender's three staging slots
         _cb(16, ttnn.float32, 4096, rpg * R * n_t),
     ]
+    if scale is not None:
+        cbs += [_cb(3, ttnn.float32, 4096, 2 * R), _cb(24, ttnn.float32, 4096, R * n_t)]
     # 0..2: per-slot b credits (receivers -> sender); 3: delivered-chunk count; 4: the sender's count staging
     sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_cores, initial_value=0) for i in range(5)]
     rd_rt, wr_s, wr_o = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -266,7 +278,8 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True):
             for x in range(rect.start.x, rect.end.x + 1):
                 ci = (y - rect.start.y) * gw + (x - rect.start.x)
                 rd_rt[x][y] = [ah.buffer_address(), al.buffer_address(), g * rpg, ci, sender_phys.x, sender_phys.y] + [
-                    1 if a_lo else 0
+                    1 if a_lo else 0,
+                    0 if scale is None else scale.buffer_address(),
                 ]
                 # NOC 1 (the writer's): the multicast runs from the rectangle's far corner to its near one
                 wr = wr_s if ci == 0 else wr_o
@@ -282,6 +295,7 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True):
     sem_ids = [0, 1, 2, 3, 4]
     rd_ct = ct + list(ttnn.TensorAccessorArgs(ah).get_compile_time_args())
     rd_ct += list(ttnn.TensorAccessorArgs(al).get_compile_time_args()) + sem_ids
+    rd_ct += [int(scale is not None)] + list(ttnn.TensorAccessorArgs(ah if scale is None else scale).get_compile_time_args())
     acc_w = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     acc_w += list(ttnn.TensorAccessorArgs(bh).get_compile_time_args())
     acc_w += list(ttnn.TensorAccessorArgs(bl).get_compile_time_args())
@@ -292,6 +306,10 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True):
     cfg.math_approx_mode = False
     cfg.dst_full_sync_en = True
     cfg.unpack_to_dest_mode = [ttnn.UnpackToDestMode.Default] * 32
+    if scale is not None:  # the scale pass's float32 operands unpacked to DEST (as binary_ng's float32 multiply)
+        modes = list(cfg.unpack_to_dest_mode)
+        modes[3] = modes[24] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
 
     def _writer(cores, is_sender, wr_rt):
         return ttnn.KernelDescriptor(
@@ -317,12 +335,13 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True):
             kernel_source=os.path.join(_KERNELS, "limb_bmm_mc.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=all_cores,
-            compile_time_args=[k_t, n_t, R, kc, rpg, 1 if a_lo else 0, 1 if b_lo else 0, int(MCAST_BLOCK)],
+            compile_time_args=[k_t, n_t, R, kc, rpg, 1 if a_lo else 0, 1 if b_lo else 0, int(MCAST_BLOCK), int(scale is not None)],
             runtime_args=ttnn.RuntimeArgs(),
             config=cfg,
         ),
     ]
     if others:
         kernels.insert(2, _writer(other_cores, False, wr_o))
-    ttnn.generic_op(list(ts) + [out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
+    ins = list(ts) + ([] if scale is None else [scale])
+    ttnn.generic_op(ins + [out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
     return out

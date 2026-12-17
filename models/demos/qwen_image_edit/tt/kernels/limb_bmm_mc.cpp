@@ -14,7 +14,11 @@
 
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/bcast.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/fill.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/tile_move_copy.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/reg_api.h"
@@ -33,6 +37,12 @@ void kernel_main() {
     constexpr uint32_t B_LO = get_compile_time_arg_val(6);
     // 1: matmul_block over the round's R x Nt block per K tile (srcA / srcB reuse); 0: one matmul_tiles per tile
     constexpr uint32_t BLOCK = get_compile_time_arg_val(7);
+    // 1: each output row j of a round is multiplied by its float32 factor tile (cb 3, column 0: broadcast over the
+    // row's columns) -- the round packed unscaled to cb 24, then copied back to DEST with the factor beside it and
+    // multiplied with mul_binary_tile, ttnn.multiply(y, scale)'s float32 SFPU multiply on the same operands
+    constexpr uint32_t SCALE = get_compile_time_arg_val(8);
+    constexpr uint32_t cb_scale = 3;
+    constexpr uint32_t cb_raw = 24;
 
     constexpr uint32_t cb_a = 0;
     constexpr uint32_t cb_b = 1;
@@ -44,6 +54,11 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_a, cb_b, cb_out);
 
     for (uint32_t r = 0; r < rounds; ++r) {
+        if constexpr (SCALE) {
+            if (r > 0) {
+                reconfig_data_format(cb_b, cb_a);  // back from the scale pass's float32 operands
+            }
+        }
         tile_regs_acquire();
         fill_tile_init();
         for (uint32_t d = 0; d < R * Nt; ++d) {
@@ -92,12 +107,50 @@ void kernel_main() {
             b.pop_front(2 * KC * Nt);
         }
         tile_regs_commit();
-        out.reserve_back(R * Nt);
-        tile_regs_wait();
-        for (uint32_t d = 0; d < R * Nt; ++d) {
-            pack_tile(d, cb_out);
+        if constexpr (SCALE) {
+            CircularBuffer raw(cb_raw);
+            CircularBuffer sc(cb_scale);
+            raw.reserve_back(R * Nt);
+            tile_regs_wait();
+            for (uint32_t d = 0; d < R * Nt; ++d) {
+                pack_tile(d, cb_raw);
+            }
+            tile_regs_release();
+            raw.push_back(R * Nt);
+            raw.wait_front(R * Nt);
+            sc.wait_front(R);
+            reconfig_data_format(cb_raw, cb_raw);
+            for (uint32_t j = 0; j < R; ++j) {
+                tile_regs_acquire();
+                copy_init(cb_raw);
+                for (uint32_t nt = 0; nt < Nt; ++nt) {
+                    copy_tile(cb_raw, j * Nt + nt, nt);
+                }
+                unary_bcast_init<ckernel::BroadcastType::COL>(cb_scale);
+                unary_bcast<ckernel::BroadcastType::COL>(cb_scale, j, Nt);
+                mul_binary_tile_init();
+                for (uint32_t nt = 0; nt < Nt; ++nt) {
+                    mul_binary_tile(nt, Nt, nt);
+                }
+                tile_regs_commit();
+                out.reserve_back(Nt);
+                tile_regs_wait();
+                for (uint32_t nt = 0; nt < Nt; ++nt) {
+                    pack_tile(nt, cb_out);
+                }
+                tile_regs_release();
+                out.push_back(Nt);
+            }
+            raw.pop_front(R * Nt);
+            sc.pop_front(R);
+        } else {
+            out.reserve_back(R * Nt);
+            tile_regs_wait();
+            for (uint32_t d = 0; d < R * Nt; ++d) {
+                pack_tile(d, cb_out);
+            }
+            tile_regs_release();
+            out.push_back(R * Nt);
         }
-        tile_regs_release();
-        out.push_back(R * Nt);
     }
 }

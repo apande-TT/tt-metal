@@ -24,6 +24,7 @@ void kernel_main() {
     const uint32_t sender_y = get_arg_val<uint32_t>(5);
     // 0: a's lo limb is not read (limb_bmm_mc.cpp A_LO 0: ah @ bh + ah @ bl only; its cb 0 slots are left unread)
     const uint32_t read_al = get_arg_val<uint32_t>(6);
+    const uint32_t scale_addr = get_arg_val<uint32_t>(7);  // has_scale: the rows' float32 factors [.., M, 1]
 
     constexpr uint32_t Mt = get_compile_time_arg_val(0);
     constexpr uint32_t Kt = get_compile_time_arg_val(1);
@@ -40,6 +41,9 @@ void kernel_main() {
     constexpr uint32_t credit1_id = get_compile_time_arg_val(sem_base + 1);
     constexpr uint32_t credit2_id = get_compile_time_arg_val(sem_base + 2);
     constexpr uint32_t receiver_sem_id = get_compile_time_arg_val(sem_base + 3);
+    // the output rows' scale tiles (limb_bmm_mc.cpp SCALE), R per round into cb 3
+    constexpr bool has_scale = get_compile_time_arg_val(sem_base + 5) != 0;
+    constexpr auto sc_args = TensorAccessorArgs<sem_base + 6>();
 
     constexpr uint32_t cb_a = 0;
     constexpr uint32_t cb_b = 1;
@@ -71,6 +75,17 @@ void kernel_main() {
         const uint32_t r = first_round + i;
         const uint32_t bt = r / rpb;
         const uint32_t r0 = ((r % rpb) * C + core_index) * R;
+        if constexpr (has_scale) {
+            const auto sc = TensorAccessor(sc_args, scale_addr);
+            DataflowBuffer ds(3);
+            const uint32_t spage = get_local_cb_interface(3).fifo_page_size;
+            ds.reserve_back(R);
+            for (uint32_t j = 0; j < R; ++j) {
+                noc.async_read(sc, ds, spage, {.page_id = bt * Mt + r0 + j}, {.offset_bytes = j * spage});
+            }
+            noc.async_read_barrier();
+            ds.push_back(R);
+        }
         for (uint32_t c = 0; c < cpr; ++c) {
             const uint32_t k0 = c * KC;
             da.reserve_back(2 * R * KC);

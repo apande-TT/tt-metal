@@ -287,6 +287,10 @@ def _qk_softmax(q, k, mask_add, split_mem):
             kh = ttnn.typecast(k, ttnn.bfloat16, **kw)
         res = _softmax_rows.fused_qk_softmax_rows(qh, kh, mask_add, split_mem)
         ttnn.deallocate(qh)
+        if res is not None and PV_SCALE_FUSED and res[2] is not None:
+            p, parts, r = res
+            _PV_SCALE[id(parts[0])] = r  # the P @ V scales its rows (the caller's separate multiply skipped)
+            res = (p, parts, None)
         if not QK_HI_CAST_SHARE:
             ttnn.deallocate(kh)
         if res is not None:
@@ -428,6 +432,10 @@ MCAST_LIMB_BMM_A_LO = False
 MCAST_LIMB_BMM_B_LO = False
 # the hi-only (row-blocked) P @ V writes its float32 output to L1 while it is at most this many bytes (0: DRAM)
 PV_OUT_L1_BYTES = 8 * 1024 * 1024
+# the deferred softmax normalisation (QK_DEFER_NORM's 1 / den) applied inside the hi-only multicast P @ V (its output
+# rows scaled before they are written, to DRAM) instead of a separate ttnn.multiply of the P @ V output
+PV_SCALE_FUSED = False
+_PV_SCALE = {}  # id(P's hi limb) -> its rows' 1 / den, from _qk_softmax to _limb_matmul
 
 
 def _limb_matmul(ah, al, bh, bl):
@@ -436,6 +444,13 @@ def _limb_matmul(ah, al, bh, bl):
         if (al is ah and MCAST_LIMB_BMM_A_LO) or (bl is bh and MCAST_LIMB_BMM_B_LO):
             raise RuntimeError("hi-only limbs reached a P @ V configured to read the lo limb")
         mem = ttnn.DRAM_MEMORY_CONFIG
+        scale = _PV_SCALE.pop(id(ah), None)
+        if scale is not None:
+            y = fused_limb_bmm_mcast(ah, al, bh, bl, mem, MCAST_LIMB_BMM_A_LO, MCAST_LIMB_BMM_B_LO, scale=scale)
+            if y is None:
+                raise RuntimeError("a fused-scale P @ V the multicast kernel declined")
+            ttnn.deallocate(scale)
+            return y
         if PV_OUT_L1_BYTES:  # its float32 output in L1 while it fits (the deferred 1 / den scale reads it there)
             out_bytes = 4 * math.prod([int(d) for d in ah.padded_shape][:-1]) * int(bh.padded_shape[-1])
             mem = ttnn.L1_MEMORY_CONFIG if out_bytes <= PV_OUT_L1_BYTES else mem
@@ -643,6 +658,8 @@ class QwenImageEditTT:
             _softmax_rows.QK_MIN_GROUP = 6  # k slice + row cache over 6 cores per row (the 4608-row blocks)
             _softmax_rows.QK_EXP_21F = True  # its exponentials as exp_21f (~3 float32 ulp)
             _softmax_rows.QK_DEFER_NORM = True  # P @ V of the unnormalised e, its output scaled by 1 / den
+            global PV_SCALE_FUSED
+            PV_SCALE_FUSED = True  # that scaling inside the P @ V kernel, not a separate multiply
             _softmax_rows.QK_XCACHE = True  # x = s + mask cached once (no second mask add, a lighter max pass)
             _softmax_rows.QK_ESUM = True  # one float32 partial sum cached per exp group (not each e)
             _softmax_rows.QK_SUM_LAG = True  # a row's sum exchange finished after the next row's s (latency hidden)

@@ -9,8 +9,8 @@
   "device_section_bytes": {
     "stacks": 6864302464,
     "denoise": 4328550408,
-    "blocks": 4305285120,
     "stack": 4305285120,
+    "blocks": 4305285120,
     "text_encode": 1652499968,
     "mlp": 1643573248,
     "img_ff": 1133568000,
