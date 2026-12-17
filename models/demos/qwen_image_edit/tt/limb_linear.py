@@ -31,6 +31,9 @@ PAD_UNITS = False
 # weight sender cores per column group (each multicasts every SENDERS-th chunk from its own core, so the weight
 # stream's DRAM reads and multicasts run on SENDERS cores in parallel); 1 where a group is one grid column wide
 SENDERS = 1
+# hi_only without a bias: only the hi product lives in DEST, so an output block takes all the DEST tiles (twice
+# the columns: half the DEST sync / pack rounds and weight chunk handshakes; each output tile's products unchanged)
+HI_ONLY_WIDE = False
 
 
 def _largest_divisor(n, cap):
@@ -114,7 +117,8 @@ def fused_limb_linear(
             key=lambda g: (g * _rect_rows(cols // g) * (cols // g), (n_t // g) % full == 0, g),
         )
     gw, n_g = cols // groups, n_t // groups  # grid columns and output column tiles per group
-    nb = _largest_divisor(n_g, dest_tiles // (2 * mb))  # hi and lo accumulate in their own DEST tiles
+    wide = HI_ONLY_WIDE and hi_only and bias_rows is None
+    nb = _largest_divisor(n_g, dest_tiles // ((1 if wide else 2) * mb))  # hi and lo accumulate in their own DEST tiles
     kc = _largest_divisor(k_t, max(1, chunk_tiles // nb))  # chunk_tiles x 2 KB weight chunks (3 slots in cb 1)
     rect_rows = _rect_rows(gw)
     if rect_rows == 0:

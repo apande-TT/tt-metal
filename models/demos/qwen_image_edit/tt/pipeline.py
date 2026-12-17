@@ -706,6 +706,7 @@ class QwenImageEditTT:
         from models.demos.qwen_image_edit.tt import limb_linear as _limb_linear
 
         _limb_linear.PAD_UNITS = True  # every compute grid row, the last round's surplus cores on padding units
+        _limb_linear.HI_ONLY_WIDE = True  # hi-only, no-bias calls: 8-column output blocks (all DEST tiles to hi)
         _tr_precise.LIMB_LINEAR_FN = lambda hi, lo, w: fused_limb_linear(
             hi, lo, w, ttnn.DRAM_MEMORY_CONFIG, wide_groups=False, chunk_tiles=128, full_dest=True, senders=2
         )
