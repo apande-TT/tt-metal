@@ -664,8 +664,10 @@ class TtQwenJointAttention:
             if MERGE_SPLIT_FN is not None and _precise.ENABLED:
                 # each stream's out projection limbs split straight from the head-major output's rows (no merge, no
                 # row slices); None (nothing run) where the shapes do not fit
-                pi = MERGE_SPLIT_FN(oh, rows=(L, int(oh.shape[2])))
-                pt = MERGE_SPLIT_FN(oh, rows=(0, L)) if need_txt and pi is not None else None
+                # MERGE_SPLIT_HI_ONLY: a stream whose out projection drops the lo limb gets only its hi limb made
+                hk = lambda on: {"hi_only": True} if MERGE_SPLIT_HI_ONLY and on else {}
+                pi = MERGE_SPLIT_FN(oh, rows=(L, int(oh.shape[2])), **hk(IMG_OUT_HI_ONLY))
+                pt = MERGE_SPLIT_FN(oh, rows=(0, L), **hk(TXT_OUT_HI_ONLY)) if need_txt and pi is not None else None
                 if pi is not None and need_txt and pt is None:
                     for t in pi:
                         ttnn.deallocate(t)
@@ -774,6 +776,8 @@ SPLIT_L1 = False
 # attention output o [B, Hl, S, D] (e.g. limb_split.fused_split_merge_heads), or None where it does not apply; each
 # stream's out projection then takes them (no merge, no row slices, no split; None: merge + slices + the split)
 MERGE_SPLIT_FN = None
+# MERGE_SPLIT_FN takes hi_only=True: (hi, hi) with no lo made, for the IMG_ / TXT_OUT_HI_ONLY out projections
+MERGE_SPLIT_HI_ONLY = False
 # RoPE as x * [cos | cos] + [x2 | x1] * [-sin | sin] on tables built once per rotary tensor (bit-identical: a - b is
 # a + (-b), and the second half's sum is the same two products in the other order)
 ROPE_SWAP = False
