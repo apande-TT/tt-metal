@@ -599,6 +599,7 @@ class QwenImageEditTT:
         _tr_attention.SPLIT_L1 = True  # and the merged rows in L1 until the two streams' rows are sliced out
         # each stream's out projection limbs split straight from the head-major attention output's rows instead
         _tr_attention.MERGE_SPLIT_FN = fused_split_merge_heads
+        _tr_attention.MERGE_SPLIT_HI_ONLY = True  # structural: only the hi limb for the hi-only out projections
         # the image and text queries as one joint query block: one exact QK^T / softmax / P @ V per attention
         _tr_attention.JOINT_QUERIES = True
         # with the two streams' fused q/k/v outputs joined as [txt; img] rows first: one head split, norm and rope

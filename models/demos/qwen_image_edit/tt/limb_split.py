@@ -24,7 +24,7 @@ def fused_split_bf16(x, mem=None):
     return _split(x, "split_bf16.cpp", gelu=False, out_mem=mem)
 
 
-def fused_split_merge_heads(o, mem=None, rows=None):
+def fused_split_merge_heads(o, mem=None, rows=None, hi_only=False):
     """The bf16 limbs (hi, lo) of the merged heads [B, 1, S, H * D] of a head-major float32 [B, H, S, D] attention
     output, read straight from it (kernels/reader_merge_heads.cpp) -- the same limbs as split_bf16 of the per-head
     slices + concat, without running them. rows=(r0, r1): only rows [r0, r1) ([B, 1, r1 - r0, H * D]; the slice of
@@ -37,7 +37,7 @@ def fused_split_merge_heads(o, mem=None, rows=None):
     r0, r1 = (0, S) if rows is None else (int(rows[0]), int(rows[1]))
     if r0 % 32 or r1 % 32 or not 0 <= r0 < r1 <= S:
         return None
-    return _split(o, "split_bf16.cpp", gelu=False, out_mem=mem, heads=H, rows=(r0, r1))
+    return _split(o, "split_bf16.cpp", gelu=False, out_mem=mem, heads=H, rows=(r0, r1), hi_only=hi_only)
 
 
 def fused_gelu_split_bf16(x):
@@ -139,7 +139,10 @@ def zero_lo(hi):
     return lo
 
 
-def _split(x, compute_kernel, gelu, out_mem=None, heads=None, rows=None):
+def _split(x, compute_kernel, gelu, out_mem=None, heads=None, rows=None, hi_only=False):
+    """hi_only (split_bf16.cpp): the hi limb only, returned as (hi, hi) -- no lo made, written or allocated; for a
+    caller that replaces lo with a known zero (the hi-only out projections)."""
+    hi_only = hi_only and compute_kernel == "split_bf16.cpp"
     device = x.device()
     mem = x.memory_config()
     if mem.buffer_type == ttnn.BufferType.L1:  # an L1 input still gets its limbs in DRAM (L1 limbs clash with matmuls)
@@ -151,7 +154,7 @@ def _split(x, compute_kernel, gelu, out_mem=None, heads=None, rows=None):
         r0, r1 = rows
         shape = ttnn.Shape([B, 1, r1 - r0, H * D])
     hi = ttnn.allocate_tensor_on_device(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mem)
-    lo = ttnn.allocate_tensor_on_device(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mem)
+    lo = hi if hi_only else ttnn.allocate_tensor_on_device(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mem)
     vol = 1
     for d in hi.padded_shape:  # output tiles (the merged-heads row range may cover only part of x)
         vol *= int(d)
@@ -177,7 +180,7 @@ def _split(x, compute_kernel, gelu, out_mem=None, heads=None, rows=None):
             for cx in range(r.start.x, r.end.x + 1):
                 for cy in range(r.start.y, r.end.y + 1):
                     rd_rt[cx][cy] = [x.buffer_address(), per, start]
-                    wr_rt[cx][cy] = [hi.buffer_address(), lo.buffer_address(), per, start, 0]
+                    wr_rt[cx][cy] = [hi.buffer_address(), lo.buffer_address(), per, start, 0xFFFFFFFE if hi_only else 0]
                     cp_rt[cx][cy] = [per]
                     start += per
     cfg = ttnn.ComputeConfigDescriptor()
@@ -220,10 +223,10 @@ def _split(x, compute_kernel, gelu, out_mem=None, heads=None, rows=None):
             kernel_source=os.path.join(_KERNELS, compute_kernel),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[],
+            compile_time_args=[int(hi_only)] if compute_kernel == "split_bf16.cpp" else [],
             runtime_args=cp_rt,
             config=cfg,
         ),
     ]
-    ttnn.generic_op([x, hi, lo], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    ttnn.generic_op([x, hi] if hi_only else [x, hi, lo], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return hi, lo

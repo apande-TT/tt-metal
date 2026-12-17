@@ -26,6 +26,8 @@
 
 void kernel_main() {
     const uint32_t num_tiles = get_arg_val<uint32_t>(0);
+    // hi_only: only the hi limb (cb 16); no lo is made or pushed (the writer skips it: a caller dropping lo)
+    constexpr bool hi_only = get_compile_time_arg_val(0) != 0;
 
     constexpr uint32_t cb_x = 0;
     constexpr uint32_t cb_hi = 16;
@@ -36,6 +38,22 @@ void kernel_main() {
 
     compute_kernel_hw_startup(cb_x, cb_hi);
 
+    if constexpr (hi_only) {  // the packer's float32 -> bf16 narrowing is hi (what round_bf16_packer reproduces)
+        copy_init(cb_x);
+        for (uint32_t t = 0; t < num_tiles; ++t) {
+            x.wait_front(1);
+            hi.reserve_back(1);
+            tile_regs_acquire();
+            copy_tile(cb_x, 0, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_hi);
+            tile_regs_release();
+            hi.push_back(1);
+            x.pop_front(1);
+        }
+        return;
+    }
     for (uint32_t t = 0; t < num_tiles; ++t) {
         x.wait_front(1);
         hi.reserve_back(1);
