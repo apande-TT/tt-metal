@@ -34,6 +34,8 @@ SENDERS = 1
 # hi_only without a bias: only the hi product lives in DEST, so an output block takes all the DEST tiles (twice
 # the columns: half the DEST sync / pack rounds and weight chunk handshakes; each output tile's products unchanged)
 HI_ONLY_WIDE = False
+# hi_only: the product as one matmul_block per K tile over the output block (srcA / srcB reuse; kernels/limb_linear.cpp)
+HI_ONLY_BLOCK = False
 
 
 def _largest_divisor(n, cap):
@@ -266,7 +268,7 @@ def fused_limb_linear(
             kernel_source=os.path.join(_KERNELS, "limb_linear.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=compute_cores,
-            compile_time_args=[k_t, n_g, mb, nb, kc, units, int(bias_rows is not None), int(hi_only), int(gelu_out)],
+            compile_time_args=[k_t, n_g, mb, nb, kc, units, int(bias_rows is not None), int(hi_only), int(gelu_out), int(HI_ONLY_BLOCK)],
             runtime_args=ttnn.RuntimeArgs(),
             config=cfg,
         ),

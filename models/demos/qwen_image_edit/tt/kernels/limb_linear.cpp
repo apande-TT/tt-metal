@@ -36,6 +36,9 @@ void kernel_main() {
     // gelu_out: gelu_tanh of the (biased) float32 sum in DEST, packed to a bf16 cb 16 (the packer's narrowing: the
     // hi limb kernels/gelu_hi_bf16.cpp makes of the float32 output)
     constexpr bool gelu_out = get_compile_time_arg_val(8) != 0;
+    // hi_only: one matmul_block per K tile over the mb x nb output block (srcA / srcB reuse) instead of one
+    // matmul_tiles per output tile; every DEST tile still takes its products K tile by K tile in the same order
+    constexpr bool block = hi_only && get_compile_time_arg_val(9) != 0;
 
     constexpr uint32_t cb_a = 0;
     constexpr uint32_t cb_w = 1;
@@ -51,12 +54,20 @@ void kernel_main() {
     for (uint32_t u = 0; u < units; ++u) {
         a.wait_front(2 * mb * Kt);
         for (uint32_t nblk = 0; nblk < Nt / nb; ++nblk) {
-            matmul_init(cb_a, cb_w, 0);
+            if constexpr (block) {
+                matmul_block_init(cb_a, cb_w, 0, nb, mb, Kt);
+            } else {
+                matmul_init(cb_a, cb_w, 0);
+            }
             tile_regs_acquire();
             for (uint32_t kch = 0; kch < Kt / kc; ++kch) {
                 w.wait_front(kc * nb);
                 for (uint32_t kk = 0; kk < kc; ++kk) {
                     const uint32_t kt = kch * kc + kk;
+                    if constexpr (block) {
+                        matmul_block(cb_a, cb_w, kt, kk * nb, 0, false, nb, mb, Kt);
+                        continue;
+                    }
                     for (uint32_t r = 0; r < mb; ++r) {
                         for (uint32_t c = 0; c < nb; ++c) {
                             matmul_tiles(cb_a, cb_w, r * Kt + kt, kk * nb + c, r * nb + c);
