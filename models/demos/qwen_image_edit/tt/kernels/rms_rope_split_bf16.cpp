@@ -37,7 +37,7 @@
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/circular_buffer.h"
-#include "round_bf16_packer.h"
+#include "rms_rope_sfpu.h"
 
 void kernel_main() {
     const uint32_t num_rows = get_arg_val<uint32_t>(0);
@@ -111,13 +111,10 @@ void kernel_main() {
             unary_bcast_init<ckernel::BroadcastType::COL>(cb_rs);
             unary_bcast<ckernel::BroadcastType::COL>(cb_rs, 0, 0);
             reconfig_data_format_srca(cb_x);
-            // xn_c in DEST 1, xn_c' in DEST 2
+            // x_c 1, x_c' 2, their weight tiles 3 / 4 -> xn_c 1, xn_c' 2 (one SFPU pass: rms_rope_sfpu.h)
             copy_init(cb_x);
             copy_tile(cb_x, j, 1);
             copy_tile(cb_x, j + half, 2);
-            mul_binary_tile_init();
-            mul_binary_tile(1, 0, 1);
-            mul_binary_tile(2, 0, 2);
             if constexpr (row_w) {  // rms_apply's row broadcast of a [1, D] weight
                 reconfig_data_format_srca(cb_tab);
                 unary_bcast_init<ckernel::BroadcastType::ROW>(cb_tab);
@@ -128,56 +125,30 @@ void kernel_main() {
                 copy_tile(cb_tab, 0, 3);
                 copy_tile(cb_tab, 1, 4);
             }
-            mul_binary_tile_init();
-            mul_binary_tile(1, 3, 1);
-            mul_binary_tile(2, 4, 2);
-            // the tables: cos_c 3, sin_c 4, cos_c' 5, sin_c' 6
+            rms_rope_sfpu_init();
+            rms_norm_pair_tile();
+            // the tables: cos_c 3, sin_c 4, cos_c' 5, sin_c' 6 -> the RoPE (and limbs) in one SFPU pass
+            reconfig_data_format_srca(cb_tab);
             copy_init(cb_tab);
             copy_tile(cb_tab, 2, 3);
             copy_tile(cb_tab, 3, 4);
             copy_tile(cb_tab, 4, 5);
             copy_tile(cb_tab, 5, 6);
-            // y_c' = xn_c' * cos_c' + xn_c * sin_c' (5), before xn_c' is negated in place for y_c
-            mul_binary_tile_init();
-            mul_binary_tile(2, 5, 5);
-            mul_binary_tile(1, 6, 6);
-            add_binary_tile_init();
-            add_binary_tile<ckernel::DstRoundingMode::NearestEven>(5, 6, 5);
-            // y_c = xn_c * cos_c + (-xn_c') * sin_c (3)
-            negative_tile_init();
-            negative_tile(2);
-            mul_binary_tile_init();
-            mul_binary_tile(1, 3, 3);
-            mul_binary_tile(2, 4, 4);
-            add_binary_tile_init();
-            add_binary_tile<ckernel::DstRoundingMode::NearestEven>(3, 4, 3);
-            if constexpr (!split) {  // the float32 RoPE output: y_c 3, y_c' 5
-                tile_regs_commit();
-                tile_regs_wait();
-                pack_tile<true>(3, cb_hi, j);
-                pack_tile<true>(5, cb_hi, j + half);
-                tile_regs_release();
-                tab.pop_front(6);
-                continue;
-            }
-            // the limbs: hi_c 4, lo_c 3; hi_c' 6, lo_c' 5
-            copy_dest_values_init();
-            copy_dest_values<DataFormat::Float32>(3, 4);
-            copy_dest_values<DataFormat::Float32>(5, 6);
-            round_bf16_packer_tile_init();
-            round_bf16_packer_tile(4);
-            round_bf16_packer_tile(6);
-            sub_binary_tile_init();
-            sub_binary_tile<ckernel::DstRoundingMode::NearestEven>(3, 4, 3);
-            sub_binary_tile<ckernel::DstRoundingMode::NearestEven>(5, 6, 5);
+            rms_rope_sfpu_init();
+            rope_pair_tile<split>();
             tile_regs_commit();
             tile_regs_wait();
-            pack_reconfig_data_format(cb_hi);
-            pack_tile<true>(4, cb_hi, j);
-            pack_tile<true>(6, cb_hi, j + half);
-            pack_reconfig_data_format(cb_lo);
-            pack_tile<true>(3, cb_lo, j);
-            pack_tile<true>(5, cb_lo, j + half);
+            if constexpr (split) {  // hi_c 3, lo_c 4, hi_c' 5, lo_c' 6
+                pack_reconfig_data_format(cb_hi);
+                pack_tile<true>(3, cb_hi, j);
+                pack_tile<true>(5, cb_hi, j + half);
+                pack_reconfig_data_format(cb_lo);
+                pack_tile<true>(4, cb_lo, j);
+                pack_tile<true>(6, cb_lo, j + half);
+            } else {  // y_c 3, y_c' 5
+                pack_tile<true>(3, cb_hi, j);
+                pack_tile<true>(5, cb_hi, j + half);
+            }
             tile_regs_release();
             tab.pop_front(6);
         }
