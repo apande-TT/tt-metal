@@ -28,6 +28,9 @@ void kernel_main() {
     constexpr uint32_t sem_sum_id = get_compile_time_arg_val(3);
     constexpr auto e_args = TensorAccessorArgs<4>();
     constexpr auto r_args = TensorAccessorArgs<e_args.next_compile_time_args_offset()>();
+    // cb 16's page count: e tiles go out up to 3 per flush, a batch never crossing the fifo's wrap (the writer
+    // tracks its own read index; 1: one tile per flush)
+    constexpr uint32_t e_pages = get_compile_time_arg_val(r_args.next_compile_time_args_offset());
     constexpr uint32_t cb_e = 16;
     constexpr uint32_t cb_r = 17;
     constexpr uint32_t cb_part = 7;
@@ -74,16 +77,32 @@ void kernel_main() {
     Noc noc;
     DataflowBuffer de(cb_e);
     DataflowBuffer dr(cb_r);
+    uint32_t e_idx = 0;  // cb 16 read index (pages), for the batches' wrap
     for (uint32_t k = 0; k < num_rows; ++k) {
         const uint32_t r = start_row + k;
         if constexpr (group > 1) {
             swap(cb_gmax, gmax_base, sem_max, k);
         }
-        for (uint32_t wt = w0; wt < w1; ++wt) {
-            de.wait_front(1);
-            noc.async_write(de, e, epage, {}, {.page_id = r * Wt + wt});
-            noc.async_writes_flushed();
-            de.pop_front(1);
+        if constexpr (e_pages > 2) {
+            for (uint32_t wt = w0; wt < w1;) {
+                uint32_t n = w1 - wt < 3 ? w1 - wt : 3;
+                n = n < e_pages - e_idx ? n : e_pages - e_idx;
+                de.wait_front(n);
+                for (uint32_t j = 0; j < n; ++j) {
+                    noc.async_write(de, e, epage, {.offset_bytes = j * epage}, {.page_id = r * Wt + wt + j});
+                }
+                noc.async_writes_flushed();
+                de.pop_front(n);
+                e_idx = (e_idx + n) % e_pages;
+                wt += n;
+            }
+        } else {
+            for (uint32_t wt = w0; wt < w1; ++wt) {
+                de.wait_front(1);
+                noc.async_write(de, e, epage, {}, {.page_id = r * Wt + wt});
+                noc.async_writes_flushed();
+                de.pop_front(1);
+            }
         }
         if constexpr (group > 1) {
             swap(cb_gsum, gsum_base, sem_sum, k);

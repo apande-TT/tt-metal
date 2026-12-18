@@ -100,6 +100,8 @@ QK_EXP_21F = False
 # deferred normalisation: it writes bf16(e) (not e / den) and the rows' 1 / den as an [N, H, Sq, 1] float32 tensor r,
 # and the caller scales its P @ V output by r (False: it writes the bf16 hi limb of p = e / den)
 QK_DEFER_NORM = False
+# the deferred writer's cb 16 (bf16 e) pages: > 2 lets it write e up to 3 tiles per flush (2: one tile per flush)
+QK_OUT_PAGES = 2
 # its row cache holds x = s + mask (padding -inf), made once with s: one mask add per tile, not two, and a max pass with
 # no per-tile mask / padding work (False: s cached, the mask added in both passes)
 QK_XCACHE = False
@@ -179,7 +181,7 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
             fp += [(7, 2), (8, group), (9, group)]
         if QK_DEFER_NORM:
             fp.append((17, 2))  # the rows' 1 / den tiles for the writer
-        bf = [(11, 2 * Kt), (12, span * Kt), (16, 2)]
+        bf = [(11, 2 * Kt), (12, span * Kt), (16, QK_OUT_PAGES)]
         if (
             span * page <= STREAM_ROW_CACHE_BYTES
             and sum(n for _, n in fp) * page + sum(n for _, n in bf) * bpage <= QK_CB_L1_BYTES
@@ -281,7 +283,8 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
             core_ranges=cores,
             compile_time_args=[Wt, group, 0, 1]
             + list(ttnn.TensorAccessorArgs(hi).get_compile_time_args())
-            + list(ttnn.TensorAccessorArgs(rt).get_compile_time_args()),
+            + list(ttnn.TensorAccessorArgs(rt).get_compile_time_args())
+            + [QK_OUT_PAGES],
             runtime_args=wr_rt,
             config=ttnn.WriterConfigDescriptor(),
         )
