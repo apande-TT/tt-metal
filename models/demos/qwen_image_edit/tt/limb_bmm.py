@@ -161,6 +161,8 @@ MCAST_CHUNK_TILES = 40
 MCAST_BLOCK = True
 # at most this many rounds per core (the group sender's own outputs wait in cb 16 until its multicasts are done)
 _MCAST_MAX_ROUNDS = 4
+# fused_limb_bmm_mcast's math fidelity (the 1024 attention P @ V: bf16 P x bf16 V)
+MCAST_FIDELITY = ttnn.MathFidelity.HiFi4
 
 
 def _mcast_plan(batch, m_t, n_t, grid):
@@ -301,7 +303,7 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None):
     acc_w += list(ttnn.TensorAccessorArgs(bl).get_compile_time_args())
 
     cfg = ttnn.ComputeConfigDescriptor()
-    cfg.math_fidelity = ttnn.MathFidelity.HiFi4
+    cfg.math_fidelity = MCAST_FIDELITY
     cfg.fp32_dest_acc_en = True
     cfg.math_approx_mode = False
     cfg.dst_full_sync_en = True

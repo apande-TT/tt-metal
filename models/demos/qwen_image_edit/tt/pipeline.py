@@ -663,6 +663,9 @@ class QwenImageEditTT:
             _softmax_rows.QK_MIN_GROUP = 6  # k slice + row cache over 6 cores per row (the 4608-row blocks)
             _softmax_rows.QK_EXP_21F = True  # its exponentials as exp_21f (~3 float32 ulp)
             _softmax_rows.QK_DEFER_NORM = True  # P @ V of the unnormalised e, its output scaled by 1 / den
+            from models.demos.qwen_image_edit.tt import limb_bmm as _limb_bmm
+
+            _limb_bmm.MCAST_FIDELITY = ttnn.MathFidelity.LoFi  # the P @ V at LoFi
             global PV_SCALE_FUSED
             PV_SCALE_FUSED = True  # that scaling inside the P @ V kernel, not a separate multiply
             _softmax_rows.QK_XCACHE = True  # x = s + mask cached once (no second mask add, a lighter max pass)
