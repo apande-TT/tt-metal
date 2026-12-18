@@ -215,6 +215,44 @@ QK_P_L1_ROWS = 1536
 _ROW_GRID = None  # the device's compute grid, for _row_blocks (set at pipeline init)
 
 
+# _row_blocks: of the fewest-block splits whose every size is a multiple of 3 tiles (the fused QK^T's row groups) and
+# that the multicast P @ V can take, those with the least P @ V work per core (rounds x rows) and the fewest b streams,
+# the most even one -- no short tail block (the fused QK^T + softmax runs a short block at about half its rate)
+ROW_BLOCKS_BALANCED = False
+
+
+def _balanced_row_blocks(batch, m, n_t, step, grid):
+    plans = {}
+
+    def plan(t):
+        if t not in plans:
+            plans[t] = _mcast_plan(batch, t, n_t, grid) if t % 3 == 0 else None
+        return plans[t]
+
+    for n in range(-(-m // step), min(m, -(-m // step) + 1) + 1):
+        found = []
+
+        def rec(rem, k, cur):
+            if k == 1:
+                if 0 < rem <= step and (not cur or rem <= cur[-1]) and plan(rem) is not None:
+                    found.append(cur + [rem])
+                return
+            for b in range(min(step, rem - 3 * (k - 1)), 0, -1):
+                if (cur and b > cur[-1]) or plan(b) is None:
+                    continue
+                rec(rem - b, k - 1, cur + [b])
+
+        rec(m, n, [])
+        if found:
+            cost = lambda s: (  # noqa: E731
+                max(plan(t)[0] * plan(t)[4] for t in s),
+                sum(plan(t)[3] for t in s),
+                max(s) - min(s),
+            )
+            return min(found, key=cost)
+    return None
+
+
 def _row_blocks(B, H, Sq, D, step):
     """attention.ROW_BLOCKS_FN: the fewest query row blocks of at most step rows (whole tiles) whose every size the
     hi-only multicast P @ V (limb_bmm._mcast_plan) can take, the largest leading block size first; None when no
@@ -226,6 +264,14 @@ def _row_blocks(B, H, Sq, D, step):
         return None
     m, n_t = Sq // 32, D // 32
     ok = lambda t: _mcast_plan(B * H, t, n_t, grid) is not None  # noqa: E731
+    if ROW_BLOCKS_BALANCED:
+        blocks = _balanced_row_blocks(B * H, m, n_t, step // 32, grid)
+        if blocks is not None:
+            out, r0 = [], 0
+            for t in blocks:
+                out.append((r0, r0 + 32 * t))
+                r0 += 32 * t
+            return out
     best = None
     for b in range(step // 32, 0, -1):
         sizes = [b] * (m // b) + ([m % b] if m % b else [])
@@ -657,6 +703,8 @@ class QwenImageEditTT:
         if QK_SOFTMAX:
             _tr_attention.QK_SOFTMAX_FN = _qk_softmax
             _tr_attention.ROW_BLOCKS_FN = _row_blocks  # row blocks the hi-only multicast P @ V can take
+            global ROW_BLOCKS_BALANCED
+            ROW_BLOCKS_BALANCED = True  # even row blocks (no short tail)
             _tr_attention.ROW_BLOCKS_END_FN = _kh_release  # QK_HI_CAST_SHARE's k cast freed after the blocks
             global _ROW_GRID
             _ROW_GRID = self.device.compute_with_storage_grid_size()
