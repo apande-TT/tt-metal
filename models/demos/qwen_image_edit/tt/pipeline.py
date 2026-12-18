@@ -435,6 +435,8 @@ PV_OUT_L1_BYTES = 8 * 1024 * 1024
 # the deferred softmax normalisation (QK_DEFER_NORM's 1 / den) applied inside the hi-only multicast P @ V (its output
 # rows scaled before they are written, to DRAM) instead of a separate ttnn.multiply of the P @ V output
 PV_SCALE_FUSED = False
+# the fused-scale P @ V's output in L1 while it is at most this many bytes (0: DRAM)
+PV_SCALED_OUT_L1_BYTES = 8 * 1024 * 1024
 _PV_SCALE = {}  # id(P's hi limb) -> its rows' 1 / den, from _qk_softmax to _limb_matmul
 
 
@@ -446,6 +448,9 @@ def _limb_matmul(ah, al, bh, bl):
         mem = ttnn.DRAM_MEMORY_CONFIG
         scale = _PV_SCALE.pop(id(ah), None)
         if scale is not None:
+            if PV_SCALED_OUT_L1_BYTES:  # the scaled output (the row blocks' concat input) in L1 while it fits
+                out_bytes = 4 * math.prod([int(d) for d in ah.padded_shape][:-1]) * int(bh.padded_shape[-1])
+                mem = ttnn.L1_MEMORY_CONFIG if out_bytes <= PV_SCALED_OUT_L1_BYTES else mem
             y = fused_limb_bmm_mcast(ah, al, bh, bl, mem, MCAST_LIMB_BMM_A_LO, MCAST_LIMB_BMM_B_LO, scale=scale)
             if y is None:
                 raise RuntimeError("a fused-scale P @ V the multicast kernel declined")
