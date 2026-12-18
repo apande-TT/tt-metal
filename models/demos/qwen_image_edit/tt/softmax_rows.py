@@ -100,7 +100,7 @@ QK_EXP_21F = False
 # deferred normalisation: it writes bf16(e) (not e / den) and the rows' 1 / den as an [N, H, Sq, 1] float32 tensor r,
 # and the caller scales its P @ V output by r (False: it writes the bf16 hi limb of p = e / den)
 QK_DEFER_NORM = False
-# the deferred writer's cb 16 (bf16 e) pages: > 2 lets it write e up to 3 tiles per flush (2: one tile per flush)
+# the deferred writer's cb 16 (bf16 e) pages: > 2 lets it write e up to QK_OUT_PAGES / 2 tiles per flush (2: one tile per flush)
 QK_OUT_PAGES = 2
 # its row cache holds x = s + mask (padding -inf), made once with s: one mask add per tile, not two, and a max pass with
 # no per-tile mask / padding work (False: s cached, the mask added in both passes)

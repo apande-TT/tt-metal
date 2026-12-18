@@ -28,8 +28,8 @@ void kernel_main() {
     constexpr uint32_t sem_sum_id = get_compile_time_arg_val(3);
     constexpr auto e_args = TensorAccessorArgs<4>();
     constexpr auto r_args = TensorAccessorArgs<e_args.next_compile_time_args_offset()>();
-    // cb 16's page count: e tiles go out up to 3 per flush, a batch never crossing the fifo's wrap (the writer
-    // tracks its own read index; 1: one tile per flush)
+    // cb 16's page count: e tiles go out up to e_pages / 2 per flush, a batch never crossing the fifo's wrap (the writer
+    // tracks its own read index; 2: one tile per flush)
     constexpr uint32_t e_pages = get_compile_time_arg_val(r_args.next_compile_time_args_offset());
     constexpr uint32_t cb_e = 16;
     constexpr uint32_t cb_r = 17;
@@ -85,7 +85,7 @@ void kernel_main() {
         }
         if constexpr (e_pages > 2) {
             for (uint32_t wt = w0; wt < w1;) {
-                uint32_t n = w1 - wt < 3 ? w1 - wt : 3;
+                uint32_t n = w1 - wt < e_pages / 2 ? w1 - wt : e_pages / 2;
                 n = n < e_pages - e_idx ? n : e_pages - e_idx;
                 de.wait_front(n);
                 for (uint32_t j = 0; j < n; ++j) {
