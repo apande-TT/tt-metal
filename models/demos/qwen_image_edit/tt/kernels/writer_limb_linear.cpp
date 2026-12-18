@@ -35,6 +35,9 @@ void kernel_main() {
     constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
     // real work units (a padding unit past them is computed but not written)
     constexpr uint32_t total_units = get_compile_time_arg_val(v_args.next_compile_time_args_offset());
+    // weight-stationary compute (limb_linear.cpp wstat): blocks arrive column block by column block, each over all
+    // of this core's units (plain y output, no bias)
+    constexpr bool wstat = get_compile_time_arg_val(v_args.next_compile_time_args_offset() + 1) != 0;
 
     constexpr uint32_t cb_out = 16;
     const uint32_t page = get_local_cb_interface(cb_out).fifo_page_size;
@@ -52,6 +55,23 @@ void kernel_main() {
     Noc noc;
     DataflowBuffer dout(cb_out);
     DataflowBuffer dbias(2);
+    if constexpr (wstat) {
+        for (uint32_t nblk = 0; nblk < Ntg / nb; ++nblk) {
+            for (uint32_t i = 0; i < units; ++i) {
+                const uint32_t unit = first_unit + i * unit_stride;
+                dout.wait_front(mb * nb);
+                for (uint32_t r = 0; r < (unit < total_units ? mb : 0); ++r) {
+                    for (uint32_t c = 0; c < nb; ++c) {
+                        const uint32_t id = (unit * mb + r) * Nt + n0 + nblk * nb + c;
+                        noc.async_write(dout, y, page, {.offset_bytes = (r * nb + c) * page}, {.page_id = id});
+                    }
+                }
+                noc.async_write_barrier();
+                dout.pop_front(mb * nb);
+            }
+        }
+        return;
+    }
     for (uint32_t i = 0; i < units; ++i) {
         const uint32_t row0 = (first_unit + i * unit_stride) * mb;
         for (uint32_t nblk = 0; nblk < Ntg / nb; ++nblk) {

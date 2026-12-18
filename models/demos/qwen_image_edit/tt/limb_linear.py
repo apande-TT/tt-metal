@@ -36,6 +36,9 @@ SENDERS = 1
 HI_ONLY_WIDE = False
 # hi_only: the product as one matmul_block per K tile over the output block (srcA / srcB reuse; kernels/limb_linear.cpp)
 HI_ONLY_BLOCK = False
+# weight-stationary hi-only calls (HI_ONLY_BLOCK, no bias / heads / GELU, the whole K in one weight chunk, every
+# unit's hi rows fit _ROWS_L1_BYTES): the weight streamed once per core instead of once per work unit
+WEIGHT_STATIONARY = False
 
 
 def _largest_divisor(n, cap):
@@ -166,8 +169,18 @@ def fused_limb_linear(
             format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)],
         )
 
+    wstat = (
+        WEIGHT_STATIONARY
+        and HI_ONLY_BLOCK
+        and hi_only
+        and bias_rows is None
+        and heads_out is None
+        and not gelu_out
+        and kc == k_t
+        and units * mb * k_t * 2048 <= _ROWS_L1_BYTES
+    )
     cbs = [
-        _cb(0, ttnn.bfloat16, 2048, 2 * mb * k_t),
+        _cb(0, ttnn.bfloat16, 2048, units * mb * k_t if wstat else 2 * mb * k_t),
         _cb(1, ttnn.bfloat16, 2048, 3 * kc * nb),  # three weight chunk slots (the sender's staging ring)
         _cb(16, ttnn.bfloat16, 2048, 2 * mb * nb) if gelu_out else _cb(16, ttnn.float32, 4096, 2 * mb * nb),
     ]
@@ -222,7 +235,7 @@ def fused_limb_linear(
     rd_ct = [k_t, n_g, mb, nb, kc, units, n_cores]
     rd_ct += list(ttnn.TensorAccessorArgs(hi).get_compile_time_args())
     rd_ct += list(ttnn.TensorAccessorArgs(lo).get_compile_time_args())
-    sd_ct = [k_t, n_t, n_g, nb, kc, units, n_cores] + list(ttnn.TensorAccessorArgs(w).get_compile_time_args())
+    sd_ct = [k_t, n_t, n_g, nb, kc, 1 if wstat else units, n_cores] + list(ttnn.TensorAccessorArgs(w).get_compile_time_args())
     sender_kernels = [
         ttnn.KernelDescriptor(
             kernel_source=os.path.join(_KERNELS, "sender_limb_linear.cpp"),
@@ -242,7 +255,7 @@ def fused_limb_linear(
             kernel_source=os.path.join(_KERNELS, "reader_limb_linear.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=compute_cores,
-            compile_time_args=rd_ct + [0, 1, 2, 3, int(hi_only), total_units, n_send, 4, 7, 5, 6],
+            compile_time_args=rd_ct + [0, 1, 2, 3, int(hi_only), total_units, n_send, 4, 7, 5, 6, int(wstat)],
             runtime_args=rd_rt,
             config=ttnn.ReaderConfigDescriptor(),
         ),
@@ -260,7 +273,7 @@ def fused_limb_linear(
                 for t in (heads_out[:3] if heads_out is not None else (out,) * 3)
                 for a in ttnn.TensorAccessorArgs(t).get_compile_time_args()
             ]
-            + [total_units],
+            + [total_units, int(wstat)],
             runtime_args=wr_rt,
             config=ttnn.WriterConfigDescriptor(),
         ),
@@ -268,7 +281,7 @@ def fused_limb_linear(
             kernel_source=os.path.join(_KERNELS, "limb_linear.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=compute_cores,
-            compile_time_args=[k_t, n_g, mb, nb, kc, units, int(bias_rows is not None), int(hi_only), int(gelu_out), int(HI_ONLY_BLOCK)],
+            compile_time_args=[k_t, n_g, mb, nb, kc, units, int(bias_rows is not None), int(hi_only), int(gelu_out), int(HI_ONLY_BLOCK), int(wstat)],
             runtime_args=ttnn.RuntimeArgs(),
             config=cfg,
         ),

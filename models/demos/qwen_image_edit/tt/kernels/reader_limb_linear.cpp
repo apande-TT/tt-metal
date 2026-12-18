@@ -48,6 +48,9 @@ void kernel_main() {
     constexpr uint32_t s1_count = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 8);
     constexpr uint32_t s1_credit1 = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 9);
     constexpr uint32_t s1_credit2 = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 10);
+    // weight-stationary (hi_only, the whole K in one chunk): every unit's hi rows read into cb 0 up front, then the
+    // weight streamed ONCE (each column block's chunk is applied to all the core's units before the next)
+    constexpr bool wstat = get_compile_time_arg_val(lo_args.next_compile_time_args_offset() + 11) != 0;
 
     constexpr uint32_t cb_a = 0;
     constexpr uint32_t cb_w = 1;
@@ -72,7 +75,7 @@ void kernel_main() {
     constexpr uint32_t slots = 3;  // cb 1 holds three chunks (limb_linear.py)
     constexpr uint32_t chunk = kc * nb;
     constexpr uint32_t per_unit = (Nt / nb) * (Kt / kc);
-    constexpr uint32_t total = units * per_unit;
+    constexpr uint32_t total = (wstat ? 1 : units) * per_unit;
     uint32_t granted = 0;  // credits granted (chunks whose slot is reserved)
     uint32_t got = 0;      // chunks received
     auto grant = [&]() {
@@ -84,9 +87,25 @@ void kernel_main() {
         }
     };
     grant();
-    for (uint32_t i = 0; i < units; ++i) {
+    if constexpr (wstat) {
+        da.reserve_back(units * mb * Kt);
+        for (uint32_t i = 0; i < units; ++i) {
+            const uint32_t unit = first_unit + i * unit_stride;
+            const uint32_t row0 = (unit < total_units ? unit : 0) * mb;
+            for (uint32_t r = 0; r < mb; ++r) {
+                for (uint32_t kt = 0; kt < Kt; ++kt) {
+                    noc.async_read(
+                        hi, da, page, {.page_id = (row0 + r) * Kt + kt}, {.offset_bytes = ((i * mb + r) * Kt + kt) * page});
+                }
+            }
+        }
+        noc.async_read_barrier();
+        da.push_back(units * mb * Kt);
+    }
+    for (uint32_t i = 0; i < (wstat ? 1 : units); ++i) {
         const uint32_t unit = first_unit + i * unit_stride;
         const uint32_t row0 = (unit < total_units ? unit : 0) * mb;
+        if constexpr (!wstat) {
         da.reserve_back(2 * mb * Kt);
         for (uint32_t r = 0; r < mb; ++r) {
             for (uint32_t kt = 0; kt < Kt; ++kt) {
@@ -104,6 +123,7 @@ void kernel_main() {
         }
         noc.async_read_barrier();
         da.push_back(2 * mb * Kt);
+        }
 
         for (uint32_t c = 0; c < per_unit; ++c) {
             // chunk `got`'s sender has delivered it (its got / n_send + 1-th chunk)

@@ -39,6 +39,9 @@ void kernel_main() {
     // hi_only: one matmul_block per K tile over the mb x nb output block (srcA / srcB reuse) instead of one
     // matmul_tiles per output tile; every DEST tile still takes its products K tile by K tile in the same order
     constexpr bool block = hi_only && get_compile_time_arg_val(9) != 0;
+    // weight-stationary (hi_only, block, kc == Kt, no bias / GELU): all units' hi rows resident in cb 0, each column
+    // block's weight chunk applied to every unit before the next chunk (the weight streamed once, not once per unit)
+    constexpr bool wstat = block && get_compile_time_arg_val(10) != 0;
 
     constexpr uint32_t cb_a = 0;
     constexpr uint32_t cb_w = 1;
@@ -51,6 +54,30 @@ void kernel_main() {
 
     constexpr uint32_t lo_dst = mb * nb;
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_a, cb_w, cb_out);
+    if constexpr (wstat) {
+        a.wait_front(units * mb * Kt);
+        for (uint32_t nblk = 0; nblk < Nt / nb; ++nblk) {
+            w.wait_front(Kt * nb);
+            for (uint32_t u = 0; u < units; ++u) {
+                matmul_block_init(cb_a, cb_w, 0, nb, mb, Kt);
+                tile_regs_acquire();
+                for (uint32_t kt = 0; kt < Kt; ++kt) {
+                    matmul_block(cb_a, cb_w, u * mb * Kt + kt, kt * nb, 0, false, nb, mb, Kt);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                out.reserve_back(mb * nb);
+                for (uint32_t i = 0; i < mb * nb; ++i) {
+                    pack_tile(i, cb_out);
+                }
+                tile_regs_release();
+                out.push_back(mb * nb);
+            }
+            w.pop_front(Kt * nb);
+        }
+        a.pop_front(units * mb * Kt);
+        return;
+    }
     for (uint32_t u = 0; u < units; ++u) {
         a.wait_front(2 * mb * Kt);
         for (uint32_t nblk = 0; nblk < Nt / nb; ++nblk) {
