@@ -221,6 +221,10 @@ _ROW_GRID = None  # the device's compute grid, for _row_blocks (set at pipeline 
 ROW_BLOCKS_BALANCED = False
 
 
+# _balanced_row_blocks: of the tied splits, the one with the most rows on whole-grid P @ V plans before the most even one
+ROW_BLOCKS_FULL_GRID = True
+
+
 def _balanced_row_blocks(batch, m, n_t, step, grid):
     plans = {}
 
@@ -244,9 +248,12 @@ def _balanced_row_blocks(batch, m, n_t, step, grid):
 
         rec(m, n, [])
         if found:
+            full = grid.x * grid.y
             cost = lambda s: (  # noqa: E731
                 max(plan(t)[0] * plan(t)[4] for t in s),
                 sum(plan(t)[3] for t in s),
+                # ROW_BLOCKS_FULL_GRID: then the most rows on blocks whose P @ V plan takes the whole grid
+                -sum(t for t in s if plan(t)[1] * plan(t)[2] * plan(t)[3] == full) if ROW_BLOCKS_FULL_GRID else 0,
                 max(s) - min(s),
             )
             return min(found, key=cost)
