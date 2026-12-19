@@ -205,8 +205,13 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None):
     y * scale (the float32 SFPU multiply of ttnn.multiply(y, scale), on y as packed) instead of y. None when the
     operands do not fit it."""
     ts = (ah, al, bh, bl)
-    if any(t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() for t in ts):
+    if any(t.layout != ttnn.TILE_LAYOUT or t.is_sharded() for t in ts):
         return None
+    # a may be bfloat8_b when its lo limb is not read (hi-only a, e.g. a softmax's e written as bfloat8_b)
+    a_bf8 = ah.dtype == ttnn.bfloat8_b and al is ah and not a_lo
+    if any(t.dtype != ttnn.bfloat16 for t in ((bh, bl) if a_bf8 else ts)):
+        return None
+    a_page = 1088 if a_bf8 else 2048
     a_s, b_s = [int(v) for v in ah.padded_shape], [int(v) for v in bh.padded_shape]
     if [int(v) for v in al.padded_shape] != a_s or [int(v) for v in bl.padded_shape] != b_s:
         return None
@@ -233,7 +238,7 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None):
         if ss[:-1] != a_s[:-1] or ss[-1] != _TILE:
             return None
     scale_bytes = 0 if scale is None else (R * n_t + 2 * R) * 4096  # the unscaled round (cb 24), its factors (cb 3)
-    if (2 * 2 * R * kc + 2 * 3 * chunk) * 2048 + rpg * R * n_t * 4096 + scale_bytes > 900 * 1024:
+    if 2 * 2 * R * kc * a_page + 2 * 3 * chunk * 2048 + rpg * R * n_t * 4096 + scale_bytes > 900 * 1024:
         return None
 
     out_shape = list(ah.shape)[:-1] + [int(bh.shape[-1])]
@@ -262,7 +267,7 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None):
         )
 
     cbs = [
-        _cb(0, ttnn.bfloat16, 2048, 2 * 2 * R * kc),  # a chunks, double-buffered
+        _cb(0, ah.dtype, a_page, 2 * 2 * R * kc),  # a chunks, double-buffered
         _cb(1, ttnn.bfloat16, 2048, 3 * chunk),  # three b chunk slots (multicast destination)
         _cb(2, ttnn.bfloat16, 2048, 3 * chunk),  # the sender's three staging slots
         _cb(16, ttnn.float32, 4096, rpg * R * n_t),

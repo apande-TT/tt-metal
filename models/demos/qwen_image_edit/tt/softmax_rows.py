@@ -118,6 +118,9 @@ QK_EXP_BIAS = False
 QK_MAX_FOLD = False
 # with QK_ESUM: the exp groups' partial sums accumulate in one cached tile by packer L1 accumulation (no fold over them)
 QK_SUM_ACC = False
+# deferred: the dtype e (P) is written in (cb 16 packs to it; ttnn.bfloat8_b halves the P bytes the multicast P @ V
+# reads back from DRAM)
+QK_E_DTYPE = ttnn.bfloat16
 
 
 def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
@@ -146,6 +149,8 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
             return None
         mask_batches = m[0]
     page, bpage = 4096, 2048
+    e_dtype = QK_E_DTYPE if QK_DEFER_NORM else ttnn.bfloat16
+    epage = 1088 if e_dtype == ttnn.bfloat8_b else bpage
     batch = next(b for b in (4, 3, 2, 1) if Wt % b == 0)
     w_mod, h_mod = Sk % 32, Sq % 32
     num_pad = (w_mod != 0) + (h_mod != 0) + (w_mod != 0 and h_mod != 0)
@@ -181,10 +186,10 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
             fp += [(7, 2), (8, group), (9, group)]
         if QK_DEFER_NORM:
             fp.append((17, 2))  # the rows' 1 / den tiles for the writer
-        bf = [(11, 2 * Kt), (12, span * Kt), (16, QK_OUT_PAGES)]
+        bf = [(11, 2 * Kt), (12, span * Kt)]
         if (
             span * page <= STREAM_ROW_CACHE_BYTES
-            and sum(n for _, n in fp) * page + sum(n for _, n in bf) * bpage <= QK_CB_L1_BYTES
+            and sum(n for _, n in fp) * page + sum(n for _, n in bf) * bpage + QK_OUT_PAGES * epage <= QK_CB_L1_BYTES
         ):
             pages = (fp, bf)
             break
@@ -198,7 +203,7 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
 
     s_shape = ttnn.Shape([N, H, Sq, Sk])
     out = ttnn.allocate_tensor_on_device(s_shape, ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
-    hi = ttnn.allocate_tensor_on_device(s_shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, split_mem)
+    hi = ttnn.allocate_tensor_on_device(s_shape, e_dtype, ttnn.TILE_LAYOUT, device, split_mem)
     defer = bool(QK_DEFER_NORM)
     rt = None
     if defer:
@@ -225,6 +230,7 @@ def fused_qk_softmax_rows(qh, kh, mask_add, split_mem):
         )
 
     cbs = [_cb(i, n, ttnn.float32, page) for i, n in fp] + [_cb(i, n, ttnn.bfloat16, bpage) for i, n in bf]
+    cbs.append(_cb(16, QK_OUT_PAGES, e_dtype, epage))
     rd_rt, wr_rt, cp_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     mask_addr = mask_add.buffer_address() if has_mask else 0
     for c, start, per, w0, w1, gi, members in plan:
