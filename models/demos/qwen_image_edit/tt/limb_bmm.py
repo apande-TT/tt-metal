@@ -161,6 +161,9 @@ MCAST_CHUNK_TILES = 40
 MCAST_BLOCK = True
 # at most this many rounds per core (the group sender's own outputs wait in cb 16 until its multicasts are done)
 _MCAST_MAX_ROUNDS = 4
+# fused_limb_bmm_mcast's b sender cores per group (2: chunk i streamed from DRAM and multicast by the group's first core
+# for even i, its last core for odd i -- the two senders' DRAM reads and multicasts in parallel)
+MCAST_SENDERS = 1
 # fused_limb_bmm_mcast's math fidelity (the 1024 attention P @ V: bf16 P x bf16 V)
 MCAST_FIDELITY = ttnn.MathFidelity.HiFi4
 
@@ -230,7 +233,9 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None):
     kc = max(d for d in range(1, k_t + 1) if k_t % d == 0 and 2 * d * n_t <= MCAST_CHUNK_TILES) if n_t <= MCAST_CHUNK_TILES // 2 else 0
     if kc == 0:
         return None
-    chunk = 2 * kc * n_t
+    chunk = (2 if b_lo else 1) * kc * n_t  # b tiles per multicast chunk slot (the lo half only with b_lo)
+    ns = 2 if MCAST_SENDERS > 1 else 1
+    slots = 3 if ns == 1 else 4
     if scale is not None:
         ss = [int(v) for v in scale.padded_shape]
         if scale.dtype != ttnn.float32 or scale.layout != ttnn.TILE_LAYOUT or scale.is_sharded():
@@ -238,7 +243,7 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None):
         if ss[:-1] != a_s[:-1] or ss[-1] != _TILE:
             return None
     scale_bytes = 0 if scale is None else (R * n_t + 2 * R) * 4096  # the unscaled round (cb 24), its factors (cb 3)
-    if 2 * 2 * R * kc * a_page + 2 * 3 * chunk * 2048 + rpg * R * n_t * 4096 + scale_bytes > 900 * 1024:
+    if 2 * 2 * R * kc * a_page + 2 * slots * chunk * 2048 + rpg * R * n_t * 4096 + scale_bytes > 900 * 1024:
         return None
 
     out_shape = list(ah.shape)[:-1] + [int(bh.shape[-1])]
@@ -251,12 +256,13 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None):
         rects.append(ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x0 + gw - 1, y0 + gh - 1)))
     all_cores = ttnn.CoreRangeSet(rects)
     sender_cores = ttnn.CoreRangeSet([ttnn.CoreRange(r.start, r.start) for r in rects])
-    others = []
+    others = []  # every core of a group but its sender(s): one range per grid row
     for r in rects:
-        if gh > 1:
-            others.append(ttnn.CoreRange(ttnn.CoreCoord(r.start.x, r.start.y + 1), r.end))
-        if gw > 1:
-            others.append(ttnn.CoreRange(ttnn.CoreCoord(r.start.x + 1, r.start.y), ttnn.CoreCoord(r.end.x, r.start.y)))
+        for y in range(r.start.y, r.end.y + 1):
+            x0 = r.start.x + (1 if y == r.start.y else 0)
+            x1 = r.end.x - (1 if ns > 1 and y == r.end.y else 0)
+            if x0 <= x1:
+                others.append(ttnn.CoreRange(ttnn.CoreCoord(x0, y), ttnn.CoreCoord(x1, y)))
     other_cores = ttnn.CoreRangeSet(others)
 
     def _cb(index, dtype, page, n):
@@ -268,17 +274,23 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None):
 
     cbs = [
         _cb(0, ah.dtype, a_page, 2 * 2 * R * kc),  # a chunks, double-buffered
-        _cb(1, ttnn.bfloat16, 2048, 3 * chunk),  # three b chunk slots (multicast destination)
-        _cb(2, ttnn.bfloat16, 2048, 3 * chunk),  # the sender's three staging slots
+        _cb(1, ttnn.bfloat16, 2048, slots * chunk),  # b chunk slots (multicast destination)
+        _cb(2, ttnn.bfloat16, 2048, slots * chunk),  # the senders' staging slots
         _cb(16, ttnn.float32, 4096, rpg * R * n_t),
     ]
     if scale is not None:
         cbs += [_cb(3, ttnn.float32, 4096, 2 * R), _cb(24, ttnn.float32, 4096, R * n_t)]
     # 0..2: per-slot b credits (receivers -> sender); 3: delivered-chunk count; 4: the sender's count staging
-    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_cores, initial_value=0) for i in range(5)]
-    rd_rt, wr_s, wr_o = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    # two senders: 5: slot 3's credits, 6: sender 1's delivered-chunk count
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_cores, initial_value=0) for i in range(5 if ns == 1 else 7)]
+    s1_ids = [0, 3] if ns == 1 else [5, 6]  # (credit3, receiver1): unused duplicates with one sender
+    rd_rt, wr_s, wr_o, wr_s1 = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    sender1_cores = []
     for g, rect in enumerate(rects):
         sender_phys = device.worker_core_from_logical_core(rect.start)
+        sender1_phys = device.worker_core_from_logical_core(rect.end) if ns > 1 else sender_phys
+        if ns > 1:
+            sender1_cores.append(ttnn.CoreRange(rect.end, rect.end))
         start = device.worker_core_from_logical_core(rect.start)
         end = device.worker_core_from_logical_core(rect.end)
         for y in range(rect.start.y, rect.end.y + 1):
@@ -287,9 +299,11 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None):
                 rd_rt[x][y] = [ah.buffer_address(), al.buffer_address(), g * rpg, ci, sender_phys.x, sender_phys.y] + [
                     1 if a_lo else 0,
                     0 if scale is None else scale.buffer_address(),
+                    sender1_phys.x,
+                    sender1_phys.y,
                 ]
                 # NOC 1 (the writer's): the multicast runs from the rectangle's far corner to its near one
-                wr = wr_s if ci == 0 else wr_o
+                wr = wr_s if ci == 0 else (wr_s1 if ns > 1 and ci == C - 1 else wr_o)
                 wr[x][y] = [out.buffer_address(), g * rpg, ci, bh.buffer_address(), bl.buffer_address()] + [
                     end.x,
                     end.y,
@@ -303,6 +317,7 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None):
     rd_ct = ct + list(ttnn.TensorAccessorArgs(ah).get_compile_time_args())
     rd_ct += list(ttnn.TensorAccessorArgs(al).get_compile_time_args()) + sem_ids
     rd_ct += [int(scale is not None)] + list(ttnn.TensorAccessorArgs(ah if scale is None else scale).get_compile_time_args())
+    rd_ct += [ns, int(b_lo)] + s1_ids
     acc_w = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     acc_w += list(ttnn.TensorAccessorArgs(bh).get_compile_time_args())
     acc_w += list(ttnn.TensorAccessorArgs(bl).get_compile_time_args())
@@ -318,12 +333,12 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None):
         modes[3] = modes[24] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cfg.unpack_to_dest_mode = modes
 
-    def _writer(cores, is_sender, wr_rt):
+    def _writer(cores, is_sender, wr_rt, sidx=0):
         return ttnn.KernelDescriptor(
             kernel_source=os.path.join(_KERNELS, "writer_limb_bmm_mc.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=ct + [int(is_sender)] + acc_w + sem_ids,
+            compile_time_args=ct + [int(is_sender)] + acc_w + sem_ids + [ns, sidx, int(b_lo)] + s1_ids,
             runtime_args=wr_rt,
             config=ttnn.WriterConfigDescriptor(),
         )
@@ -349,6 +364,8 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None):
     ]
     if others:
         kernels.insert(2, _writer(other_cores, False, wr_o))
+    if ns > 1:
+        kernels.insert(2, _writer(ttnn.CoreRangeSet(sender1_cores), True, wr_s1, sidx=1))
     ins = list(ts) + ([] if scale is None else [scale])
     ttnn.generic_op(ins + [out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
     return out

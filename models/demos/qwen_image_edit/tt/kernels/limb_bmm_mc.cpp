@@ -41,6 +41,8 @@ void kernel_main() {
     // row's columns) -- the round packed unscaled to cb 24, then copied back to DEST with the factor beside it and
     // multiplied with mul_binary_tile, ttnn.multiply(y, scale)'s float32 SFPU multiply on the same operands
     constexpr uint32_t SCALE = get_compile_time_arg_val(8);
+    // b tiles per multicast chunk (both limbs only when B_LO: the lo half is not allocated otherwise)
+    constexpr uint32_t BCH = (B_LO ? 2 : 1) * KC * Nt;
     constexpr uint32_t cb_scale = 3;
     constexpr uint32_t cb_raw = 24;
 
@@ -73,7 +75,7 @@ void kernel_main() {
         }
         for (uint32_t k0 = 0; k0 < Kt; k0 += KC) {
             a.wait_front(2 * R * KC);
-            b.wait_front(2 * KC * Nt);
+            b.wait_front(BCH);
             if constexpr (BLOCK) {
                 for (uint32_t kk = 0; kk < KC; ++kk) {
                     matmul_block(cb_a, cb_b, kk, kk * Nt, 0, false, Nt, R, 2 * KC);  // ah @ bh
@@ -104,7 +106,7 @@ void kernel_main() {
                 }
             }
             a.pop_front(2 * R * KC);
-            b.pop_front(2 * KC * Nt);
+            b.pop_front(BCH);
         }
         tile_regs_commit();
         if constexpr (SCALE) {

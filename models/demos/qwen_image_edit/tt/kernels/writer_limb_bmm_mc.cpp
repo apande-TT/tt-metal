@@ -52,6 +52,12 @@ void kernel_main() {
     constexpr uint32_t credit2_id = get_compile_time_arg_val(sem_base + 2);
     constexpr uint32_t receiver_sem_id = get_compile_time_arg_val(sem_base + 3);
     constexpr uint32_t staging_sem_id = get_compile_time_arg_val(sem_base + 4);
+    // b senders per group and this sender's index (it sends chunks i with i % NS == sidx), B_LO (chunk = both limbs)
+    constexpr uint32_t NS = get_compile_time_arg_val(sem_base + 5);
+    constexpr uint32_t sidx = get_compile_time_arg_val(sem_base + 6);
+    constexpr uint32_t B_LO = get_compile_time_arg_val(sem_base + 7);
+    constexpr uint32_t credit3_id = get_compile_time_arg_val(sem_base + 8);
+    constexpr uint32_t receiver1_sem_id = get_compile_time_arg_val(sem_base + 9);
 
     constexpr uint32_t cb_b = 1;
     constexpr uint32_t cb_stage = 2;
@@ -60,7 +66,7 @@ void kernel_main() {
 
     if constexpr (is_sender) {
         const uint32_t page = get_local_cb_interface(cb_b).fifo_page_size;
-        constexpr uint32_t chunk_tiles = 2 * KC * Nt;
+        constexpr uint32_t chunk_tiles = (B_LO ? 2 : 1) * KC * Nt;
         const uint32_t chunk_bytes = chunk_tiles * page;
         const auto bh = TensorAccessor(bh_args, bh_addr);
         const auto bl = TensorAccessor(bl_args, bl_addr);
@@ -68,11 +74,12 @@ void kernel_main() {
         DataflowBuffer db(cb_b);
         const uint32_t stage_base = ds.get_write_ptr();
         const uint32_t dst_base = db.get_write_ptr();  // cb 1's base: the same address on every core of the group
-        Semaphore<> receiver_sem(receiver_sem_id);
+        Semaphore<> receiver_sem(sidx == 0 ? receiver_sem_id : receiver1_sem_id);
         Semaphore<> staging_sem(staging_sem_id);
-        Semaphore<> credit[3] = {Semaphore<>(credit0_id), Semaphore<>(credit1_id), Semaphore<>(credit2_id)};
+        Semaphore<> credit[4] = {
+            Semaphore<>(credit0_id), Semaphore<>(credit1_id), Semaphore<>(credit2_id), Semaphore<>(credit3_id)};
 
-        constexpr uint32_t slots = 3;
+        constexpr uint32_t slots = NS == 1 ? 3 : 4;
         constexpr uint32_t cpr = Kt / KC;
         constexpr uint32_t total = rounds * cpr;
         auto read_chunk = [&](uint32_t i) {
@@ -83,19 +90,21 @@ void kernel_main() {
                 for (uint32_t nt = 0; nt < Nt; ++nt) {
                     const uint32_t id = (bt * Kt + k0 + kk) * Nt + nt;
                     noc.async_read(bh, ds, page, {.page_id = id}, {.offset_bytes = off + (kk * Nt + nt) * page});
-                    if (send_bl) {
+                    if (B_LO && send_bl) {
                         noc.async_read(
                             bl, ds, page, {.page_id = id}, {.offset_bytes = off + ((KC + kk) * Nt + nt) * page});
                     }
                 }
             }
         };
-        read_chunk(0);
-        for (uint32_t i = 0; i < total; ++i) {
+        if (sidx < total) {
+            read_chunk(sidx);
+        }
+        for (uint32_t i = sidx; i < total; i += NS) {
             noc.async_read_barrier();   // chunk i has landed in staging
-            noc.async_write_barrier();  // the multicasts so far (chunk i - 1 and older) have left L1
-            if (i + 1 < total) {
-                read_chunk(i + 1);  // into chunk i - 2's staging slot
+            noc.async_write_barrier();  // this sender's multicasts so far have left L1
+            if (i + NS < total) {
+                read_chunk(i + NS);  // into this sender's other staging slot (its chunk i - NS's, already sent)
             }
             credit[i % slots].wait_min(C * (i / slots + 1));  // every core of the group has freed chunk i's slot
             const uint32_t off = (i % slots) * chunk_bytes;
@@ -103,7 +112,7 @@ void kernel_main() {
             noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
                 CoreLocalMem<uint32_t>(stage_base + off),
                 mcast_dst,
-                send_bl ? chunk_bytes : chunk_bytes / 2,  // the hi limb is the chunk's first half
+                (B_LO && !send_bl) ? chunk_bytes / 2 : chunk_bytes,  // the hi limb is the chunk's first half
                 C,
                 {},
                 {.noc_x_start = x_start,
@@ -112,7 +121,7 @@ void kernel_main() {
                  .noc_y_end = y_end,
                  .addr = dst_base + off},
                 true);
-            staging_sem.set(i + 1);  // the previous count's relay has left L1 (write barrier above)
+            staging_sem.set(i / NS + 1);  // this sender's delivered count (its previous relay left L1 above)
             staging_sem.relay_multicast<NocOptions::MCAST_INCL_SRC>(
                 noc, receiver_sem, x_start, y_start, x_end, y_end, C);
         }

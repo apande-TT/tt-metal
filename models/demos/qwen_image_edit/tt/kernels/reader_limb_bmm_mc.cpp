@@ -44,6 +44,13 @@ void kernel_main() {
     // the output rows' scale tiles (limb_bmm_mc.cpp SCALE), R per round into cb 3
     constexpr bool has_scale = get_compile_time_arg_val(sem_base + 5) != 0;
     constexpr auto sc_args = TensorAccessorArgs<sem_base + 6>();
+    constexpr uint32_t tail = sc_args.next_compile_time_args_offset();
+    // b senders per group (2: chunk i from sender i % 2 -- the group's first core, then its last -- four cb 1 slots,
+    // slot j's credits on sender j % 2, each sender's delivered count on its own receiver semaphore)
+    constexpr uint32_t NS = get_compile_time_arg_val(tail);
+    constexpr uint32_t B_LO = get_compile_time_arg_val(tail + 1);
+    constexpr uint32_t credit3_id = get_compile_time_arg_val(tail + 2);
+    constexpr uint32_t receiver1_sem_id = get_compile_time_arg_val(tail + 3);
 
     constexpr uint32_t cb_a = 0;
     constexpr uint32_t cb_b = 1;
@@ -55,10 +62,13 @@ void kernel_main() {
     DataflowBuffer da(cb_a);
     DataflowBuffer db(cb_b);
     Semaphore<> receiver_sem(receiver_sem_id);
-    const uint32_t credit_ids[3] = {credit0_id, credit1_id, credit2_id};
+    Semaphore<> receiver1_sem(receiver1_sem_id);
+    const uint32_t credit_ids[4] = {credit0_id, credit1_id, credit2_id, credit3_id};
+    const uint32_t sender1_x = get_arg_val<uint32_t>(8);
+    const uint32_t sender1_y = get_arg_val<uint32_t>(9);
 
-    constexpr uint32_t slots = 3;  // cb 1 holds three chunks
-    constexpr uint32_t chunk = 2 * KC * Nt;
+    constexpr uint32_t slots = NS == 1 ? 3 : 4;  // cb 1 holds three (one sender) / four (two senders) chunks
+    constexpr uint32_t chunk = (B_LO ? 2 : 1) * KC * Nt;
     constexpr uint32_t cpr = Kt / KC;  // chunks per round
     constexpr uint32_t total = rounds * cpr;
     uint32_t granted = 0;
@@ -66,7 +76,11 @@ void kernel_main() {
     auto grant = [&]() {
         while (granted < total && granted < got + slots) {
             db.reserve_back((granted - got + 1) * chunk);
-            Semaphore<>(credit_ids[granted % slots]).up(noc, sender_x, sender_y, 1);
+            if (NS == 1 || granted % 2 == 0) {
+                Semaphore<>(credit_ids[granted % slots]).up(noc, sender_x, sender_y, 1);
+            } else {
+                Semaphore<>(credit_ids[granted % slots]).up(noc, sender1_x, sender1_y, 1);
+            }
             ++granted;
         }
     };
@@ -102,7 +116,13 @@ void kernel_main() {
             noc.async_read_barrier();
             da.push_back(2 * R * KC);
 
-            receiver_sem.wait_min(got + 1);  // the sender has delivered chunk `got`
+            if (NS == 1) {
+                receiver_sem.wait_min(got + 1);  // the sender has delivered chunk `got`
+            } else if (got % 2 == 0) {
+                receiver_sem.wait_min(got / 2 + 1);  // sender 0 has delivered chunk `got`
+            } else {
+                receiver1_sem.wait_min(got / 2 + 1);  // sender 1 has delivered chunk `got`
+            }
             db.push_back(chunk);
             ++got;
             grant();
@@ -110,4 +130,7 @@ void kernel_main() {
     }
     // the sender's last count has landed: leave the semaphore at 0 for the next program on this core
     receiver_sem.set(0);
+    if constexpr (NS > 1) {
+        receiver1_sem.set(0);
+    }
 }

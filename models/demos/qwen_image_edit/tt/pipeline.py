@@ -715,6 +715,7 @@ class QwenImageEditTT:
             from models.demos.qwen_image_edit.tt import limb_bmm as _limb_bmm
 
             _limb_bmm.MCAST_FIDELITY = ttnn.MathFidelity.LoFi  # the P @ V at LoFi
+            _limb_bmm.MCAST_SENDERS = 2  # its V stream from two sender cores per group (even / odd chunks)
             global PV_SCALE_FUSED
             PV_SCALE_FUSED = True  # that scaling inside the P @ V kernel, not a separate multiply
             _softmax_rows.QK_XCACHE = True  # x = s + mask cached once (no second mask add, a lighter max pass)
