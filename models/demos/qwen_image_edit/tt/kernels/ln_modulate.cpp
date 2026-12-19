@@ -46,6 +46,8 @@ constexpr uint32_t cb_y = 25;    // split: scratch y (float32)
 // onepass (compile-time arg 5): the per-tile subtract / square / add chains as one SFPU body each (ln_mod_sfpu.h)
 // instead of one SFPU pass per op; the apply pass then needs DEST in full-sync mode (8 float32 tiles)
 constexpr bool onepass = get_compile_time_arg_val(5) != 0;
+// onepass: the mean / variance passes' datacopy and SFPU inits issued once per pass, not once per tile pair
+constexpr bool ONEPASS_HOIST = get_compile_time_arg_val(6) != 0;
 
 template <bool centered>
 inline void row_mean_of(CircularBuffer& x, uint32_t inv_w_bits) {
@@ -66,16 +68,26 @@ inline void row_mean_of(CircularBuffer& x, uint32_t inv_w_bits) {
         mul_binary_tile_init();
         mul_binary_tile(0, 0, 0);
     }
+    if constexpr (onepass && ONEPASS_HOIST) {
+        // the datacopy (unpack + math MOP, addr mods 0-3) and the SFPU body (addr mod 7) configured once per pass:
+        // neither init disturbs the other's state, so the pairs below need not repeat them
+        copy_init(cb_x);
+        ln_mod_sfpu_init();
+    }
     for (uint32_t wt = 1; wt < Wt; wt += 2) {
         const bool two = wt + 1 < Wt;
         x.wait_front(two ? wt + 2 : wt + 1);
-        copy_init(cb_x);
+        if constexpr (!(onepass && ONEPASS_HOIST)) {
+            copy_init(cb_x);
+        }
         copy_tile(cb_x, wt, 1);
         if (two) {
             copy_tile(cb_x, wt + 1, 2);
         }
         if constexpr (onepass) {
-            ln_mod_sfpu_init();
+            if constexpr (!ONEPASS_HOIST) {
+                ln_mod_sfpu_init();
+            }
             if (two) {
                 row_acc_tile<centered, true>();
             } else {
