@@ -537,6 +537,12 @@ def to_host(t):
     return ttnn.to_torch(ttnn.get_device_tensors(t)[0])
 
 
+# txt_in's limb-sum epilogue over the prompt / negative pair writes each item to its own tensor (no ttnn.slice of the
+# pair's output)
+TXT_PAIR_SPLIT_SUM = True
+_SUM_SPLIT = [0]  # set around the pair's embed_txt: the items' row counts the fused limb sum splits its output into
+
+
 class PreparedInputs:
     """Device-resident encoded inputs for one batched image_edit call (uploaded once, outside the forward)."""
 
@@ -777,9 +783,10 @@ class QwenImageEditTT:
         # 41.8 ms)
         _tr_precise.LINEAR_PC_FN = _limb_linear_config
         # and their limb products' sum + float32 bias add as one C++ kernel pass (same adds, same order)
-        _tr_precise.LINEAR_SUM_BIAS_FN = lambda a, b, bias_rows: fused_sum_bias(
-            a, b, bias_rows, ttnn.DRAM_MEMORY_CONFIG
-        )
+        # (txt_in over the prompt / negative pair: the two items written as their own tensors, _SUM_SPLIT)
+        _tr_precise.LINEAR_SUM_BIAS_FN = lambda a, b, bias_rows: (
+            _SUM_SPLIT[0] and fused_sum_bias(a, b, bias_rows, ttnn.DRAM_MEMORY_CONFIG, split=_SUM_SPLIT[0])
+        ) or fused_sum_bias(a, b, bias_rows, ttnn.DRAM_MEMORY_CONFIG)
         # limb linears as one C++ program: both limbs' products accumulated in the float32 DEST from one multicast
         # stream of the weight (long-K ones, K >= N: whole output rows per core; wide ones, K < N: each grid column
         # its own slice of the output columns)
@@ -1025,8 +1032,15 @@ class QwenImageEditTT:
         L = max(lp, ln)
         pad = lambda t, n: t if n == L else ttnn.pad(t, [(0, 0), (0, L - n), (0, 0)], 0.0)  # noqa: E731
         both = ttnn.concat([pad(pe, lp), pad(neg, ln)], dim=0)
-        y = self.transformer.embed_txt(both)
+        # one item each: txt_in's epilogue writes each item's rows as its own tensor (no slices of the pair)
+        _SUM_SPLIT[0] = (lp, ln) if (TXT_PAIR_SPLIT_SUM and b == 1) else 0
+        try:
+            y = self.transformer.embed_txt(both)
+        finally:
+            _SUM_SPLIT[0] = 0
         ttnn.deallocate(both)
+        if isinstance(y, tuple):
+            return y
         e = int(y.shape[-1])
         out = ttnn.slice(y, [0, 0, 0], [b, lp, e]), ttnn.slice(y, [b, 0, 0], [2 * b, ln, e])
         ttnn.deallocate(y)
