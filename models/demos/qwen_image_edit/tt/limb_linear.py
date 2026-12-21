@@ -39,6 +39,9 @@ HI_ONLY_BLOCK = False
 # weight-stationary hi-only calls (HI_ONLY_BLOCK, no bias / heads / GELU, the whole K in one weight chunk, every
 # unit's hi rows fit _ROWS_L1_BYTES): the weight streamed once per core instead of once per work unit
 WEIGHT_STATIONARY = False
+# a bfloat8_b weight is taken (cb 1 holding bf8 tiles) by hi-only calls at this math fidelity -- the
+# fidelity the stock bf8 matmul it replaces runs (None: bf8 weights fall back to the stock matmuls)
+BF8_W_FIDELITY = None
 
 
 def _largest_divisor(n, cap):
@@ -82,7 +85,10 @@ def fused_limb_linear(
     hi_only = not packed and id(lo) in _precise.ZERO_LO  # lo known zero: hi @ w only (not read, no product)
     if packed:
         lo = hi
-    if w.dtype != ttnn.bfloat16 or (not paired and (hi.dtype != ttnn.bfloat16 or lo.dtype != ttnn.bfloat16)):
+    bf8_w = w.dtype == ttnn.bfloat8_b and BF8_W_FIDELITY is not None and hi_only
+    if bf8_w:
+        fidelity = BF8_W_FIDELITY
+    if (w.dtype != ttnn.bfloat16 and not bf8_w) or (not paired and (hi.dtype != ttnn.bfloat16 or lo.dtype != ttnn.bfloat16)):
         return None
     hs, ws = [int(d) for d in hi.padded_shape], [int(d) for d in w.padded_shape]
     if packed and not paired:
@@ -126,6 +132,8 @@ def fused_limb_linear(
     nb = _largest_divisor(n_g, dest_tiles // ((1 if wide else 2) * mb))  # hi and lo accumulate in their own DEST tiles
     kc = _largest_divisor(k_t, max(1, chunk_tiles // nb))  # chunk_tiles x 2 KB weight chunks (3 slots in cb 1)
     rect_rows = _rect_rows(gw)
+    if rect_rows == 0 and PAD_UNITS and bf8_w:  # a row count no rectangle divides (e.g. 47 tiles): padded rounds
+        rect_rows = grid.y - 1
     if rect_rows == 0:
         return None
     total_units = rows // mb  # work units (mb row tiles each) of every group
@@ -181,7 +189,7 @@ def fused_limb_linear(
     )
     cbs = [
         _cb(0, ttnn.bfloat16, 2048, units * mb * k_t if wstat else 2 * mb * k_t),
-        _cb(1, ttnn.bfloat16, 2048, 3 * kc * nb),  # three weight chunk slots (the sender's staging ring)
+        _cb(1, ttnn.bfloat8_b, 1088, 3 * kc * nb) if bf8_w else _cb(1, ttnn.bfloat16, 2048, 3 * kc * nb),  # three weight chunk slots (the sender's staging ring)
         _cb(16, ttnn.bfloat16, 2048, 2 * mb * nb) if gelu_out else _cb(16, ttnn.float32, 4096, 2 * mb * nb),
     ]
     if bias_rows is not None:

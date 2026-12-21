@@ -1,11 +1,11 @@
 - mesh_device_created:
     mesh_id: 0
-    timestamp_ns: 1797360313310605455
+    timestamp_ns: 1797841937415648117
     devices: [24, 25, 26, 27, 3, 2, 1, 0, 28, 29, 30, 31, 7, 6, 5, 4, 20, 21, 22, 23, 15, 14, 13, 12, 16, 17, 18, 19, 11, 10, 9, 8]
     shape: [4, 8]
 - mesh_device_initialized:
     mesh_id: 0
-    timestamp_ns: 1797360313313885707
+    timestamp_ns: 1797841937418983961
 - mesh_device_destroyed:
     mesh_id: 0
-    timestamp_ns: 1797360867809602303
+    timestamp_ns: 1797842493414903546
