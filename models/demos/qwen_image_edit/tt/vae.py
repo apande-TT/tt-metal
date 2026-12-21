@@ -18,6 +18,7 @@ import torch
 import ttnn
 from models.demos.qwen_image_edit.tt.latent_pack import latent_pack_rows
 from models.demos.qwen_image_edit.tt.vae_attn import install_query_split
+from models.tt_dit.models.vae import vae_wan2_1 as _wan_vae
 from models.tt_dit.pipelines.qwen_image_edit_vae._stubs import mlp as vae_pointwise
 from models.tt_dit.pipelines.qwen_image_edit_vae._stubs import qwen_image_decoder3d, qwen_image_encoder3d
 from models.tt_dit.utils.conv3d import get_conv3d_config
@@ -170,6 +171,8 @@ class TtQwenVAE:
     def __init__(self, device, hf_vae, tracker=None):
         self.device = device
         cfg = hf_vae.config
+        # single-frame VAE: the residual blocks' / resamples' causal caches keep x itself, not a full slice copy
+        _wan_vae.CACHE_WHOLE_BY_REF = True
         self.z_dim = int(cfg.z_dim)
         with _host_weight_prep() if HOST_WEIGHT_PREP else contextlib.nullcontext():
             # the edit image is a single frame too: the encoder's causal convs keep only their live temporal
