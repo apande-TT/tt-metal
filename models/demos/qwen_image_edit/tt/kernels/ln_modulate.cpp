@@ -49,6 +49,46 @@ constexpr bool onepass = get_compile_time_arg_val(5) != 0;
 // onepass: the mean / variance passes' datacopy and SFPU inits issued once per pass, not once per tile pair
 constexpr bool ONEPASS_HOIST = get_compile_time_arg_val(6) != 0;
 
+// onepass: mu and r from ONE pass over the row (sum of x and of x * x; var = E[x * x] - mu * mu, clamped at 0)
+// instead of a mean pass and a centered variance pass (not bit-identical to the two-pass chain)
+constexpr bool ONEPASS_STATS = onepass && get_compile_time_arg_val(7) != 0;
+
+inline void row_stats_of(CircularBuffer& x, uint32_t inv_w_bits, uint32_t eps_bits) {
+    // DST 0: sum of x, DST 4: sum of x * x, DST 1 / 2: the next two tiles
+    constexpr uint32_t Wt = get_compile_time_arg_val(0);
+    reconfig_data_format_srca(cb_x);
+    x.wait_front(1);
+    copy_init(cb_x);
+    copy_tile(cb_x, 0, 0);
+    ln_mod_sfpu_init();
+    row_stats_tile<true, false>();
+    for (uint32_t wt = 1; wt < Wt; wt += 2) {
+        const bool two = wt + 1 < Wt;
+        x.wait_front(two ? wt + 2 : wt + 1);
+        copy_tile(cb_x, wt, 1);
+        if (two) {
+            copy_tile(cb_x, wt + 1, 2);
+            row_stats_tile<false, true>();
+        } else {
+            row_stats_tile<false, false>();
+        }
+    }
+    sfpu_reduce_init<ckernel::PoolType::SUM, DataFormat::Float32>();
+    sfpu_reduce<ckernel::PoolType::SUM, DataFormat::Float32, ckernel::ReduceDim::REDUCE_ROW>(0, 1, 1);
+    sfpu_reduce<ckernel::PoolType::SUM, DataFormat::Float32, ckernel::ReduceDim::REDUCE_ROW>(4, 1, 1);
+    binop_with_scalar_tile_init();
+    mul_unary_tile(0, inv_w_bits);
+    mul_unary_tile(4, inv_w_bits);
+    ln_mod_sfpu_init();
+    row_var_tile();
+    fill_tile_init();
+    fill_tile_bitcast(5, eps_bits);
+    add_binary_tile_init();
+    add_binary_tile<ckernel::DstRoundingMode::NearestEven>(4, 5, 4);
+    rsqrt_tile_init();
+    rsqrt_tile<RsqrtMode::Default>(4);
+}
+
 template <bool centered>
 inline void row_mean_of(CircularBuffer& x, uint32_t inv_w_bits) {
     // DST 0 accumulates, DST 1 / 2 take the next two tiles (one init of each op per pair), DST 3 holds mu (centered
@@ -141,6 +181,23 @@ void kernel_main() {
 
     compute_kernel_hw_startup(cb_x, cb_out);
     for (uint32_t row = 0; row < num_rows; ++row) {
+        if constexpr (ONEPASS_STATS) {
+            tile_regs_acquire();
+            row_stats_of(x, inv_w_bits, eps_bits);
+            tile_regs_commit();
+            mu.reserve_back(1);
+            r.reserve_back(1);
+            tile_regs_wait();
+            pack_reconfig_data_format(cb_mu);
+            pack_tile(0, cb_mu);
+            pack_reconfig_data_format(cb_r);
+            pack_tile(4, cb_r);
+            tile_regs_release();
+            mu.push_back(1);
+            r.push_back(1);
+            mu.wait_front(1);
+            r.wait_front(1);
+        } else {
         // mu
         tile_regs_acquire();
         row_mean_of<false>(x, inv_w_bits);
@@ -170,6 +227,7 @@ void kernel_main() {
         tile_regs_release();
         r.push_back(1);
         r.wait_front(1);
+        }
 
         // y = ((x - mu) * r) * (1 + scale) + shift, two tiles per DEST acquire (DST 0 / 1 and 2 / 3): the same ops per
         // tile, each init and broadcast setup done once per pair

@@ -24,6 +24,9 @@ _TT_METAL = os.environ.get("TT_METAL_HOME", "")
 ONEPASS = False
 # with ONEPASS: the mean / variance passes' copy and SFPU inits once per pass (not per tile pair)
 ONEPASS_HOIST = False
+# with ONEPASS: mean and rsqrt(var + eps) from one pass over the row (sums of x and x * x; var = E[x^2] - mu^2) instead
+# of a mean pass and a centered variance pass (not bit-identical)
+ONEPASS_STATS = False
 _WRITER = "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/writer_unary_interleaved_start_id.cpp"
 
 
@@ -168,7 +171,7 @@ def fused_ln_modulate(x, scale1, shift, eps, mem=None, split=False, packed=False
                 kernel_source=os.path.join(_KERNELS, "ln_modulate.cpp"),
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=cores,
-                compile_time_args=[Wt, _f32_bits(1.0 / W), _f32_bits(eps), 1 if split else 0, int(split and hi_only and not packed), int(ONEPASS), int(ONEPASS and ONEPASS_HOIST)],
+                compile_time_args=[Wt, _f32_bits(1.0 / W), _f32_bits(eps), 1 if split else 0, int(split and hi_only and not packed), int(ONEPASS), int(ONEPASS and ONEPASS_HOIST), int(ONEPASS and ONEPASS_STATS)],
                 runtime_args=cp_rt,
                 config=cfg,
             ),

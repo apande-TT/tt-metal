@@ -835,6 +835,7 @@ class QwenImageEditTT:
 
         _ln_rows.ONEPASS = True  # its subtract / square / add chains and apply pass as single SFPU bodies
         _ln_rows.ONEPASS_HOIST = True  # its mean / variance loops' inits once per pass
+        _ln_rows.ONEPASS_STATS = True  # and its mean / rsqrt(var + eps) from one pass (sums of x and x * x)
         _tr_stack.MODULATE_SPLIT = True  # writing its bf16 limbs (the q/k/v and FF-up inputs) instead of float32
         _tr_stack.TABLE_ROWS = True  # the modulation tables as [B, dim] rows the kernels index (no reshape per table)
         _tr_stack.MOD_GATHER_L1 = True  # with the modulation's gather in L1 while its tables are sliced out

@@ -55,6 +55,46 @@ inline void calculate_row_acc() {
     }
 }
 
+// one-pass statistics (ln_modulate.cpp ONEPASS_STATS): D0 accumulates x, D4 accumulates x * x over the row's tiles
+// (FIRST: D0 holds the row's first tile, D4 = D0 * D0; else D0 += D1 (+ D2), D4 += D1 * D1 (+ D2 * D2))
+template <bool FIRST, bool TWO, int ITERATIONS = 8>
+inline void calculate_row_stats() {
+    for (int d = 0; d < ITERATIONS; ++d) {
+        if constexpr (FIRST) {
+            sfpi::vFloat a = sfpi::dst_reg[0];
+            sfpi::dst_reg[4 * kLnTile] = a * a;
+        } else {
+            sfpi::vFloat acc = sfpi::dst_reg[0];
+            sfpi::vFloat sq = sfpi::dst_reg[4 * kLnTile];
+            sfpi::vFloat t1 = sfpi::dst_reg[1 * kLnTile];
+            acc = acc + t1;
+            sq = sq + t1 * t1;
+            if constexpr (TWO) {
+                sfpi::vFloat t2 = sfpi::dst_reg[2 * kLnTile];
+                acc = acc + t2;
+                sq = sq + t2 * t2;
+            }
+            sfpi::dst_reg[0] = acc;
+            sfpi::dst_reg[4 * kLnTile] = sq;
+        }
+        sfpi::dst_reg++;
+    }
+}
+
+// D4 = max(D4 - D0 * D0, 0): the variance from the means of x (D0) and x * x (D4)
+template <int ITERATIONS = 8>
+inline void calculate_row_var() {
+    for (int d = 0; d < ITERATIONS; ++d) {
+        sfpi::vFloat mu = sfpi::dst_reg[0];
+        sfpi::vFloat v = sfpi::dst_reg[4 * kLnTile];
+        v = v - mu * mu;
+        v_if(v < 0.0f) { v = 0.0f; }
+        v_endif;
+        sfpi::dst_reg[4 * kLnTile] = v;
+        sfpi::dst_reg++;
+    }
+}
+
 template <int ITERATIONS = 8>
 inline void calculate_ln_apply_pair() {
     for (int d = 0; d < ITERATIONS; ++d) {
@@ -93,4 +133,13 @@ ALWI void row_acc_tile() {
 
 ALWI void ln_apply_pair_tile() {
     MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_ln_apply_pair, (8 /* ITERATIONS */), 0, VectorMode::RC)));
+}
+
+template <bool first, bool two>
+ALWI void row_stats_tile() {
+    MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_row_stats, (first, two, 8 /* ITERATIONS */), 0, VectorMode::RC)));
+}
+
+ALWI void row_var_tile() {
+    MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_row_var, (8 /* ITERATIONS */), 0, VectorMode::RC)));
 }
