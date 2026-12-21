@@ -27,6 +27,7 @@ from models.demos.qwen_image_edit.tt.inputs import PROMPT_TEMPLATE_DROP
 from models.demos.qwen_image_edit.tt.joint_heads import fused_face_heads, fused_face_merge_heads
 from models.demos.qwen_image_edit.tt.lane_bmm import fused_lane_bmm, fused_lane_linear, fused_lane_linear_patterns
 from models.demos.qwen_image_edit.tt.limb_bmm import fused_limb_bmm
+from models.demos.qwen_image_edit.tt import limb_bmm as _limb_bmm
 from models.demos.qwen_image_edit.tt.limb_linear import fused_limb_linear
 from models.demos.qwen_image_edit.tt.limb_split import fused_split_merge_heads
 from models.demos.qwen_image_edit.tt.rms_rows import fused_rms_norm
@@ -187,6 +188,8 @@ class TtQwenTextEncoder:
         # and P @ V rather as one C++ limb_bmm program (limb_bmm.fused_limb_bmm, full grid) where it fits
         # (its output -- the LM P @ V, [8, 1, 1344, 128] float32, 5.5 MB -- in L1 for the merge-heads limb split,
         # which frees it: _te_layer.PV_OUT_L1)
+        # (a long K -- the LM P @ V past ~1200 keys -- up to 448 KB of cbs per core rather than the concat fallback)
+        _limb_bmm.LONG_K_CB_BUDGET = 448 * 1024
         _te_attention.LIMB_BMM_FN = lambda ah, al, bh, bl, k_tiles=None: fused_limb_bmm(
             ah, al, bh, bl, _pv_out_mem(ah, bh), k_tiles=k_tiles
         )

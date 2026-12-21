@@ -32,6 +32,10 @@ RELOAD_TF32 = False
 ROWS = None
 # cb bytes per core
 _CB_BUDGET = 300 * 1024
+# a long K whose single row block overflows _CB_BUDGET runs with up to this many cb bytes per core instead of
+# declining (0: decline; e.g. the LM P @ V at K = 49 tiles, 401 KB, which otherwise falls back to concatenating
+# [ah | ah | al] and [bh ; bl ; bh] for one stock matmul)
+LONG_K_CB_BUDGET = 0
 
 
 def _cb_bytes(k_t, rows, b_cols):
@@ -47,6 +51,10 @@ def _pick_rows(total_rows, m_t, k_t, cores):
     for b_cols in (2, 1):
         for rows in cands:
             if _cb_bytes(k_t, rows, b_cols) <= _CB_BUDGET:
+                return rows, b_cols
+    for b_cols in (2, 1):
+        for rows in cands:
+            if _cb_bytes(k_t, rows, b_cols) <= LONG_K_CB_BUDGET:
                 return rows, b_cols
     return None
 
