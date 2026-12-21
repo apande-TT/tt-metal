@@ -49,6 +49,18 @@ if TYPE_CHECKING:
 CACHE_T = 2
 
 
+# Keep x itself as the causal-conv cache when the kept frames are all of x (T <= CACHE_T, e.g. one image
+# frame) instead of a full-size slice copy; ttnn tensors are not written in place.
+CACHE_WHOLE_BY_REF = False
+
+
+def _cache_tail(x_BTHWC, t_start):
+    # The frames kept for the next chunk's causal convs.
+    if CACHE_WHOLE_BY_REF and t_start <= 0:
+        return x_BTHWC
+    return x_BTHWC[:, t_start:, :, :, :]
+
+
 def _get_w_mask(cache, x_BTHWC, logical_w, parallel_config, mesh_device, dtype):
     """
     Return a cached mask that zeros width-padding columns beyond logical_w.
@@ -618,7 +630,7 @@ class WanResidualBlock(Module):
             # Prepare to cache the current activation for future use
             idx = feat_idx[0]
             t_start = x_BTHWC.shape[1] - CACHE_T
-            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            cache_x_BTHWC = _cache_tail(x_BTHWC, t_start)
             if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
                 # Current activation is too short, so append the cached activation as well
                 cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
@@ -637,7 +649,7 @@ class WanResidualBlock(Module):
             # Prepare to cache the current activation for future use
             idx = feat_idx[0]
             t_start = x_BTHWC.shape[1] - CACHE_T
-            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            cache_x_BTHWC = _cache_tail(x_BTHWC, t_start)
             if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
                 # Current activation is too short, so append the cached activation as well
                 cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
@@ -1009,7 +1021,7 @@ class WanResample(Module):
                         feat_cache[idx] = "Rep"
                 else:
                     t_start = x_BTHWC.shape[1] - CACHE_T
-                    cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+                    cache_x_BTHWC = _cache_tail(x_BTHWC, t_start)
                     is_rep = isinstance(feat_cache[idx], str) and feat_cache[idx] == "Rep"
                     assert not (
                         isinstance(feat_cache[idx], str) and not is_rep
@@ -1363,7 +1375,7 @@ class WanDecoder3d(Module):
         if feat_cache is not None:
             idx = feat_idx[0]
             t_start = x_BTHWC.shape[1] - CACHE_T
-            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            cache_x_BTHWC = _cache_tail(x_BTHWC, t_start)
             if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
                 # Current activation is too short, so append the cached activation as well
                 cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
@@ -1389,7 +1401,7 @@ class WanDecoder3d(Module):
         if feat_cache is not None:
             idx = feat_idx[0]
             t_start = x_BTHWC.shape[1] - CACHE_T
-            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            cache_x_BTHWC = _cache_tail(x_BTHWC, t_start)
             if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
                 # Current activation is too short, so append the cached activation as well
                 cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
@@ -1751,7 +1763,7 @@ class WanEncoder3D(Module):
         if feat_cache is not None:
             idx = feat_idx[0]
             t_start = x_BTHWC.shape[1] - CACHE_T
-            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            cache_x_BTHWC = _cache_tail(x_BTHWC, t_start)
             if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
                 # Current activation is too short, so append the cached activation as well
                 cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
@@ -1792,7 +1804,7 @@ class WanEncoder3D(Module):
         if feat_cache is not None:
             idx = feat_idx[0]
             t_start = x_BTHWC.shape[1] - CACHE_T
-            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            cache_x_BTHWC = _cache_tail(x_BTHWC, t_start)
             if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
                 # Current activation is too short, so append the cached activation as well
                 cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
