@@ -25,6 +25,9 @@ from models.demos.qwen_image_edit_text_encoder._stubs.token_embed import TtToken
 
 # row-stage hand-off gathers only one 1/stage_rows piece per row (False: every row's full copy)
 SPLIT_HANDOFF = False
+# a hand-off whose batch does not split over the stage rows (e.g. one sequence) sends 1/stage_rows of x's columns per
+# row instead (when the width splits into whole tiles over every mesh row): stages x the bytes gathered, not rows x
+WIDTH_HANDOFF = False
 # optional fn(x, n_blocks) -> on mesh row r, block r mod n_blocks of the replicated x along dim 0 (what mesh_partition
 # of [x] * (rows / n_blocks) hands row r), or None where it does not apply; None: concat + mesh_partition
 ROW_BLOCK_FN = None
@@ -108,6 +111,19 @@ class TtTextModel:
             g = ttnn.all_gather(p, dim=0, cluster_axis=0, num_links=1, topology=ttnn.Topology.Linear)
             ttnn.deallocate(p)
             s0 = (row // self.stage_rows) * b
+        elif SPLIT_HANDOFF and WIDTH_HANDOFF and self.row_stages and shape[-1] % (32 * rows) == 0:
+            # [x] * stages side by side, split over the rows: row r sends columns piece (r mod stage_rows) of its x; the
+            # gathered block of row's stage is x again
+            stages = rows // self.stage_rows
+            xs = ttnn.concat([x] * stages, dim=len(shape) - 1)
+            p = ttnn.mesh_partition(xs, dim=len(shape) - 1, cluster_axis=0)
+            ttnn.deallocate(xs)
+            g = ttnn.all_gather(p, dim=len(shape) - 1, cluster_axis=0, num_links=1, topology=ttnn.Topology.Linear)
+            ttnn.deallocate(p)
+            c0 = (row // self.stage_rows) * shape[-1]
+            out = ttnn.slice(g, [0] * (len(shape) - 1) + [c0], shape[:-1] + [c0 + shape[-1]])
+            ttnn.deallocate(g)
+            return out
         else:
             g = ttnn.all_gather(x, dim=0, cluster_axis=0, num_links=1, topology=ttnn.Topology.Linear)
             s0 = row * b
