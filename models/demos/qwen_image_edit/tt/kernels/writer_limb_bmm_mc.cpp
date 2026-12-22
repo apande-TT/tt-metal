@@ -33,6 +33,10 @@ void kernel_main() {
     const uint32_t y_end = get_arg_val<uint32_t>(8);
     // 0: b's lo limb is neither read nor multicast (limb_bmm_mc.cpp B_LO 0): each chunk's hi half alone goes out
     const uint32_t send_bl = get_arg_val<uint32_t>(9);
+    // the output tensor's tile rows per batch item and this call's first tile row in it (a row block written in place
+    // into a taller tensor; Mt and 0 for an output of its own)
+    const uint32_t out_mt = get_arg_val<uint32_t>(10);
+    const uint32_t out_row0 = get_arg_val<uint32_t>(11);
 
     constexpr uint32_t Mt = get_compile_time_arg_val(0);
     constexpr uint32_t Kt = get_compile_time_arg_val(1);
@@ -143,7 +147,7 @@ void kernel_main() {
         for (uint32_t j = 0; j < R; ++j) {
             for (uint32_t nt = 0; nt < Nt; ++nt) {
                 noc.async_write(
-                    dfb, s, opage, {.offset_bytes = (j * Nt + nt) * opage}, {.page_id = (bt * Mt + r0 + j) * Nt + nt});
+                    dfb, s, opage, {.offset_bytes = (j * Nt + nt) * opage}, {.page_id = (bt * out_mt + out_row0 + r0 + j) * Nt + nt});
             }
         }
         noc.async_write_barrier();

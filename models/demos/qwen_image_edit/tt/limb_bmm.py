@@ -204,7 +204,7 @@ def _mcast_plan(batch, m_t, n_t, grid):
     return None if best is None else best[1]
 
 
-def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None):
+def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None, out_rows=None):
     """(ah @ bh + ah @ bl) + al @ bh in float32 [..., M, N] for operands whose K is too long for fused_limb_bmm: one
     C++ program in which every core forms R output rows x all N columns, all three products in one float32 DEST
     accumulator per output tile over the whole K (the sum order of a single accumulator, as fused_limb_bmm's KC
@@ -214,7 +214,8 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None):
     limb sits under the products' rounding; b_lo False: ah @ bl dropped too, bl never read or multicast. scale: float32
     [..., M, 1] TILE (a row's factor in column 0 of its tile, e.g. a softmax's deferred 1 / den): the output is
     y * scale (the float32 SFPU multiply of ttnn.multiply(y, scale), on y as packed) instead of y. None when the
-    operands do not fit it."""
+    operands do not fit it. out_rows: (o, row0) -- the output written in place into rows row0.. of o ([..., Mo, N]
+    float32 TILE interleaved, the same leading dims) instead of a tensor of its own; o is returned."""
     ts = (ah, al, bh, bl)
     if any(t.layout != ttnn.TILE_LAYOUT or t.is_sharded() for t in ts):
         return None
@@ -255,7 +256,17 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None):
         return None
 
     out_shape = list(ah.shape)[:-1] + [int(bh.shape[-1])]
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape), ttnn.float32, ttnn.TILE_LAYOUT, device, mem)
+    out_mt, out_row0 = m_t, 0
+    if out_rows is not None:
+        out, row0 = out_rows
+        os_ = [int(v) for v in out.padded_shape]
+        if out.dtype != ttnn.float32 or out.layout != ttnn.TILE_LAYOUT or out.is_sharded() or row0 % _TILE:
+            return None
+        if os_[:-2] != a_s[:-2] or os_[-1] != b_s[-1] or row0 + a_s[-2] > os_[-2]:
+            return None
+        out_mt, out_row0 = os_[-2] // _TILE, row0 // _TILE
+    else:
+        out = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape), ttnn.float32, ttnn.TILE_LAYOUT, device, mem)
 
     nx = grid.x // gw
     rects = []  # (rect CoreRange, sender CoreCoord) per group
@@ -318,6 +329,8 @@ def fused_limb_bmm_mcast(ah, al, bh, bl, mem, a_lo=True, b_lo=True, scale=None):
                     start.x,
                     start.y,
                     1 if b_lo else 0,
+                    out_mt,
+                    out_row0,
                 ]
 
     ct = [m_t, k_t, n_t, R, kc, rpg, rpb, C]

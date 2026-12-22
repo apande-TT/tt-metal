@@ -354,6 +354,10 @@ def _qk_softmax(q, k, mask_add, split_mem):
     qp = _tr_precise.split_bf16(q, lmem)
     kp = _tr_precise.split_bf16(k, lmem)
     res = None if tried else _softmax_rows.fused_qk_softmax_rows(qp[0], kp[0], mask_add, split_mem)
+    if res is not None and PV_SCALE_FUSED and res[2] is not None:  # the P @ V scales its rows here too
+        p, parts, r = res
+        _PV_SCALE[id(parts[0])] = r
+        res = (p, parts, None)
     if res is None:
         _tr_precise.register_split(q, qp)
         _tr_precise.register_split(k, kp)
@@ -491,6 +495,14 @@ PV_SCALE_FUSED = False
 # the fused-scale P @ V's output in L1 while it is at most this many bytes (0: DRAM)
 PV_SCALED_OUT_L1_BYTES = 8 * 1024 * 1024
 _PV_SCALE = {}  # id(P's hi limb) -> its rows' 1 / den, from _qk_softmax to _limb_matmul
+# the attention's row blocks: each fused-scale P @ V writes its rows in place into one [B, H, Sq, D] output (the
+# stub's ROW_OUT_FN target (o, row0)) instead of its own tensor + a concat of the blocks
+PV_ROWS_IN_PLACE = True
+_PV_OUT_ROWS = [None]
+
+
+def _set_pv_out_rows(target):
+    _PV_OUT_ROWS[0] = target
 
 
 def _limb_matmul(ah, al, bh, bl):
@@ -504,7 +516,9 @@ def _limb_matmul(ah, al, bh, bl):
             if PV_SCALED_OUT_L1_BYTES:  # the scaled output (the row blocks' concat input) in L1 while it fits
                 out_bytes = 4 * math.prod([int(d) for d in ah.padded_shape][:-1]) * int(bh.padded_shape[-1])
                 mem = ttnn.L1_MEMORY_CONFIG if out_bytes <= PV_SCALED_OUT_L1_BYTES else mem
-            y = fused_limb_bmm_mcast(ah, al, bh, bl, mem, MCAST_LIMB_BMM_A_LO, MCAST_LIMB_BMM_B_LO, scale=scale)
+            y = fused_limb_bmm_mcast(
+                ah, al, bh, bl, mem, MCAST_LIMB_BMM_A_LO, MCAST_LIMB_BMM_B_LO, scale=scale, out_rows=_PV_OUT_ROWS[0]
+            )
             if y is None:
                 raise RuntimeError("a fused-scale P @ V the multicast kernel declined")
             ttnn.deallocate(scale)
@@ -716,6 +730,8 @@ class QwenImageEditTT:
         if QK_SOFTMAX:
             _tr_attention.QK_SOFTMAX_FN = _qk_softmax
             _tr_attention.ROW_BLOCKS_FN = _row_blocks  # row blocks the hi-only multicast P @ V can take
+            if PV_ROWS_IN_PLACE:  # each block's P @ V written straight into its rows of one output (no concat)
+                _tr_attention.ROW_OUT_FN = _set_pv_out_rows
             global ROW_BLOCKS_BALANCED
             ROW_BLOCKS_BALANCED = True  # even row blocks (no short tail)
             _tr_attention.ROW_BLOCKS_END_FN = _kh_release  # QK_HI_CAST_SHARE's k cast freed after the blocks
