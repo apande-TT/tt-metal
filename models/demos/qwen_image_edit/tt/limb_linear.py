@@ -45,6 +45,8 @@ BF8_W_FIDELITY = None
 # a bfloat8_b-weight hi-only call with K < N (the text FF down) splits its columns into this many groups of grid columns,
 # each streaming its 1 / BF8_GROUPS of the weight from its own senders (0: one group, the whole weight to every core)
 BF8_GROUPS = 0
+# those grouped calls weight-stationary when an output block's whole-K weight chunk (three slots) fits this many bytes
+BF8_GROUPS_WSTAT_BYTES = 0
 
 
 def _largest_divisor(n, cap):
@@ -146,6 +148,22 @@ def fused_limb_linear(
         rect_rows = grid.y - 1
     n_cores = rect_rows * gw  # per group
     units = -(-(rows // mb) // n_cores)  # rounds (the last may be part padding)
+    if (
+        BF8_GROUPS_WSTAT_BYTES
+        and bf8_w
+        and groups == BF8_GROUPS
+        and WEIGHT_STATIONARY
+        and HI_ONLY_BLOCK
+        and bias_rows is None
+        and heads_out is None
+        and not gelu_out
+        and units * mb * k_t * 2048 <= _ROWS_L1_BYTES
+    ):
+        # weight-stationary: the whole K of an output block in one weight chunk (nb narrowed until its three slots fit
+        # BF8_GROUPS_WSTAT_BYTES), so the group's weight slice is streamed once, not once per round
+        fit = [d for d in range(1, nb + 1) if n_g % d == 0 and 3 * k_t * d * 1088 <= BF8_GROUPS_WSTAT_BYTES]
+        if fit:
+            nb, kc = max(fit), k_t
 
     out_shape = list(hi.shape)[1 if packed and not paired else 0 : -1] + [int(w.shape[-1])]
     heads_rt = [0] * 8
