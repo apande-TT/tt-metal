@@ -42,6 +42,9 @@ WEIGHT_STATIONARY = False
 # a bfloat8_b weight is taken (cb 1 holding bf8 tiles) by hi-only calls at this math fidelity -- the
 # fidelity the stock bf8 matmul it replaces runs (None: bf8 weights fall back to the stock matmuls)
 BF8_W_FIDELITY = None
+# a bfloat8_b-weight hi-only call with K < N (the text FF down) splits its columns into this many groups of grid columns,
+# each streaming its 1 / BF8_GROUPS of the weight from its own senders (0: one group, the whole weight to every core)
+BF8_GROUPS = 0
 
 
 def _largest_divisor(n, cap):
@@ -119,6 +122,8 @@ def fused_limb_linear(
 
     dest_tiles = 2 * _DEST_TILES if full_dest else _DEST_TILES
     groups = cols if wide_groups and k_t < n_t and n_t % cols == 0 else 1
+    if groups == 1 and bf8_w and BF8_GROUPS and k_t < n_t and cols % BF8_GROUPS == 0 and n_t % BF8_GROUPS == 0:
+        groups = BF8_GROUPS
     if long_groups and groups == 1:
         # most compute cores, then groups whose columns are a whole number of full DEST blocks, then most senders
         # (a group of an odd column count runs one-tile blocks: worth it only when it occupies more cores)

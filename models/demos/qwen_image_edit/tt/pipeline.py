@@ -816,6 +816,7 @@ class QwenImageEditTT:
         _limb_linear.WEIGHT_STATIONARY = True  # and (short K) the weight streamed once per core, not once per unit
         # the text q/k/v (bf8_b weight, hi-only, bias) at the stock path's text fidelity, bias added in the same pass
         _limb_linear.BF8_W_FIDELITY = ttnn.MathFidelity.HiFi2
+        _limb_linear.BF8_GROUPS = 4  # and (K < N: the text FF down) its columns over 4 two-column groups, 8 senders
         _limb_linear.HI_ONLY_WIDE = True  # hi-only, no-bias calls: 8-column output blocks (all DEST tiles to hi)
         _tr_precise.LIMB_LINEAR_FN = lambda hi, lo, w: fused_limb_linear(
             hi, lo, w, ttnn.DRAM_MEMORY_CONFIG, wide_groups=False, chunk_tiles=128, full_dest=True, senders=2
