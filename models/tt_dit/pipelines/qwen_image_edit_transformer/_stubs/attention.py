@@ -380,6 +380,13 @@ class TtQwenJointAttention:
             handles = {id(t) for t in (q, kh) if id(t) in _LIMB_HANDLES}
             _LIMB_HANDLES.difference_update(handles)
             outs = []
+            # ROW_OUT_FN: each block's attention output written in place into its rows of one [B, H, Sq, D] tensor
+            o_rows = None
+            if ROW_OUT_FN is not None and _precise.ENABLED:
+                o_rows = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([B, H, Sq, D]), ttnn.float32, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+                )
+            in_place = []
             blocks = ROW_BLOCKS_FN(B, H, Sq, D, step) if ROW_BLOCKS_FN is not None else None
             if blocks is None:
                 starts = list(range(0, Sq, step))
@@ -394,16 +401,32 @@ class TtQwenJointAttention:
                     _precise.register_split(qc, qcp)
                 if kp is not None:
                     _precise.register_split(kh, kp)
-                outs.append(self._attend_rows(qc, kh, kl, v, mask_add, shared))
+                if o_rows is not None:
+                    ROW_OUT_FN((o_rows, r0))
+                try:
+                    ob = self._attend_rows(qc, kh, kl, v, mask_add, shared)
+                finally:
+                    if o_rows is not None:
+                        ROW_OUT_FN(None)
+                in_place.append(ob is o_rows)
+                if ob is not o_rows:
+                    outs.append(ob)
                 ttnn.deallocate(qc)
                 if qp is not None:
                     for t in qcp:
                         ttnn.deallocate(t)
             if ROW_BLOCKS_END_FN is not None:  # what the row blocks shared (e.g. a cast of K) freed with them
                 ROW_BLOCKS_END_FN()
-            o = ttnn.concat(outs, dim=2)
-            for t in outs:
-                ttnn.deallocate(t)
+            if o_rows is not None and all(in_place):
+                o = o_rows
+            else:
+                if any(in_place):
+                    raise RuntimeError("ROW_OUT_FN: only some attention row blocks wrote their rows in place")
+                if o_rows is not None:
+                    ttnn.deallocate(o_rows)
+                o = ttnn.concat(outs, dim=2)
+                for t in outs:
+                    ttnn.deallocate(t)
             for t in (q, kh):
                 if id(t) in handles:
                     ttnn.deallocate(t)
@@ -831,6 +854,9 @@ ATTEND_MERGE_TAIL = False
 ROW_BLOCKS_FN = None
 # ROW_BLOCKS_END_FN() -> None, called once _attend's query rows (all its row blocks) are done (None: no call)
 ROW_BLOCKS_END_FN = None
+# optional fn(target): set (o, row0) before a row block's attention (None after it); a P @ V that honours it writes the
+# block's output into rows row0.. of o and returns o (then no concat of the blocks)
+ROW_OUT_FN = None
 # the shared V (SHARE_SPLIT) as its bf16 hi limb only, (hi, hi): for a P @ V that never reads V's lo limb
 V_HI_ONLY = False
 # the attention softmax's float32 logits in L1 (subtract / exp in place), only the probabilities written to DRAM
