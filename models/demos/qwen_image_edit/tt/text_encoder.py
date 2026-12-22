@@ -171,6 +171,7 @@ class TtQwenTextEncoder:
         _te_attention.A2A_RESIDUAL_SUM_L1_BYTES = 8 * 1024 * 1024  # and its summed 7 MB slice, for the all_gather
         # the row-stage hand-off moves one piece per row instead of every row's full copy
         v_l_text_model.SPLIT_HANDOFF = True
+        v_l_text_model.WIDTH_HANDOFF = True  # one sequence: each row sends a column piece of the hand-off
         # its row-stage hand-off / row split take each row's block straight from the replicated tensor (no [x] * stages)
         v_l_text_model.ROW_BLOCK_FN = mesh_row_block
         # and the rows of each LM pipeline stage split the batch (B / 4 sequences per row) instead of all four rows
