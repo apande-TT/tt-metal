@@ -27,6 +27,11 @@ from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.qwen_image_edit_vae._stubs._mesh import mesh_shape, pad_to_multiple, physical_grid
 from models.tt_dit.pipelines.qwen_image_edit_vae._stubs._resident import ResidentPort
 
+# the downsample's conv as ONE stride-2 conv (3x3 kernel zero-extended to 3x4 at the left, valid in H on the
+# bottom-padded rows, W halo-padded): reads rows 2i..2i+2 / columns 2j..2j+2 exactly as HF's ZeroPad2d(0, 1, 0, 1) +
+# stride-2 conv does; no stride-1 conv at 4x the outputs and no [0::2, 1::2] slice copy
+STRIDED_DOWNSAMPLE = False
+
 # Mesh axes carrying the H and W partitions of the (8x4) grid.
 _H_AXIS = 0
 _W_AXIS = 1
@@ -36,7 +41,7 @@ class TtQwenImageResample(ResidentPort):
     BODY_ATTR = "block"  # inside encoder3d/decoder3d the port is entered via forward_sharded
 
     @classmethod
-    def around_resample(cls, body, device, parallel_config, ccl_manager, op_module=None):
+    def around_resample(cls, body, device, parallel_config, ccl_manager, op_module=None, conv_module=None):
         """Resident resample: the body's spatial x2 runs as the graduated op ports.
 
         upsample*: `qwen_image_upsample` (nearest x2 on the W shard) feeds the body's 3x3 conv.
@@ -48,6 +53,7 @@ class TtQwenImageResample(ResidentPort):
         """
         self = cls.around(body, device, parallel_config, ccl_manager)
         self.upsample = self.zero_pad = self.conv_valid_h = None
+        self.strided = False
         if op_module is None:
             return self
         if body.is_upsample:
@@ -75,13 +81,35 @@ class TtQwenImageResample(ResidentPort):
             self.conv_valid_h.conv_config = conv.conv_config
             self.conv_valid_h.weight = conv.weight
             self.conv_valid_h.bias = conv.bias
+            if STRIDED_DOWNSAMPLE and conv_module is not None and tuple(conv_module.kernel_size) == (3, 3):
+                import torch
+
+                # one stride-2 conv on the bottom-padded rows (valid in H) and the halo-padded columns, its 3x3
+                # kernel zero-extended to 3x4 at the left: output (i, j) reads rows 2i..2i+2, columns 2j..2j+2
+                self.conv_valid_h = WanConv2d(
+                    in_channels=conv.in_channels,
+                    out_channels=conv.out_channels,
+                    kernel_size=(1, 3, 4),
+                    stride=(1, 2, 2),
+                    padding=(0, 0, 1),
+                    mesh_device=device,
+                    ccl_manager=ccl_manager,
+                    parallel_config=parallel_config,
+                    dtype=conv.dtype,
+                )
+                self.conv_valid_h.conv_config = conv.conv_config  # the graduated conv's channel blocking
+                w = conv_module.weight.detach()
+                w4 = torch.zeros(w.shape[0], w.shape[1], 3, 4, dtype=w.dtype)
+                w4[:, :, :, 1:] = w
+                self.conv_valid_h.load_torch_state_dict({"weight": w4, "bias": conv_module.bias.detach()})
+                self.strided = True
             body.spatial_downsample = lambda x, logical_h, logical_w=0: self.spatial_downsample(x, logical_h, logical_w)
         return self
 
     def spatial_downsample(self, x_BTHWC, logical_h, logical_w=0):
         x = self.zero_pad.forward_sharded(x_BTHWC)  # bottom zero row
-        y = self.conv_valid_h(x, logical_h + 1, logical_w=logical_w)  # [B, T, H - 1, W, C']
-        return y[:, :, 0::2, 1::2, :]
+        y = self.conv_valid_h(x, logical_h + 1, logical_w=logical_w)  # [B, T, H - 1, W, C'] (strided: H / 2, W / 2)
+        return y if self.strided else y[:, :, 0::2, 1::2, :]
 
     def __init__(self, device, torch_module):
         self.device = device = physical_grid(device)

@@ -83,7 +83,7 @@ def attach_block_ports(stack, device, parallel_config, ccl_manager, torch_stack=
     from models.tt_dit.pipelines.qwen_image_edit_vae._stubs.qwen_image_up_block import TtQwenImageUpBlock
 
     # op-level ports for the resamples, in stack order (HF: resample = Sequential(op, Conv2d))
-    torch_ops = []
+    torch_ops, torch_convs = [], []
     if torch_stack is not None:
         for m in torch_stack.modules():
             if type(m).__name__ == "QwenImageResample" and m.mode in (
@@ -93,6 +93,7 @@ def attach_block_ports(stack, device, parallel_config, ccl_manager, torch_stack=
                 "upsample3d",
             ):
                 torch_ops.append(m.resample[0])
+                torch_convs.append(m.resample[1])
 
     table = [
         (WanUpBlock, TtQwenImageUpBlock),
@@ -107,8 +108,9 @@ def attach_block_ports(stack, device, parallel_config, ccl_manager, torch_stack=
     for mod in list(walk(stack))[1:]:
         if isinstance(mod, WanResample):
             op = torch_ops[op_i] if op_i < len(torch_ops) else None
+            op_conv = torch_convs[op_i] if op_i < len(torch_convs) else None
             op_i += 1
-            ports.append(TtQwenImageResample.around_resample(mod, device, parallel_config, ccl_manager, op))
+            ports.append(TtQwenImageResample.around_resample(mod, device, parallel_config, ccl_manager, op, op_conv))
             continue
         for body_cls, port_cls in table:
             if type(mod) is body_cls:
